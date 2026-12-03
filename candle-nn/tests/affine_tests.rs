@@ -500,11 +500,11 @@ fn gather_matches_dequantize(device: &Device) -> Result<()> {
             let ids = Tensor::zeros((0, 4), DType::U32, device)?;
             let got = q.gather_dequantize(&ids)?;
             assert_eq!(got.dims(), &[0, 4, 128]);
-            // Out of range and bad dtypes are errors, not panics.
-            assert!(q.gather_dequantize(&Tensor::new(&[6u32], device)?).is_err());
-            assert!(q
-                .gather_dequantize(&Tensor::new(&[-1i64], device)?)
-                .is_err());
+            // Out of range and bad dtypes are errors, not panics. (Row numbers on the CPU are
+            // validated on every device; on the GPU the numbers are not validated on the host.)
+            let host = &Device::Cpu;
+            assert!(q.gather_dequantize(&Tensor::new(&[6u32], host)?).is_err());
+            assert!(q.gather_dequantize(&Tensor::new(&[-1i64], host)?).is_err());
             assert!(q.gather_dequantize(&Tensor::new(&[1f32], device)?).is_err());
             assert!(q
                 .gather_dequantize_to(&Tensor::new(&[1u32], device)?, DType::U32)
@@ -541,9 +541,10 @@ fn load_q(
     )
 }
 
-/// Weight rounding error to allow for on devices that go through dense weights.
+/// Weight rounding error to allow for on devices that go through dense weights (the generic path
+/// of devices without a kernel, CPU and Metal kernels do not round the weights).
 fn weight_rounding(device: &Device, dtype: DType) -> Option<DType> {
-    (!device.is_cpu()).then_some(dtype)
+    (!device.is_cpu() && !device.is_metal()).then_some(dtype)
 }
 
 fn matmul_matches_mlx_k896(device: &Device) -> Result<()> {
@@ -1680,14 +1681,16 @@ fn construction_and_errors(device: &Device) -> Result<()> {
         q.matmul_t(&x.to_dtype(DType::U32)?).is_err(),
         "integer activations"
     );
+    // Row numbers on the CPU are validated on every device (on the GPU they are not).
     let rows = |v: Vec<u32>| Tensor::from_vec(v.clone(), v.len(), device);
+    let host_rows = |v: Vec<u32>| Tensor::from_vec(v.clone(), v.len(), &Device::Cpu);
     assert!(
-        q.matmul_t_rows(&x, &rows(vec![0, 8])?).is_err(),
+        q.matmul_t_rows(&x, &host_rows(vec![0, 8])?).is_err(),
         "row 8 of 8"
     );
-    assert!(q.matmul_t_rows(&x, &rows(vec![u32::MAX])?).is_err());
+    assert!(q.matmul_t_rows(&x, &host_rows(vec![u32::MAX])?).is_err());
     assert!(
-        q.matmul_t_rows(&x, &Tensor::new(&[-1i64], device)?)
+        q.matmul_t_rows(&x, &Tensor::new(&[-1i64], &Device::Cpu)?)
             .is_err(),
         "negative row"
     );
@@ -1923,7 +1926,7 @@ fn clones_and_debug() -> Result<()> {
 
 #[cfg(feature = "metal")]
 #[test]
-fn generic_path_reuses_cached_dense_weights() -> Result<()> {
+fn metal_results_are_stable_across_dtypes_clones_and_threads() -> Result<()> {
     // Alternating dtypes and clones must keep giving the same answers.
     let dev = Device::new_metal(0)?;
     let mut rng = Rng(35);
@@ -1950,5 +1953,257 @@ fn generic_path_reuses_cached_dense_weights() -> Result<()> {
             assert_eq!(h.join().unwrap().unwrap(), a);
         }
     });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device kernels against the CPU kernels
+// ---------------------------------------------------------------------------------------------
+
+/// A quantized matrix with random packed words (every bit pattern is a valid matrix), and random
+/// scales and biases of `scale_dtype`: cheap to build at any size, unlike a quantized dense matrix.
+fn random_words_q(
+    rng: &mut Rng,
+    n: usize,
+    k: usize,
+    bits: usize,
+    group: usize,
+    scale_dtype: DType,
+    device: &Device,
+) -> Result<AffineQTensor> {
+    let words: Vec<u32> = (0..n * k * bits / 32)
+        .map(|_| rng.next_u64() as u32)
+        .collect();
+    let gpr = k / group;
+    let qmax = ((1u32 << bits) - 1) as f64;
+    let scales: Vec<f32> = (0..n * gpr)
+        .map(|_| (10f64.powf(rng.uniform() - 2.0) / qmax) as f32)
+        .collect();
+    let biases: Vec<f32> = (0..n * gpr).map(|_| (rng.normal() * 0.05) as f32).collect();
+    let t = |v: Vec<f32>| -> Result<Tensor> {
+        Tensor::from_vec(v, (n, gpr), &Device::Cpu)?
+            .to_dtype(scale_dtype)?
+            .to_device(device)
+    };
+    AffineQTensor::new(
+        Tensor::from_vec(words, (n, k * bits / 32), &Device::Cpu)?.to_device(device)?,
+        t(scales)?,
+        t(biases)?,
+        bits,
+        group,
+    )
+}
+
+/// Every format and dtype combination: products within the error bound of the f64 reference,
+/// dequantization and embedding lookups bit for bit like the CPU kernels.
+fn all_formats_match_the_reference(device: &Device) -> Result<()> {
+    let mut rng = Rng(51);
+    let mut worst = Worst::default();
+    for bits in BITS {
+        for group in GROUPS {
+            for scale_dtype in [DType::F16, DType::BF16, DType::F32] {
+                // An odd number of rows, a few groups.
+                let k = 3 * group;
+                let q = random_words_q(&mut rng, 21, k, bits, group, scale_dtype, device)?;
+                let host = q.to_device(&Device::Cpu)?;
+                let ids = Tensor::from_vec(vec![20u32, 0, 7, 7, 13], 5, device)?;
+                let host_ids = ids.to_device(&Device::Cpu)?;
+                for dtype in [DType::F16, DType::BF16, DType::F32] {
+                    let what = format!("{bits}b g{group} scales {scale_dtype:?} out {dtype:?}");
+                    assert_bits_eq(
+                        &format!("{what} dequantize"),
+                        &q.dequantize(dtype)?.to_device(&Device::Cpu)?,
+                        &host.dequantize(dtype)?,
+                    )?;
+                    assert_bits_eq(
+                        &format!("{what} gather"),
+                        &q.gather_dequantize_to(&ids, dtype)?
+                            .to_device(&Device::Cpu)?,
+                        &host.gather_dequantize_to(&host_ids, dtype)?,
+                    )?;
+                }
+                for xdtype in [scale_dtype, DType::F32] {
+                    let x = random_tensor(&mut rng, &[17, k], xdtype, device)?;
+                    for m in [1usize, 3, 9, 17] {
+                        let xm = x.narrow(0, 0, m)?.contiguous()?;
+                        let what = format!("{bits}b g{group} {scale_dtype:?} x {xdtype:?} m={m}");
+                        check_matmul(&what, &q, &xm, None, device, &mut worst)?;
+                        check_matmul(&what, &q, &xm, Some(&[20, 2, 2, 9]), device, &mut worst)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+test_device!(
+    all_formats_match_the_reference,
+    all_formats_match_the_reference_cpu,
+    all_formats_match_the_reference_cuda,
+    all_formats_match_the_reference_metal
+);
+
+/// The shapes of the models (hidden sizes 896, 1024, 2048, 3072, vocabularies of 36864 and 51648
+/// rows) against the CPU kernels, which the other tests check against exact references. Only a
+/// sample of the output columns is computed on the CPU, to keep the test fast.
+fn production_shapes_agree_with_the_cpu(device: &Device) -> Result<()> {
+    let mut rng = Rng(52);
+    for (bits, n, k) in [
+        (4usize, 3072usize, 1024usize),
+        (4, 1024, 3072),
+        (4, 4096, 1024),
+        (4, 1024, 2048),
+        (4, 6144, 1024),
+        (4, 1024, 896),
+        (8, 1024, 896),
+        (3, 6144, 2048),
+        (6, 2048, 2048),
+        (8, 36864, 1024),
+        (8, 51648, 1024),
+        (6, 51648, 2048),
+    ] {
+        let q = random_words_q(&mut rng, n, k, bits, 64, DType::F16, device)?;
+        let host = q.to_device(&Device::Cpu)?;
+        let sample: Vec<u32> = (0..48)
+            .map(|i| match i {
+                0 => 0,
+                1 => (n - 1) as u32,
+                _ => rng.below(n) as u32,
+            })
+            .collect();
+        let host_rows = Tensor::from_vec(sample.clone(), sample.len(), &Device::Cpu)?;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            for m in [1usize, 2, 3, 5, 8, 12, 16, 17, 33] {
+                let x = random_tensor(&mut rng, &[m, k], dtype, device)?;
+                let got = q.matmul_t(&x)?.to_device(&Device::Cpu)?;
+                let want = host.matmul_t_rows(&x.to_device(&Device::Cpu)?, &host_rows)?;
+                let got = to_f64(&got)?;
+                let want = to_f64(&want)?;
+                let rms = (want.iter().map(|v| v * v).sum::<f64>() / want.len() as f64).sqrt();
+                for mi in 0..m {
+                    for (j, &r) in sample.iter().enumerate() {
+                        let (a, b) = (got[mi * n + r as usize], want[mi * sample.len() + j]);
+                        let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs()) + 1e-4 * rms;
+                        assert!(
+                            (a - b).abs() <= tol,
+                            "{bits}b {n}x{k} {dtype:?} m={m} row {r}: device {a} cpu {b}"
+                        );
+                    }
+                }
+                if m == 12 {
+                    // The candidate rows of a head give the same numbers as the full product.
+                    let rows = Tensor::from_vec(sample.clone(), sample.len(), device)?;
+                    let by_rows = to_f64(&q.matmul_t_rows(&x, &rows)?.to_device(&Device::Cpu)?)?;
+                    for mi in 0..m {
+                        for (j, &r) in sample.iter().enumerate() {
+                            let (a, b) = (got[mi * n + r as usize], by_rows[mi * sample.len() + j]);
+                            let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs());
+                            assert!(
+                                (a - b).abs() <= tol,
+                                "{bits}b {n}x{k} {dtype:?} rows m={m} row {r}: full {a} rows {b}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+test_device!(
+    production_shapes_agree_with_the_cpu,
+    production_shapes_agree_with_the_cpu_cpu,
+    production_shapes_agree_with_the_cpu_cuda,
+    production_shapes_agree_with_the_cpu_metal
+);
+
+/// Narrowed views start at arbitrary offsets of the buffers (a scale row of a 64-wide matrix is two
+/// bytes), and the activations may start anywhere in theirs.
+fn views_with_unaligned_offsets(device: &Device) -> Result<()> {
+    let mut rng = Rng(53);
+    let mut worst = Worst::default();
+    for (bits, k) in [(4usize, 64usize), (3, 64), (8, 128)] {
+        let q = random_q(&mut rng, 40, k, bits, 64, DType::F16, device)?;
+        for (start, len) in [(1usize, 5usize), (3, 9), (7, 20), (39, 1)] {
+            let sub = q.narrow_rows(start, len)?;
+            let full = q.dequantize(DType::F32)?.to_device(&Device::Cpu)?;
+            assert_bits_eq(
+                "narrowed dequantize",
+                &sub.dequantize(DType::F32)?.to_device(&Device::Cpu)?,
+                &full.narrow(0, start, len)?,
+            )?;
+            let wide = random_tensor(&mut rng, &[9, k + 8], DType::F16, device)?;
+            for m in [1usize, 4, 9] {
+                // Views of a wider tensor at odd offsets.
+                let x = wide.narrow(1, 3, k)?.narrow(0, 9 - m, m)?;
+                check_matmul("narrowed matmul", &sub, &x, None, device, &mut worst)?;
+                let xc = x.contiguous()?;
+                check_matmul("narrowed matmul", &sub, &xc, None, device, &mut worst)?;
+                // A contiguous view that starts one element after the beginning of its buffer.
+                let shifted = wide.flatten_all()?.narrow(0, 1, m * k)?.reshape((m, k))?;
+                assert!(shifted.is_contiguous());
+                check_matmul("shifted matmul", &sub, &shifted, None, device, &mut worst)?;
+            }
+            let ids = Tensor::from_vec(vec![0u32, (len - 1) as u32], 2, device)?;
+            let got = sub.gather_dequantize_to(&ids, DType::F32)?;
+            assert_bits_eq(
+                "narrowed gather",
+                &got.to_device(&Device::Cpu)?,
+                &full.narrow(0, start, len)?.index_select(
+                    &Tensor::from_vec(vec![0u32, (len - 1) as u32], 2, &Device::Cpu)?,
+                    0,
+                )?,
+            )?;
+        }
+    }
+    Ok(())
+}
+test_device!(
+    views_with_unaligned_offsets,
+    views_with_unaligned_offsets_cpu,
+    views_with_unaligned_offsets_cuda,
+    views_with_unaligned_offsets_metal
+);
+
+/// Row numbers that live on the GPU are not validated (that would need a synchronization): out of
+/// range rows are zeros, valid ones are unaffected. Row numbers on the CPU are validated.
+#[cfg(feature = "metal")]
+#[test]
+fn row_numbers_on_the_gpu_are_not_validated() -> Result<()> {
+    let dev = Device::new_metal(0)?;
+    let mut rng = Rng(54);
+    let q = random_q(&mut rng, 10, 128, 4, 64, DType::F16, &dev)?;
+    let ids = Tensor::from_vec(vec![3u32, 10, u32::MAX, 9, 1000], 5, &dev)?;
+    let got = q.gather_dequantize(&ids)?.to_device(&Device::Cpu)?;
+    let full = q.dequantize(DType::F16)?.to_device(&Device::Cpu)?;
+    let zero = Tensor::zeros(128, DType::F16, &Device::Cpu)?;
+    for (j, row) in [Some(3usize), None, None, Some(9), None]
+        .into_iter()
+        .enumerate()
+    {
+        let want = match row {
+            Some(r) => full.i(r)?,
+            None => zero.clone(),
+        };
+        assert_bits_eq(&format!("id {j}"), &got.i(j)?, &want)?;
+    }
+    let x = random_tensor(&mut rng, &[4, 128], DType::F16, &dev)?;
+    let y = q.matmul_t_rows(&x, &ids)?.to_device(&Device::Cpu)?;
+    let full_y = q.matmul_t(&x)?.to_device(&Device::Cpu)?;
+    for (j, row) in [Some(3usize), None, None, Some(9), None]
+        .into_iter()
+        .enumerate()
+    {
+        let got = to_f64(&y.narrow(1, j, 1)?)?;
+        let want = match row {
+            Some(r) => to_f64(&full_y.narrow(1, r, 1)?)?,
+            None => vec![0.0; 4],
+        };
+        assert_eq!(got, want, "column {j}");
+    }
+    // On the CPU they are errors, whatever the device of the weights.
+    let host_ids = Tensor::from_vec(vec![3u32, 10], 2, &Device::Cpu)?;
+    assert!(q.gather_dequantize(&host_ids).is_err());
+    assert!(q.matmul_t_rows(&x, &host_ids).is_err());
     Ok(())
 }

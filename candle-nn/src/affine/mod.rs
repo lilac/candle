@@ -77,7 +77,17 @@
 //! `CANDLE_AFFINE_ASSUME_AVX2=1` assumes AVX2 and FMA on x86_64 without asking the CPU (Rosetta 2
 //! executes AVX2 code but does not report it).
 //!
-//! Other devices (Metal, CUDA) currently use a correct but unoptimized generic path: the weights
+//! Metal tensors (feature `metal`) use dedicated GPU kernels (`candle_metal_kernels`) for every
+//! operation: matrix-vector kernels for a few activation rows, a tiled matrix-matrix kernel for
+//! more, an embedding gather and a dequantization kernel. Nothing is dequantized on the CPU and the
+//! packed weights are read directly, so a call costs the time of streaming the quantized weights
+//! once. [`AffineQTensor::quantize`] is the one exception, it runs on the CPU (it is meant for
+//! load time). The scales and biases may have a different float dtype than the activations. Row
+//! numbers that live on the GPU (`gather_dequantize`, `matmul_t_rows`) are not validated on the
+//! host, which would force a synchronization: rows that are out of range give zeros there, row
+//! numbers on the CPU are validated and uploaded as usual.
+//!
+//! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements
 //! of device memory per dtype), and ordinary dense matmuls run on the device; embedding lookups and
 //! candidate-row products gather the packed rows on the device and dequantize only those on the
@@ -115,6 +125,8 @@ mod cpu;
 mod dequant;
 mod format;
 mod generic;
+#[cfg(feature = "metal")]
+mod metal;
 mod qmm;
 #[cfg(target_arch = "x86_64")]
 mod qmm_avx2;
@@ -412,6 +424,17 @@ impl AffineQTensor {
         self.w.device().is_cpu()
     }
 
+    /// Whether the dedicated Metal kernels handle this tensor.
+    #[cfg(feature = "metal")]
+    fn is_metal(&self) -> bool {
+        self.w.device().is_metal()
+    }
+
+    #[cfg(not(feature = "metal"))]
+    fn is_metal(&self) -> bool {
+        false
+    }
+
     /// Runs `f` on a borrowed CPU view. The tensors must be on the CPU.
     fn with_cpu<R>(&self, f: impl FnOnce(&CpuQ<'_>) -> Result<R>) -> Result<R> {
         let (ws, wl) = self.w.storage_and_layout();
@@ -444,6 +467,10 @@ impl AffineQTensor {
         if self.is_cpu() {
             self.dequantize_cpu(None, dtype)
         } else {
+            #[cfg(feature = "metal")]
+            if self.is_metal() {
+                return metal::dequantize(self, dtype);
+            }
             generic::dequantize(self, dtype)
         }
     }
@@ -513,6 +540,10 @@ impl AffineQTensor {
         if self.is_cpu() {
             self.matmul_cpu(x, None, out_dims)
         } else {
+            #[cfg(feature = "metal")]
+            if self.is_metal() {
+                return metal::matmul_t(self, x, out_dims);
+            }
             generic::matmul_t(self, x, out_dims)
         }
     }
@@ -521,16 +552,23 @@ impl AffineQTensor {
     /// as used by self-normalized language model heads that score a handful of candidates.
     ///
     /// `rows` holds row numbers (`U8`, `U32` or `I64`, any shape, flattened); every number must be
-    /// smaller than `n`, otherwise an error is returned. Like [`Self::matmul_t`], `x` may have any
-    /// leading dimensions, which are preserved: the result has shape `[.., rows.len()]`.
+    /// smaller than `n`, otherwise an error is returned (for row numbers that live on a Metal
+    /// device nothing is checked, see the [module documentation](self): such rows give zeros).
+    /// Like [`Self::matmul_t`], `x` may have any leading dimensions, which are preserved: the result
+    /// has shape `[.., rows.len()]`.
     pub fn matmul_t_rows(&self, x: &Tensor, rows: &Tensor) -> Result<Tensor> {
         let m = self.check_x(x)?;
-        let idx = parse_indices(rows, self.n)?;
+        let count = rows.elem_count();
         let mut out_dims = x.dims().to_vec();
-        *out_dims.last_mut().expect("rank >= 1") = idx.len();
-        if m == 0 || idx.is_empty() {
+        *out_dims.last_mut().expect("rank >= 1") = count;
+        if m == 0 || count == 0 {
             return Tensor::zeros(out_dims, x.dtype(), x.device());
         }
+        #[cfg(feature = "metal")]
+        if self.is_metal() {
+            return metal::matmul_t_rows(self, x, rows, out_dims);
+        }
+        let idx = parse_indices(rows, self.n)?;
         if self.is_cpu() {
             self.matmul_cpu(x, Some(&idx), out_dims)
         } else {
@@ -547,15 +585,20 @@ impl AffineQTensor {
     /// Like [`Self::gather_dequantize`] with an explicit output dtype (F16, BF16 or F32).
     ///
     /// `ids` may be `U8`, `U32` or non-negative `I64` of any shape (including scalars); an id that
-    /// is not smaller than `n` yields an error.
+    /// is not smaller than `n` yields an error (ids that live on a Metal device are not checked,
+    /// see the [module documentation](self): such rows are zeros).
     pub fn gather_dequantize_to(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
         check_float_dtype("dtype", dtype)?;
-        let idx = parse_indices(ids, self.n)?;
         let mut out_dims = ids.dims().to_vec();
         out_dims.push(self.k);
-        if idx.is_empty() {
+        if ids.elem_count() == 0 {
             return Tensor::zeros(out_dims, dtype, self.device());
         }
+        #[cfg(feature = "metal")]
+        if self.is_metal() {
+            return metal::gather_dequantize(self, ids, dtype, out_dims);
+        }
+        let idx = parse_indices(ids, self.n)?;
         if self.is_cpu() {
             self.dequantize_cpu(Some(&idx), dtype)?.reshape(out_dims)
         } else {
