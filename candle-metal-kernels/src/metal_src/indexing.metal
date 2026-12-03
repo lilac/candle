@@ -358,3 +358,60 @@ INDEX_ADD_OP(ia_u8_u8, uint8_t, uint8_t)
 #if defined(__HAVE_BFLOAT__)
 INDEX_ADD_OP(ia_u8_bf16, uint8_t, bfloat)
 #endif
+
+// KV cache append with a start offset per batch row, one dispatch for the whole batch:
+//   cache[b, h, offsets[b] + t, :] = src[b, h, t, :]
+// The rows are copied as words of W bytes (1, 2, 4 or 16, chosen from the alignment by the host); the
+// strides are in words. A batch row whose offset is negative or leaves no room for the t tokens
+// (offsets[b] + t > max_len) is left untouched.
+struct KvAppendRowsParams {
+    uint h;
+    uint t;
+    uint row_words;
+    uint max_len;
+    uint n;
+    uint _pad;
+    int64_t cache_strides[3]; // batch, head, token
+    int64_t src_strides[3];
+};
+
+template<typename W>
+METAL_FUNC void kv_append_rows(
+    constant KvAppendRowsParams &p,
+    device const W *src,
+    device const int *offsets,
+    device W *cache,
+    uint idx
+) {
+    if (idx >= p.n) {
+        return;
+    }
+    const uint w = idx % p.row_words;
+    const uint r = idx / p.row_words; // row over (b, h, t)
+    const uint t = r % p.t;
+    const uint bh = r / p.t;
+    const uint h = bh % p.h;
+    const uint b = bh / p.h;
+    const int off = offsets[b];
+    if (off < 0 || uint(off) + p.t > p.max_len) {
+        return;
+    }
+    cache[b * p.cache_strides[0] + h * p.cache_strides[1] + (uint(off) + t) * p.cache_strides[2] + w] =
+        src[b * p.src_strides[0] + h * p.src_strides[1] + t * p.src_strides[2] + w];
+}
+
+#define KV_APPEND_ROWS(NAME, WORD) \
+kernel void NAME( \
+    constant KvAppendRowsParams &p, \
+    device const WORD *src, \
+    device const int *offsets, \
+    device WORD *cache, \
+    uint idx [[thread_position_in_grid]] \
+) { \
+    kv_append_rows<WORD>(p, src, offsets, cache, idx); \
+}
+
+KV_APPEND_ROWS(kv_append_rows_w1, uint8_t)
+KV_APPEND_ROWS(kv_append_rows_w2, uint16_t)
+KV_APPEND_ROWS(kv_append_rows_w4, uint32_t)
+KV_APPEND_ROWS(kv_append_rows_w16, uint4)

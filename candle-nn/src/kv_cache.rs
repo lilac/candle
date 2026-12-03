@@ -1,6 +1,6 @@
 //! Cache Implementations
 //!
-use candle::{DType, Device, Result, Tensor};
+use candle::{CpuStorage, DType, Device, Layout, Result, Tensor};
 
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -1139,4 +1139,184 @@ pub fn rope_i_inplace(data: &mut [f32], cos: &[f32], sin: &[f32], num_heads: usi
             data[base + 2 * i + 1] = b * cos[i] + a * sin[i];
         }
     }
+}
+
+/// In-place op of [`kv_append_rows`], `dst` is the cache.
+struct KvAppendRows;
+
+impl KvAppendRows {
+    /// The `b` offsets as `i64`, whatever the (u32 / i32) dtype of `offsets`.
+    fn cpu_offsets(off: &CpuStorage, l: &Layout, b: usize) -> Result<Vec<i64>> {
+        let (o1, o2) = l.contiguous_offsets().ok_or_else(|| {
+            candle::Error::Msg("kv_append_rows: offsets must be contiguous".into())
+        })?;
+        let offsets: Vec<i64> = match off {
+            CpuStorage::U32(v) => v[o1..o2].iter().map(|&x| x as i64).collect(),
+            CpuStorage::I32(v) => v[o1..o2].iter().map(|&x| x as i64).collect(),
+            _ => candle::bail!("kv_append_rows: offsets must be u32 or i32"),
+        };
+        if offsets.len() != b {
+            candle::bail!(
+                "kv_append_rows: {} offsets for {b} batch rows",
+                offsets.len()
+            )
+        }
+        Ok(offsets)
+    }
+}
+
+impl candle::InplaceOp3 for KvAppendRows {
+    fn name(&self) -> &'static str {
+        "kv-append-rows"
+    }
+
+    fn cpu_fwd(
+        &self,
+        dst: &mut CpuStorage,
+        dl: &Layout,
+        src: &CpuStorage,
+        sl: &Layout,
+        off: &CpuStorage,
+        ol: &Layout,
+    ) -> Result<()> {
+        fn copy<T: Copy>(
+            dst: &mut [T],
+            dl: &Layout,
+            src: &[T],
+            sl: &Layout,
+            offsets: &[i64],
+        ) -> Result<()> {
+            let (b, h, max_len, d) = dl.shape().dims4()?;
+            let t = sl.dim(2)?;
+            let (ds, ss) = (dl.stride(), sl.stride());
+            for (bi, &off) in offsets.iter().enumerate().take(b) {
+                if off < 0 || off as usize + t > max_len {
+                    continue;
+                }
+                for hi in 0..h {
+                    for ti in 0..t {
+                        let d0 = dl.start_offset()
+                            + bi * ds[0]
+                            + hi * ds[1]
+                            + (off as usize + ti) * ds[2];
+                        let s0 = sl.start_offset() + bi * ss[0] + hi * ss[1] + ti * ss[2];
+                        dst[d0..d0 + d].copy_from_slice(&src[s0..s0 + d]);
+                    }
+                }
+            }
+            Ok(())
+        }
+        let offsets = Self::cpu_offsets(off, ol, dl.dim(0)?)?;
+        macro_rules! dispatch {
+            ($($variant:ident),*) => {
+                match (dst, src) {
+                    $((CpuStorage::$variant(d), CpuStorage::$variant(s)) => copy(d, dl, s, sl, &offsets),)*
+                    _ => candle::bail!("kv_append_rows: unsupported or mismatching dtypes"),
+                }
+            };
+        }
+        dispatch!(U8, U32, I16, I32, I64, BF16, F16, F32, F64)
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        dst: &mut candle::MetalStorage,
+        dl: &Layout,
+        src: &candle::MetalStorage,
+        sl: &Layout,
+        off: &candle::MetalStorage,
+        ol: &Layout,
+    ) -> Result<()> {
+        use candle::backend::BackendStorage;
+        use candle_metal_kernels::KvAppendOperand;
+        let device = dst.device();
+        let (b, h, max_len, d) = dl.shape().dims4()?;
+        let t = sl.dim(2)?;
+        let elem_size = dst.dtype().size_in_bytes();
+        let strides3 = |l: &Layout| [l.stride()[0], l.stride()[1], l.stride()[2]];
+        let encoder = device.command_encoder()?;
+        encoder.set_label("kv_append_rows");
+        candle_metal_kernels::call_kv_append_rows(
+            device.metal_device(),
+            &encoder,
+            device.kernels(),
+            (b, h, t, d),
+            max_len,
+            elem_size,
+            KvAppendOperand {
+                buffer: dst.buffer(),
+                offset_in_bytes: dl.start_offset() * elem_size,
+                strides: strides3(dl),
+            },
+            KvAppendOperand {
+                buffer: src.buffer(),
+                offset_in_bytes: sl.start_offset() * elem_size,
+                strides: strides3(sl),
+            },
+            (off.buffer(), ol.start_offset() * 4),
+        )
+        .map_err(candle::Error::wrap)
+    }
+}
+
+/// Appends `src` `[batch, heads, t, head_dim]` to the preallocated `cache`
+/// `[batch, heads, max_len, head_dim]` in place, at a different position for every batch row:
+/// `cache[b, h, offsets[b] + i, :] = src[b, h, i, :]`.
+///
+/// `offsets` is a `[batch]` `u32` / `i32` tensor that stays on the device, so rows of different
+/// lengths (ragged beams) are written by a single dispatch instead of one `slice_set` per row.
+/// A batch row whose offset is negative or leaves no room for the `t` new tokens
+/// (`offsets[b] + t > max_len`) is left untouched, which also lets inactive rows of a fixed size
+/// batch skip the write (the offsets are not read back to check them).
+///
+/// `cache` and `src` have to be distinct tensors that do not share their storage (this is
+/// rejected), both can be arbitrarily strided views (for instance the `[b, h, t, d]` transposed
+/// from `[b, t, h, d]`) as long as the last dimension is contiguous. All the writes of the batch
+/// are ordered with the previous and the following reads and writes of `cache` (e.g. an
+/// attention over a `narrow` of it).
+pub fn kv_append_rows(cache: &Tensor, src: &Tensor, offsets: &Tensor) -> Result<()> {
+    let (b, h, _max_len, d) = cache.dims4()?;
+    let (sb, sh, t, sd) = src.dims4()?;
+    if (sb, sh, sd) != (b, h, d) {
+        candle::bail!(
+            "kv_append_rows: src {:?} does not match the cache {:?} (batch, heads, head_dim)",
+            src.shape(),
+            cache.shape()
+        )
+    }
+    if t > cache.dim(2)? {
+        candle::bail!(
+            "kv_append_rows: {t} new tokens do not fit in a cache of {} tokens",
+            cache.dim(2)?
+        )
+    }
+    if cache.dtype() != src.dtype() {
+        candle::bail!(
+            "kv_append_rows: dtype mismatch, cache {:?} src {:?}",
+            cache.dtype(),
+            src.dtype()
+        )
+    }
+    if offsets.dims() != [b] && offsets.dims() != [b, 1] {
+        candle::bail!(
+            "kv_append_rows: offsets has to be [batch] (or [batch, 1]), got {:?} for a batch of {b}",
+            offsets.shape()
+        )
+    }
+    if !matches!(offsets.dtype(), DType::U32 | DType::I32) {
+        candle::bail!(
+            "kv_append_rows: offsets must be u32 or i32, got {:?}",
+            offsets.dtype()
+        )
+    }
+    if !offsets.is_contiguous() {
+        candle::bail!("kv_append_rows: offsets has to be contiguous")
+    }
+    for (t, name) in [(cache, "cache"), (src, "src")] {
+        if d > 1 && t.stride()[3] != 1 {
+            candle::bail!("kv_append_rows: {name} has to be contiguous in the last dim")
+        }
+    }
+    cache.inplace_op3(src, offsets, &KvAppendRows)
 }
