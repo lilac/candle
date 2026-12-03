@@ -16,6 +16,7 @@
 //!
 
 pub mod activation;
+pub mod affine;
 pub mod attention;
 pub mod batch_norm;
 pub mod conv;
