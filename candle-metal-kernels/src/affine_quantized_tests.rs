@@ -558,3 +558,167 @@ fn gather_rows_copies_packed_rows() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Bounds
+// ---------------------------------------------------------------------------------------------
+
+/// A buffer holding `data` surrounded by `PAD` bytes of 0xFF on both sides (NaN for any float
+/// dtype, all ones for packed values), together with the offset of `data` in it.
+const PAD: usize = 4096;
+
+fn windowed(device: &Device, data: &[u8]) -> (Buffer, usize) {
+    let mut bytes = vec![0xFFu8; PAD + data.len() + PAD];
+    bytes[PAD..PAD + data.len()].copy_from_slice(data);
+    (
+        device
+            .new_buffer_with_data(
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                RESOURCE_OPTIONS,
+            )
+            .unwrap(),
+        PAD,
+    )
+}
+
+fn as_bytes<T>(v: &[T]) -> Vec<u8> {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        .to_vec()
+}
+
+fn dtype_bytes(dtype: DType, v: &[f64]) -> Vec<u8> {
+    match dtype {
+        DType::F16 => as_bytes(&v.iter().map(|&x| f16::from_f64(x)).collect::<Vec<_>>()),
+        DType::BF16 => as_bytes(&v.iter().map(|&x| bf16::from_f64(x)).collect::<Vec<_>>()),
+        _ => as_bytes(&v.iter().map(|&x| x as f32).collect::<Vec<_>>()),
+    }
+}
+
+/// Runs the product with every input and the output in exact-size windows of larger buffers whose
+/// surroundings are poisoned. Returns the bytes of the result and whether the poison around the
+/// output is untouched.
+///
+/// `x_missing` values are cut off the end of the window of the activations, which makes a kernel
+/// read the poison (the negative control of the test below).
+fn run_windowed_matmul(
+    device: &Device,
+    kernels: &Kernels,
+    q: &HostQ,
+    x: &[f64],
+    m: usize,
+    x_missing: usize,
+) -> (Vec<u8>, bool) {
+    let spec = q.spec;
+    let (wb, wo) = windowed(device, &as_bytes(&q.words));
+    let (sb, so) = windowed(device, &dtype_bytes(spec.scale_dtype, &q.scales));
+    let (bb, bo_) = windowed(device, &dtype_bytes(spec.scale_dtype, &q.biases));
+    let (xb, xo) = windowed(device, &dtype_bytes(spec.dtype, &x[..x.len() - x_missing]));
+    let out_bytes = m * q.n * dtype_size(spec.dtype);
+    let (ob, oo) = windowed(device, &vec![0u8; out_bytes]);
+    run(device, |encoder| {
+        call_affine_matmul_t(
+            device,
+            encoder,
+            kernels,
+            spec,
+            (m, q.n, q.k),
+            BufferOffset {
+                buffer: &xb,
+                offset_in_bytes: xo,
+            },
+            BufferOffset {
+                buffer: &wb,
+                offset_in_bytes: wo,
+            },
+            BufferOffset {
+                buffer: &sb,
+                offset_in_bytes: so,
+            },
+            BufferOffset {
+                buffer: &bb,
+                offset_in_bytes: bo_,
+            },
+            BufferOffset {
+                buffer: &ob,
+                offset_in_bytes: oo,
+            },
+        )
+    });
+    let all = read::<u8>(&ob, PAD + out_bytes + PAD);
+    let intact =
+        all[..PAD].iter().all(|&b| b == 0xFF) && all[PAD + out_bytes..].iter().all(|&b| b == 0xFF);
+    (all[PAD..PAD + out_bytes].to_vec(), intact)
+}
+
+fn run_plain_matmul(device: &Device, kernels: &Kernels, q: &HostQ, x: &[f64], m: usize) -> Vec<u8> {
+    let spec = q.spec;
+    let (w, s, b) = q.buffers(device);
+    let xb = from_f64(spec.dtype, device, x);
+    let out_bytes = m * q.n * dtype_size(spec.dtype);
+    let out = zero_buffer(device, out_bytes);
+    run(device, |encoder| {
+        call_affine_matmul_t(
+            device,
+            encoder,
+            kernels,
+            spec,
+            (m, q.n, q.k),
+            bo(&xb),
+            bo(&w),
+            bo(&s),
+            bo(&b),
+            bo(&out),
+        )
+    });
+    read::<u8>(&out, out_bytes)
+}
+
+/// The kernels neither read nor write outside the buffers they are given: with the inputs and the
+/// output in exact windows of poisoned buffers (NaN scales, biases and activations, all-ones packed
+/// values) the result is bit for bit the result with clean buffers, and the poison around the output
+/// is intact. K = 896 is not a multiple of the largest block (512 values) of the vector kernels.
+#[test]
+fn kernels_stay_in_bounds() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(7);
+    for bits in [1usize, 3, 4, 6, 8] {
+        for (n, k) in [
+            (37usize, 896usize),
+            (1024, 896),
+            (9, 192),
+            (8, 1024),
+            (130, 3072),
+        ] {
+            let spec = AffineQuantSpec {
+                bits,
+                group_size: 64,
+                dtype: DType::F16,
+                scale_dtype: DType::F16,
+            };
+            let q = HostQ::random(&mut rng, spec, n, k);
+            for m in [1usize, 2, 3, 5, 8, 12, 16, 17, 33, 40] {
+                let x: Vec<f64> = (0..m * k)
+                    .map(|_| round_to(DType::F16, rng.normal()))
+                    .collect();
+                let want = run_plain_matmul(&device, &kernels, &q, &x, m);
+                let (got, intact) = run_windowed_matmul(&device, &kernels, &q, &x, m, 0);
+                assert!(
+                    intact,
+                    "bits={bits} n={n} k={k} m={m}: a kernel wrote outside its output"
+                );
+                assert!(
+                    got == want,
+                    "bits={bits} n={n} k={k} m={m}: result depends on memory around the inputs"
+                );
+                // The test would notice a read past the end of the activations.
+                let (short, _) = run_windowed_matmul(&device, &kernels, &q, &x, m, 8);
+                assert!(
+                    short != want,
+                    "bits={bits} n={n} k={k} m={m}: the poison does not reach the result"
+                );
+            }
+        }
+    }
+}
