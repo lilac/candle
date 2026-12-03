@@ -57,6 +57,12 @@ fn read<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
     unsafe { std::slice::from_raw_parts(ptr, n) }.to_vec()
 }
 
+/// The scratch memory `call_affine_matmul_t` wants for this product, if any.
+fn workspace(device: &Device, spec: AffineQuantSpec, mnk: (usize, usize, usize)) -> Option<Buffer> {
+    let bytes = affine_matmul_t_workspace_bytes(device, spec, mnk);
+    (bytes > 0).then(|| zero_buffer(device, bytes))
+}
+
 fn bo(buffer: &Buffer) -> BufferOffset<'_> {
     BufferOffset {
         buffer,
@@ -365,6 +371,7 @@ fn check_matmul(rng: &mut Rng, device: &Device, kernels: &Kernels, q: &HostQ, m:
     let (w, s, b) = q.buffers(device);
     let xb = from_f64(spec.dtype, device, &x);
     let out = zero_buffer(device, m * q.n * dtype_size(spec.dtype));
+    let workspace = workspace(device, spec, (m, q.n, q.k));
     run(device, |encoder| {
         call_affine_matmul_t(
             device,
@@ -377,6 +384,7 @@ fn check_matmul(rng: &mut Rng, device: &Device, kernels: &Kernels, q: &HostQ, m:
             bo(&s),
             bo(&b),
             bo(&out),
+            workspace.as_ref(),
         )
     });
     let got_all = to_f64(spec.dtype, &out, m * q.n);
@@ -616,6 +624,7 @@ fn run_windowed_matmul(
     let (xb, xo) = windowed(device, &dtype_bytes(spec.dtype, &x[..x.len() - x_missing]));
     let out_bytes = m * q.n * dtype_size(spec.dtype);
     let (ob, oo) = windowed(device, &vec![0u8; out_bytes]);
+    let workspace = workspace(device, spec, (m, q.n, q.k));
     run(device, |encoder| {
         call_affine_matmul_t(
             device,
@@ -643,6 +652,7 @@ fn run_windowed_matmul(
                 buffer: &ob,
                 offset_in_bytes: oo,
             },
+            workspace.as_ref(),
         )
     });
     let all = read::<u8>(&ob, PAD + out_bytes + PAD);
@@ -657,6 +667,7 @@ fn run_plain_matmul(device: &Device, kernels: &Kernels, q: &HostQ, x: &[f64], m:
     let xb = from_f64(spec.dtype, device, x);
     let out_bytes = m * q.n * dtype_size(spec.dtype);
     let out = zero_buffer(device, out_bytes);
+    let workspace = workspace(device, spec, (m, q.n, q.k));
     run(device, |encoder| {
         call_affine_matmul_t(
             device,
@@ -669,6 +680,7 @@ fn run_plain_matmul(device: &Device, kernels: &Kernels, q: &HostQ, x: &[f64], m:
             bo(&s),
             bo(&b),
             bo(&out),
+            workspace.as_ref(),
         )
     });
     read::<u8>(&out, out_bytes)

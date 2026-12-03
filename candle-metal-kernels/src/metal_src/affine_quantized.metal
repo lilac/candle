@@ -1027,35 +1027,46 @@ instantiate_qmv_wide(4)
 instantiate_qmv_wide(5)
 
 ///////////////////////////////////////////////////////////////////////////////
-// Matrix-matrix product for larger M (tile kernel with simdgroup matrices)
+// Matrix-matrix product for larger M (tile kernels with simdgroup matrices)
 ///////////////////////////////////////////////////////////////////////////////
 
-// y[M, N] = x[M, K] . W[N, K]^T. A threadgroup of 4 simdgroups computes a 32 x 32 tile of y,
-// stepping through K by 32: the tile of x and the dequantized tile of W (both as float, so the
-// weights are not rounded to the activation type) go through threadgroup memory and every
-// simdgroup accumulates a 16 x 16 quarter with 8 x 8 simdgroup matrices.
+// y[M, N] = x[M, K] . W[N, K]^T over the range [k_begin, k_end) of K. A threadgroup of 4
+// simdgroups computes a 32 x 32 tile of y, stepping through K by 32: the tile of x (in the
+// activation type, which is exact) and the dequantized tile of W (as float, so the weights are not
+// rounded to the activation type) go through threadgroup memory, and every simdgroup accumulates a
+// 16 x 16 quarter in float with 8 x 8 simdgroup matrices. The layout of the matrix fragments
+// (2 consecutive elements of a row per thread) is the one of MLX's BlockMMA.
 // grid = (ceil(N / 32), ceil(M / 32)), threadgroup = 128 threads. K must be a multiple of 32 and
 // `x` 16-byte aligned.
-template <bool aligned_n>
-[[kernel]] void affine_qmm_t(
-    const device uint32_t* w [[buffer(0)]],
-    const device S* scales [[buffer(1)]],
-    const device S* biases [[buffer(2)]],
-    const device T* x [[buffer(3)]],
-    device T* y [[buffer(4)]],
-    const constant int& K [[buffer(5)]],
-    const constant int& N [[buffer(6)]],
-    const constant int& M [[buffer(7)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint lid [[thread_index_in_threadgroup]]) {
-  constexpr int BM = 32;
-  constexpr int BN = 32;
-  constexpr int BK = 32;
-  constexpr int LD = BK + 4;
+AFFINE_CONST int QMM_BM = 32;
+AFFINE_CONST int QMM_BN = 32;
+AFFINE_CONST int QMM_BK = 32;
+AFFINE_CONST int QMM_LDX = QMM_BK + 16 / sizeof(T);
+AFFINE_CONST int QMM_LDW = QMM_BK + 4;
 
-  threadgroup float Xs[BM * LD];
-  threadgroup float Ws[BN * LD];
+template <bool aligned_n, typename OutT>
+METAL_FUNC void qmm_t_impl(
+    threadgroup T* Xs,
+    threadgroup float* Ws,
+    const device uint32_t* w,
+    const device S* scales,
+    const device S* biases,
+    const device T* x,
+    device OutT* y,
+    int K,
+    int N,
+    int M,
+    int k_begin,
+    int k_end,
+    uint3 tid,
+    uint simd_gid,
+    uint simd_lid,
+    uint lid) {
+  constexpr int BM = QMM_BM;
+  constexpr int BN = QMM_BN;
+  constexpr int BK = QMM_BK;
+  constexpr int LDX = QMM_LDX;
+  constexpr int LDW = QMM_LDW;
 
   const int row0 = tid.y * BM;
   const int col0 = tid.x * BN;
@@ -1063,7 +1074,6 @@ template <bool aligned_n>
   // Loader roles: thread `lid` loads 8 consecutive values of tile row `lr` at column `lc`.
   const int lr = lid / 4;
   const int lc = (lid % 4) * 8;
-
   const int xrow = row0 + lr;
   const int wrow = col0 + lr;
   const bool x_ok = xrow < M;
@@ -1076,39 +1086,45 @@ template <bool aligned_n>
       (const device uint8_t*)w + (size_t)(w_ok ? wrow : 0) * bytes_per_row + lc * BITS / 8;
   const device S* sp = scales + (size_t)(w_ok ? wrow : 0) * groups_per_row + lc / GROUP_SIZE;
   const device S* bp = biases + (size_t)(w_ok ? wrow : 0) * groups_per_row + lc / GROUP_SIZE;
+  threadgroup T* xd = Xs + lr * LDX + lc;
+  threadgroup float* wd = Ws + lr * LDW + lc;
 
-  const int sm = simd_gid / 2; // row half of the 32 x 32 tile
-  const int sn = simd_gid % 2; // column half
+  // Position of the thread in the 8 x 8 fragments and of its simdgroup in the tile.
+  const short qid = simd_lid / 4;
+  const short fm = (qid & 4) + ((simd_lid / 2) % 4);
+  const short fn = (qid & 2) * 2 + (simd_lid % 2) * 2;
+  const int sm = (simd_gid / 2) * 16; // row offset of the quarter
+  const int sn = (simd_gid % 2) * 16; // column offset
 
   simdgroup_float8x8 acc[2][2];
+#pragma unroll
   for (int i = 0; i < 2; i++) {
+#pragma unroll
     for (int j = 0; j < 2; j++) {
       acc[i][j] = simdgroup_float8x8(0);
     }
   }
 
-  for (int k0 = 0; k0 < K; k0 += BK) {
+  for (int k0 = k_begin; k0 < k_end; k0 += BK) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup float* xd = Xs + lr * LD + lc;
-    threadgroup float* wd = Ws + lr * LD + lc;
     if (x_ok) {
       const vec<T, 8> xv = *(const device vec<T, 8>*)(xp + k0);
+#pragma unroll
       for (int i = 0; i < 8; i++) {
-        xd[i] = float(xv[i]);
+        xd[i] = xv[i];
       }
     } else {
+#pragma unroll
       for (int i = 0; i < 8; i++) {
-        xd[i] = 0.0f;
+        xd[i] = T(0);
       }
     }
     if (w_ok) {
       dequantize_bytes<8>(
-          wp + k0 * BITS / 8,
-          float(sp[k0 / GROUP_SIZE]),
-          float(bp[k0 / GROUP_SIZE]),
-          wd);
+          wp + k0 * BITS / 8, float(sp[k0 / GROUP_SIZE]), float(bp[k0 / GROUP_SIZE]), wd);
     } else {
+#pragma unroll
       for (int i = 0; i < 8; i++) {
         wd[i] = 0.0f;
       }
@@ -1116,14 +1132,26 @@ template <bool aligned_n>
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#pragma unroll
     for (int kk = 0; kk < BK; kk += 8) {
       simdgroup_float8x8 a[2];
       simdgroup_float8x8 b[2];
-      simdgroup_load(a[0], Xs + (sm * 16) * LD + kk, LD);
-      simdgroup_load(a[1], Xs + (sm * 16 + 8) * LD + kk, LD);
-      simdgroup_load(b[0], Ws + (sn * 16) * LD + kk, LD, ulong2(0, 0), true);
-      simdgroup_load(b[1], Ws + (sn * 16 + 8) * LD + kk, LD, ulong2(0, 0), true);
+#pragma unroll
       for (int i = 0; i < 2; i++) {
+        const threadgroup T* p = Xs + (sm + i * 8 + fm) * LDX + kk + fn;
+        a[i].thread_elements()[0] = float(p[0]);
+        a[i].thread_elements()[1] = float(p[1]);
+      }
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        // B[k][n] = Ws[n][k]: the thread holds k = fm, n = fn and fn + 1.
+        const threadgroup float* p = Ws + (sn + j * 8 + fn) * LDW + kk + fm;
+        b[j].thread_elements()[0] = p[0];
+        b[j].thread_elements()[1] = p[LDW];
+      }
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+#pragma unroll
         for (int j = 0; j < 2; j++) {
           simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
         }
@@ -1131,45 +1159,115 @@ template <bool aligned_n>
     }
   }
 
-  // Stage the result tile in threadgroup memory, then write it with bounds checks.
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  threadgroup float* Cs = Xs; // 32 rows of LD floats
+  // Every thread writes its two consecutive values of each fragment.
+#pragma unroll
   for (int i = 0; i < 2; i++) {
-    for (int j = 0; j < 2; j++) {
-      simdgroup_store(acc[i][j], Cs + (sm * 16 + 8 * i) * LD + sn * 16 + 8 * j, LD);
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  if (xrow < M) {
-    device T* yp = y + (size_t)xrow * N + col0 + lc;
-    const threadgroup float* cp = Cs + lr * LD + lc;
-    if (aligned_n || col0 + lc + 8 <= N) {
-      vec<T, 8> out;
-      for (int i = 0; i < 8; i++) {
-        out[i] = static_cast<T>(cp[i]);
-      }
-      // Only the alignment of the row start matters: N a multiple of 8 keeps it.
-      if ((N & 7) == 0) {
-        *(device vec<T, 8>*)yp = out;
-      } else {
-        for (int i = 0; i < 8; i++) {
-          yp[i] = out[i];
-        }
-      }
-    } else {
-      for (int i = 0; i < 8; i++) {
-        if (col0 + lc + i < N) {
-          yp[i] = static_cast<T>(cp[i]);
+    const int r = row0 + sm + i * 8 + fm;
+    if (r < M) {
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        const int c = col0 + sn + j * 8 + fn;
+        device OutT* yp = y + (size_t)r * N + c;
+        const thread auto& e = acc[i][j].thread_elements();
+        if (aligned_n || c + 1 < N) {
+          yp[0] = static_cast<OutT>(e[0]);
+          yp[1] = static_cast<OutT>(e[1]);
+        } else if (c < N) {
+          yp[0] = static_cast<OutT>(e[0]);
         }
       }
     }
   }
 }
 
-#define instantiate_qmm_t(name, aligned)                                     \
-  template [[host_name(name)]] [[kernel]] decltype(affine_qmm_t<aligned>)    \
+template <bool aligned_n>
+[[kernel]] void affine_qmm_t(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& M [[buffer(7)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup T Xs[QMM_BM * QMM_LDX];
+  threadgroup float Ws[QMM_BN * QMM_LDW];
+  qmm_t_impl<aligned_n, T>(
+      Xs, Ws, w, scales, biases, x, y, K, N, M, 0, K, tid, simd_gid, simd_lid, lid);
+}
+
+// Split-K variant for products that have too few tiles to fill the GPU: the threadgroups of the
+// z-th plane of the grid accumulate the K range [z * k_partition, (z + 1) * k_partition) (a whole
+// number of groups and of steps of 32, the last one takes what is left) into the plane z of the
+// float tensor `partials[split_k, M, N]`, which `affine_splitk_reduce` then sums.
+// grid = (ceil(N / 32), ceil(M / 32), split_k).
+template <bool aligned_n>
+[[kernel]] void affine_qmm_t_splitk(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device float* partials [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& M [[buffer(7)]],
+    const constant int& k_partition [[buffer(8)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup T Xs[QMM_BM * QMM_LDX];
+  threadgroup float Ws[QMM_BN * QMM_LDW];
+  const int k_begin = tid.z * k_partition;
+  const int k_end = min(K, k_begin + k_partition);
+  qmm_t_impl<aligned_n, float>(
+      Xs,
+      Ws,
+      w,
+      scales,
+      biases,
+      x,
+      partials + (size_t)tid.z * M * N,
+      K,
+      N,
+      M,
+      k_begin,
+      k_end,
+      tid,
+      simd_gid,
+      simd_lid,
+      lid);
+}
+
+// out[i] = sum over the `split_k` planes of `partials[plane, i]`, for `count = M * N` values.
+[[kernel]] void affine_splitk_reduce(
+    const device float* partials [[buffer(0)]],
+    device T* out [[buffer(1)]],
+    const constant uint& count [[buffer(2)]],
+    const constant uint& split_k [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= count) {
+    return;
+  }
+  float sum = 0;
+  for (uint z = 0; z < split_k; z++) {
+    sum += partials[(size_t)z * count + gid];
+  }
+  out[gid] = static_cast<T>(sum);
+}
+
+#define instantiate_qmm_t(name, aligned)                                  \
+  template [[host_name(name)]] [[kernel]] decltype(affine_qmm_t<aligned>) \
       affine_qmm_t<aligned>;
+#define instantiate_qmm_t_splitk(name, aligned)                                   \
+  template [[host_name(name)]] [[kernel]] decltype(affine_qmm_t_splitk<aligned>) \
+      affine_qmm_t_splitk<aligned>;
 
 instantiate_qmm_t("affine_qmm_t_aligned", true)
 instantiate_qmm_t("affine_qmm_t_unaligned", false)
+instantiate_qmm_t_splitk("affine_qmm_t_splitk_aligned", true)
+instantiate_qmm_t_splitk("affine_qmm_t_splitk_unaligned", false)

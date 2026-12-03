@@ -96,6 +96,30 @@ impl<'a> Matrix<'a> {
     }
 }
 
+/// Scratch memory for a product of `m` activation rows with `n` rows of a matrix (split-K partial
+/// sums of the matrix-matrix kernel), if the kernels want some.
+fn workspace(
+    device: &candle::MetalDevice,
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+) -> Result<Option<std::sync::Arc<candle_metal_kernels::metal::Buffer>>> {
+    let bytes = candle_metal_kernels::affine_matmul_t_workspace_bytes(
+        device.metal_device(),
+        spec,
+        (m, n, k),
+    );
+    if bytes == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        device
+            .new_buffer_builder()
+            .with_size(bytes)
+            .with_label("affine_matmul_t_workspace")
+            .build()?,
+    ))
+}
+
 /// `x[m, k] @ W^T`, applied to the activations.
 struct MatmulOp<'a>(&'a AffineQTensor);
 
@@ -121,18 +145,21 @@ impl CustomOp1 for MatmulOp<'_> {
             .build()?;
         let mat = Matrix::new(q);
         let (w, s, b) = mat.buffers()?;
+        let spec = spec(q, dtype)?;
+        let workspace = workspace(device, spec, (m, n, k))?;
         let encoder = device.command_encoder()?;
         candle_metal_kernels::call_affine_matmul_t(
             device.metal_device(),
             &encoder,
             device.kernels(),
-            spec(q, dtype)?,
+            spec,
             (m, n, k),
             buffer_offset(x, x_layout),
             w,
             s,
             b,
             BufferOffset::zero_offset(&out),
+            workspace.as_deref(),
         )
         .map_err(candle::Error::wrap)?;
         Ok((
@@ -199,6 +226,7 @@ impl CustomOp2 for MatmulRowsOp<'_> {
             .build()?;
         let mat = Matrix::new(q);
         let (w, s, b) = mat.buffers()?;
+        let workspace = workspace(device, spec, (m, count, k))?;
         let encoder = device.command_encoder()?;
         candle_metal_kernels::call_affine_gather_rows(
             device.metal_device(),
@@ -227,6 +255,7 @@ impl CustomOp2 for MatmulRowsOp<'_> {
             BufferOffset::zero_offset(&copy_s),
             BufferOffset::zero_offset(&copy_b),
             BufferOffset::zero_offset(&out),
+            workspace.as_deref(),
         )
         .map_err(candle::Error::wrap)?;
         Ok((
