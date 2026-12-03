@@ -193,6 +193,78 @@ fn ceil_div(a: usize, b: usize) -> usize {
     a.div_ceil(b)
 }
 
+/// The kernel that computes a product of `m` activation rows with a matrix of `n` rows and `k`
+/// values per row (see [`plan`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// One vector, simdgroups over 32 values of K each (`affine_qmv1_*`).
+    Qmv1 { rows_per_group: usize },
+    /// One vector per threadgroup row, MLX's `qmv_fast` / `qmv` (older GPUs).
+    Qmv,
+    /// A few vectors share every decoded weight (`affine_qmv_wide_*`): `vecs` per tile.
+    Wide { vecs: usize },
+    /// Simdgroup matrices with `wk` simdgroups splitting K and `tm` tiles of 8 vectors.
+    Mma { wk: usize, tm: usize },
+    /// 32 x 32 tiles, split along K when there are too few of them.
+    Qmm,
+}
+
+/// Number of activation rows up to which the simdgroup-matrix vector kernel beats the tile
+/// kernel (measured on an M5 Max for matrices of the size of a model layer; 48 rows are
+/// 6 tiles of 8 vectors).
+const MMA_MAX_ROWS: usize = 48;
+
+/// Chooses the kernel for a product.
+///
+/// On GPUs of generation 15 and later the table comes from measurements on an M5 Max (see the
+/// benchmarks `affine_benchmarks` in this crate): the simdgroup-matrix kernel
+/// ([`Plan::Mma`], after MLX's `qmv_mma`) reads the weights once for all the rows and is faster
+/// than the matrix-vector kernels from about 5 rows (from 3 for deep narrow matrices) and than the
+/// tile kernel up to 48 rows. It needs 2 to 8 bits, K a multiple of 128 and N a multiple of 8.
+/// Older GPUs use MLX's choices (their break-even points are those of its `get_qmv_batch_limit`
+/// and `use_qmv_mma`), which this machine could not measure.
+fn plan(device: &Device, spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> Plan {
+    let gen = gpu_generation(device).0;
+    let mma_ok = spec.bits >= 2 && k % 128 == 0 && n % 8 == 0;
+    let mma = |m: usize| Plan::Mma {
+        wk: if k >= 3072 && m <= 8 { 16 } else { 8 },
+        tm: ceil_div(m, 8),
+    };
+    if m == 1 {
+        return if gen >= 15 || !(n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0) {
+            // MLX's vector kernel is as fast where it applies and 1.5x slower where its fast
+            // variant does not (k not a multiple of its block, e.g. 896); the new kernel does not
+            // care about k.
+            Plan::Qmv1 {
+                rows_per_group: if n >= 16384 { 4 } else { 2 },
+            }
+        } else {
+            Plan::Qmv
+        };
+    }
+    if gen >= 15 {
+        if mma_ok && m <= MMA_MAX_ROWS && (m >= 5 || (k >= 2048 && n <= 2048)) {
+            return mma(m);
+        }
+        if m < qmv_batch_limit(k, n, device).max(8) && m <= 16 {
+            return Plan::Wide {
+                vecs: ceil_div(m, ceil_div(m, 8)),
+            };
+        }
+        return Plan::Qmm;
+    }
+    // Older GPUs: MLX's heuristics.
+    let big_enough = n >= 512 && k >= 512 && n * k >= 1 << 21;
+    if mma_ok && big_enough && (3..=16).contains(&m) {
+        return mma(m);
+    }
+    if m >= qmv_batch_limit(k, n, device) {
+        Plan::Qmm
+    } else {
+        Plan::Qmv
+    }
+}
+
 /// Split-K plan of the tile kernel: `(partitions, values of K per partition)` when the product has
 /// too few 32 x 32 tiles to fill the GPU (the choice of MLX: about 512 threadgroups, partitions
 /// that are whole numbers of groups and of steps of 32), `None` for the plain kernel.
@@ -215,7 +287,7 @@ pub fn affine_matmul_t_workspace_bytes(
     spec: AffineQuantSpec,
     (m, n, k): (usize, usize, usize),
 ) -> usize {
-    if m < qmv_batch_limit(k, n, device) {
+    if m == 0 || n == 0 || plan(device, spec, (m, n, k)) != Plan::Qmm {
         return 0;
     }
     splitk_plan(spec, (m, n, k)).map_or(0, |(split, _)| split * m * n * 4)
@@ -411,6 +483,30 @@ pub fn call_affine_gather_rows(
     Ok(())
 }
 
+/// Names of the instantiations of the simdgroup-matrix kernel.
+fn mma_kernel_name(wk: usize, tm: usize) -> &'static str {
+    match (wk, tm) {
+        (8, 1) => "affine_qmv_mma_wk8_tm1",
+        (8, 2) => "affine_qmv_mma_wk8_tm2",
+        (8, 3) => "affine_qmv_mma_wk8_tm3",
+        (8, 4) => "affine_qmv_mma_wk8_tm4",
+        (8, 5) => "affine_qmv_mma_wk8_tm5",
+        (8, 6) => "affine_qmv_mma_wk8_tm6",
+        (16, 1) => "affine_qmv_mma_wk16_tm1",
+        (16, 2) => "affine_qmv_mma_wk16_tm2",
+        (16, 3) => "affine_qmv_mma_wk16_tm3",
+        (16, 4) => "affine_qmv_mma_wk16_tm4",
+        (16, 5) => "affine_qmv_mma_wk16_tm5",
+        (16, 6) => "affine_qmv_mma_wk16_tm6",
+        (4, 1) => "affine_qmv_mma_wk4_tm1",
+        (4, 2) => "affine_qmv_mma_wk4_tm2",
+        (4, 3) => "affine_qmv_mma_wk4_tm3",
+        (4, 4) => "affine_qmv_mma_wk4_tm4",
+        (4, 5) => "affine_qmv_mma_wk4_tm5",
+        _ => "affine_qmv_mma_wk4_tm6",
+    }
+}
+
 /// `out[m, n] = x[m, k] . W[n, k]^T` with `W` quantized. `x` must be contiguous and 32-byte
 /// aligned, `out` a fresh buffer of `m * n` values of `spec.dtype`. `workspace` is scratch memory of
 /// at least [`affine_matmul_t_workspace_bytes`] bytes (not used by the vector kernels).
@@ -450,33 +546,25 @@ pub fn call_affine_matmul_t(
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     let (ki, ni, mi) = (k as i32, n as i32, m as i32);
+    let plan = plan(device, spec, (m, n, k));
+    let label = format!(
+        "{plan:?} {}b g{} m={m} n={n} k={k}",
+        spec.bits, spec.group_size
+    );
+    let _ = &label;
 
-    if m >= qmv_batch_limit(k, n, device) {
-        // Tile kernel: 32 x 32 output tiles.
-        let aligned_n = n % 32 == 0;
-        let tiles = MTLSize {
-            width: ceil_div(n, 32),
-            height: ceil_div(m, 32),
-            depth: 1,
-        };
-        let group = MTLSize {
-            width: 128,
-            height: 1,
-            depth: 1,
-        };
-        let split = splitk_plan(spec, (m, n, k))
-            .filter(|(split, _)| workspace.is_some_and(|ws| ws.length() >= split * m * n * 4));
-        if let (Some((split, k_partition)), Some(workspace)) = (split, workspace) {
-            let name = if aligned_n {
-                "affine_qmm_t_splitk_aligned"
+    match plan {
+        Plan::Qmv1 { rows_per_group } => {
+            let name = if rows_per_group == 4 {
+                "affine_qmv1_r2_s2"
             } else {
-                "affine_qmm_t_splitk_unaligned"
+                "affine_qmv1_r1_s2"
             };
             let pipeline = load(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
                 encoder,
-                "{name} {}b g{} m={m} n={n} k={k} split={split}",
+                "{name} {plan:?} {}b g{} m={m} n={n} k={k}",
                 spec.bits,
                 spec.group_size
             );
@@ -487,44 +575,80 @@ pub fn call_affine_matmul_t(
                     &scales,
                     &biases,
                     &x,
-                    Output::new(workspace),
+                    Output::from_buffer_offset(&out),
                     ki,
-                    ni,
-                    mi,
-                    k_partition as i32
+                    ni
                 )
             );
             encoder.dispatch_thread_groups(
                 MTLSize {
-                    depth: split,
-                    ..tiles
+                    width: ceil_div(n, rows_per_group),
+                    height: 1,
+                    depth: 1,
                 },
-                group,
+                MTLSize {
+                    width: 64,
+                    height: 1,
+                    depth: 1,
+                },
             );
-            let pipeline = load("affine_splitk_reduce")?;
-            encoder.set_compute_pipeline_state(&pipeline);
-            set_params!(
-                encoder,
-                (
-                    workspace,
-                    Output::from_buffer_offset(&out),
-                    (m * n) as u32,
-                    split as u32
-                )
-            );
-            let (grid, group) = crate::linear_split(&pipeline, m * n);
-            encoder.dispatch_thread_groups(grid, group);
-        } else {
-            let name = if aligned_n {
-                "affine_qmm_t_aligned"
+        }
+        Plan::Qmv => {
+            // One vector per threadgroup row, like MLX.
+            let fast = n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0;
+            let name = if fast {
+                "affine_qmv_fast"
             } else {
-                "affine_qmm_t_unaligned"
+                "affine_qmv"
             };
             let pipeline = load(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
                 encoder,
-                "{name} {}b g{} m={m} n={n} k={k}",
+                "{name} {plan:?} {}b g{} m={m} n={n} k={k}",
+                spec.bits,
+                spec.group_size
+            );
+            set_params!(
+                encoder,
+                (
+                    &w,
+                    &scales,
+                    &biases,
+                    &x,
+                    Output::from_buffer_offset(&out),
+                    ki,
+                    ni
+                )
+            );
+            encoder.dispatch_thread_groups(
+                MTLSize {
+                    width: m,
+                    height: ceil_div(n, 8),
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 2,
+                    depth: 1,
+                },
+            );
+        }
+        Plan::Wide { vecs } => {
+            let name = match vecs {
+                2 => "affine_qmv_wide_2",
+                3 => "affine_qmv_wide_3",
+                4 => "affine_qmv_wide_4",
+                5 => "affine_qmv_wide_5",
+                6 => "affine_qmv_wide_6",
+                7 => "affine_qmv_wide_7",
+                _ => "affine_qmv_wide_8",
+            };
+            let pipeline = load(name)?;
+            encoder.set_compute_pipeline_state(&pipeline);
+            debug_group!(
+                encoder,
+                "{name} {plan:?} {}b g{} m={m} n={n} k={k}",
                 spec.bits,
                 spec.group_size
             );
@@ -541,92 +665,149 @@ pub fn call_affine_matmul_t(
                     mi
                 )
             );
-            encoder.dispatch_thread_groups(tiles, group);
+            // 8 lanes reduce each row, so a threadgroup of 2 simdgroups covers 8 rows.
+            encoder.dispatch_thread_groups(
+                MTLSize {
+                    width: ceil_div(m, vecs),
+                    height: ceil_div(n, 8),
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: 2,
+                    depth: 1,
+                },
+            );
         }
-    } else if m == 1 || m >= 2 && gpu_generation(device).0 < 15 {
-        // One threadgroup of 2 simdgroups per vector and per 8 output rows.
-        let fast = n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0;
-        let name = if fast {
-            "affine_qmv_fast"
-        } else {
-            "affine_qmv"
-        };
-        let pipeline = load(name)?;
-        encoder.set_compute_pipeline_state(&pipeline);
-        debug_group!(
-            encoder,
-            "{name} {}b g{} m={m} n={n} k={k}",
-            spec.bits,
-            spec.group_size
-        );
-        set_params!(
-            encoder,
-            (
-                &w,
-                &scales,
-                &biases,
-                &x,
-                Output::from_buffer_offset(&out),
-                ki,
-                ni
-            )
-        );
-        encoder.dispatch_thread_groups(
-            MTLSize {
-                width: m,
-                height: ceil_div(n, 8),
+        Plan::Mma { wk, tm } => {
+            let name = mma_kernel_name(wk, tm);
+            let pipeline = load(name)?;
+            encoder.set_compute_pipeline_state(&pipeline);
+            debug_group!(
+                encoder,
+                "{name} {plan:?} {}b g{} m={m} n={n} k={k}",
+                spec.bits,
+                spec.group_size
+            );
+            set_params!(
+                encoder,
+                (
+                    &w,
+                    &scales,
+                    &biases,
+                    &x,
+                    Output::from_buffer_offset(&out),
+                    ki,
+                    ni,
+                    mi
+                )
+            );
+            encoder.dispatch_thread_groups(
+                MTLSize {
+                    width: n / 8,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: wk,
+                    depth: 1,
+                },
+            );
+        }
+        Plan::Qmm => {
+            // Tile kernel: 32 x 32 output tiles.
+            let aligned_n = n % 32 == 0;
+            let tiles = MTLSize {
+                width: ceil_div(n, 32),
+                height: ceil_div(m, 32),
                 depth: 1,
-            },
-            MTLSize {
-                width: 32,
-                height: 2,
+            };
+            let group = MTLSize {
+                width: 128,
+                height: 1,
                 depth: 1,
-            },
-        );
-    } else {
-        // 2 to 5 vectors per threadgroup tile share every decoded weight.
-        let n_tiles = ceil_div(m, 5);
-        let vecs = ceil_div(m, n_tiles);
-        let name = match vecs {
-            2 => "affine_qmv_wide_2",
-            3 => "affine_qmv_wide_3",
-            4 => "affine_qmv_wide_4",
-            _ => "affine_qmv_wide_5",
-        };
-        let pipeline = load(name)?;
-        encoder.set_compute_pipeline_state(&pipeline);
-        debug_group!(
-            encoder,
-            "{name} {}b g{} m={m} n={n} k={k}",
-            spec.bits,
-            spec.group_size
-        );
-        set_params!(
-            encoder,
-            (
-                &w,
-                &scales,
-                &biases,
-                &x,
-                Output::from_buffer_offset(&out),
-                ki,
-                ni,
-                mi
-            )
-        );
-        // 8 lanes reduce each row, so a threadgroup of 2 simdgroups covers 8 rows.
-        encoder.dispatch_thread_groups(
-            MTLSize {
-                width: ceil_div(m, vecs),
-                height: ceil_div(n, 8),
-                depth: 1,
-            },
-            MTLSize {
-                width: 32,
-                height: 2,
-                depth: 1,
-            },
-        );
+            };
+            let split = splitk_plan(spec, (m, n, k))
+                .filter(|(split, _)| workspace.is_some_and(|ws| ws.length() >= split * m * n * 4));
+            if let (Some((split, k_partition)), Some(workspace)) = (split, workspace) {
+                let name = if aligned_n {
+                    "affine_qmm_t_splitk_aligned"
+                } else {
+                    "affine_qmm_t_splitk_unaligned"
+                };
+                let pipeline = load(name)?;
+                encoder.set_compute_pipeline_state(&pipeline);
+                debug_group!(
+                    encoder,
+                    "{name} {plan:?} {}b g{} m={m} n={n} k={k} split={split}",
+                    spec.bits,
+                    spec.group_size
+                );
+                set_params!(
+                    encoder,
+                    (
+                        &w,
+                        &scales,
+                        &biases,
+                        &x,
+                        Output::new(workspace),
+                        ki,
+                        ni,
+                        mi,
+                        k_partition as i32
+                    )
+                );
+                encoder.dispatch_thread_groups(
+                    MTLSize {
+                        depth: split,
+                        ..tiles
+                    },
+                    group,
+                );
+                let pipeline = load("affine_splitk_reduce")?;
+                encoder.set_compute_pipeline_state(&pipeline);
+                set_params!(
+                    encoder,
+                    (
+                        workspace,
+                        Output::from_buffer_offset(&out),
+                        (m * n) as u32,
+                        split as u32
+                    )
+                );
+                let (grid, group) = crate::linear_split(&pipeline, m * n);
+                encoder.dispatch_thread_groups(grid, group);
+            } else {
+                let name = if aligned_n {
+                    "affine_qmm_t_aligned"
+                } else {
+                    "affine_qmm_t_unaligned"
+                };
+                let pipeline = load(name)?;
+                encoder.set_compute_pipeline_state(&pipeline);
+                debug_group!(
+                    encoder,
+                    "{name} {plan:?} {}b g{} m={m} n={n} k={k}",
+                    spec.bits,
+                    spec.group_size
+                );
+                set_params!(
+                    encoder,
+                    (
+                        &w,
+                        &scales,
+                        &biases,
+                        &x,
+                        Output::from_buffer_offset(&out),
+                        ki,
+                        ni,
+                        mi
+                    )
+                );
+                encoder.dispatch_thread_groups(tiles, group);
+            }
+        }
     }
     Ok(())
 }

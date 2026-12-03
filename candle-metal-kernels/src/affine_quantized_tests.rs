@@ -449,6 +449,39 @@ fn matmul_all_formats() {
     eprintln!("[affine matmul] worst error / allowed: {worst:.3}");
 }
 
+/// The simdgroup-matrix kernel (K a multiple of 128, N a multiple of 8) for every format, with row
+/// counts around the boundaries between the kernels.
+#[test]
+fn matmul_matrix_kernel_all_formats() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(8);
+    let mut worst = 0f64;
+    for bits in [2usize, 3, 4, 5, 6, 8] {
+        for group_size in SPECS_GROUPS {
+            for (dtype, scale_dtype) in [
+                (DType::F16, DType::F16),
+                (DType::BF16, DType::BF16),
+                (DType::F32, DType::F32),
+                (DType::F32, DType::F16),
+                (DType::F16, DType::F32),
+            ] {
+                let spec = AffineQuantSpec {
+                    bits,
+                    group_size,
+                    dtype,
+                    scale_dtype,
+                };
+                let q = HostQ::random(&mut rng, spec, 48, 256);
+                for m in [2usize, 3, 4, 5, 8, 9, 16, 17, 24, 32, 33, 40, 48, 49, 64] {
+                    worst = worst.max(check_matmul(&mut rng, &device, &kernels, &q, m));
+                }
+            }
+        }
+    }
+    eprintln!("[affine matmul, matrix kernel] worst error / allowed: {worst:.3}");
+}
+
 #[test]
 fn matmul_production_shapes() {
     let device = device();

@@ -51,6 +51,8 @@ typedef AFFINE_T T;
 typedef AFFINE_S S;
 
 #define AFFINE_CONST static constant constexpr const
+// Fully unroll a loop of constant length (so that arrays indexed by it stay in registers).
+#define AFFINE_UNROLL _Pragma("clang loop unroll(full)")
 
 AFFINE_CONST int BITS = AFFINE_BITS;
 AFFINE_CONST int GROUP_SIZE = AFFINE_GROUP;
@@ -922,6 +924,427 @@ inline void dequantize_bytes(const device uint8_t* w, float scale, float bias, W
   }
 }
 
+// Position (column, row) of a thread in an 8 x 8 simdgroup matrix: it holds two consecutive columns
+// of one row.
+METAL_FUNC short2 frag_coord(ushort simd_lane_id) {
+  const short qid = simd_lane_id / 4;
+  const short fm = (qid & 4) + ((simd_lane_id / 2) % 4);
+  const short fn = (qid & 2) * 2 + (simd_lane_id % 2) * 2;
+  return short2{fn, fm};
+}
+
+// D = A * B + C on 8 x 8 matrices held as the two elements of a thread (the fragments of
+// simdgroup matrices), like the helper of MLX's steel kernels.
+METAL_FUNC void frag_mma(
+    thread vec<float, 2>& D,
+    thread vec<float, 2>& A,
+    thread vec<float, 2>& B,
+    thread vec<float, 2>& C) {
+  simdgroup_float8x8 D_mat;
+  simdgroup_float8x8 A_mat;
+  simdgroup_float8x8 B_mat;
+  simdgroup_float8x8 C_mat;
+
+  reinterpret_cast<thread vec<float, 2>&>(A_mat.thread_elements()) = A;
+  reinterpret_cast<thread vec<float, 2>&>(B_mat.thread_elements()) = B;
+  reinterpret_cast<thread vec<float, 2>&>(C_mat.thread_elements()) = C;
+
+  simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
+
+  D = reinterpret_cast<thread vec<float, 2>&>(D_mat.thread_elements());
+}
+
+// Matrix-vector products with a few vectors (M <= 8 * TM) on simdgroup matrices, after
+// `affine_qmv_mma` of MLX 0.32.5 (mlx/backend/metal/kernels/quantized.h).
+//
+// A threadgroup of WK simdgroups computes BN consecutive output rows for all the vectors: the
+// weights are the 8 x 8 left matrix of a `simdgroup_multiply_accumulate` (8 rows by 8 values of
+// K), the activations the right matrix (8 values of K by 8 vectors, TM of them side by side), and
+// the simdgroups split K in steps of 128 values, reduced through threadgroup memory at the end.
+// Every thread decodes 32 values of K of its row with one wide load and keeps the values of K that
+// it needs as matrix fragments: the values of K are permuted, which is fine for a sum, so that a
+// thread reads contiguous memory for the weights and for the activations.
+//
+// Compared with the vector kernels, the weights are read once for all the vectors, the number of
+// threadgroups is N / BN (BN = 8: four times more than with 4 rows per simdgroup) and the K split
+// gives more independent work to narrow and deep matrices. The dequantized weights are float.
+// Requirements: 2 <= BITS <= 8, K a multiple of 128, N a multiple of BN, the activations and the
+// packed weights aligned to 16 bytes (32 for float activations) and the scales to 2 bytes.
+// grid = (N / BN), threadgroup = (32, WK).
+template <int WK, int BN, int TM>
+[[kernel]] void affine_qmv_mma(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& M [[buffer(7)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  static_assert(BN % 8 == 0, "BN should be divisible by 8");
+  static_assert(TM >= 1 && TM <= 6, "qmv_mma takes at most 48 rows");
+  static_assert(WK < 1 || (BITS >= 2 && BITS <= 8), "qmv_mma reads 2 to 8 bits");
+
+  typedef vec<float, 2> frag_t;
+  constexpr int BK = 128;
+  constexpr short TN = BN / 8;
+  // The 32 values of a thread take BITS words.
+  constexpr short words = BITS;
+  constexpr uint mask = (1 << BITS) - 1;
+
+  // Position of the thread in an 8 x 8 matrix: two consecutive columns of one row.
+  const short2 coord = frag_coord(simd_lid);
+  const short fn = coord.x;
+  const short fm = coord.y;
+  const int row_bytes = K / 8 * BITS;
+  const int row_scales = K / GROUP_SIZE;
+
+  const int y_col = tid.x * BN;
+  const device uint8_t* wl = (const device uint8_t*)w +
+      (y_col + fm) * static_cast<int64_t>(row_bytes) + 2 * fn * BITS;
+  const int64_t s_off = (y_col + fm) * static_cast<int64_t>(row_scales) + 16 * fn / GROUP_SIZE;
+  scales += s_off;
+  biases += s_off;
+  x += fn * static_cast<int64_t>(K) + 16 * fm;
+
+  bool x_rows[TM][2];
+  frag_t C[TN][TM];
+AFFINE_UNROLL
+  for (short mt = 0; mt < TM; mt++) {
+AFFINE_UNROLL
+    for (short j = 0; j < 2; j++) {
+      x_rows[mt][j] = 8 * mt + fn + j < M;
+    }
+AFFINE_UNROLL
+    for (short t = 0; t < TN; t++) {
+      C[t][mt] = frag_t(0);
+    }
+  }
+
+  for (int k = simd_gid * BK; k < K; k += WK * BK) {
+    vec<T, 8> xs[TM][2][2];
+AFFINE_UNROLL
+    for (short mt = 0; mt < TM; mt++) {
+AFFINE_UNROLL
+      for (short j = 0; j < 2; j++) {
+        const device T* xr = x + (8 * mt + j) * static_cast<int64_t>(K) + k;
+AFFINE_UNROLL
+        for (short h = 0; h < 2; h++) {
+          xs[mt][j][h] = x_rows[mt][j] ? *(const device vec<T, 8>*)(xr + 8 * h) : vec<T, 8>(T(0));
+        }
+      }
+    }
+    uint ws[TN][words];
+    float sc[TN];
+    float bs[TN];
+AFFINE_UNROLL
+    for (short t = 0; t < TN; t++) {
+      const device uint8_t* wt = wl + 8 * t * static_cast<int64_t>(row_bytes) + k / 8 * BITS;
+      if constexpr (words % 4 == 0) {
+AFFINE_UNROLL
+        for (short l = 0; l < words; l += 4) {
+          const uint4 v = *(const device uint4*)(wt + 4 * l);
+          ws[t][l] = v.x;
+          ws[t][l + 1] = v.y;
+          ws[t][l + 2] = v.z;
+          ws[t][l + 3] = v.w;
+        }
+      } else if constexpr (words % 2 == 0) {
+AFFINE_UNROLL
+        for (short l = 0; l < words; l += 2) {
+          const uint2 v = *(const device uint2*)(wt + 4 * l);
+          ws[t][l] = v.x;
+          ws[t][l + 1] = v.y;
+        }
+      } else {
+AFFINE_UNROLL
+        for (short l = 0; l < words; l++) {
+          ws[t][l] = ((const device uint*)wt)[l];
+        }
+      }
+      const int64_t si = 8 * t * static_cast<int64_t>(row_scales) + k / GROUP_SIZE;
+      sc[t] = float(scales[si]);
+      bs[t] = float(biases[si]);
+    }
+
+AFFINE_UNROLL
+    for (short g = 0; g < 4; g++) {
+      frag_t b[4][TM];
+AFFINE_UNROLL
+      for (short i = 0; i < 4; i++) {
+        const short f = 4 * g + i;
+AFFINE_UNROLL
+        for (short mt = 0; mt < TM; mt++) {
+          b[i][mt] =
+              frag_t(float(xs[mt][0][f / 8][f % 8]), float(xs[mt][1][f / 8][f % 8]));
+        }
+      }
+AFFINE_UNROLL
+      for (short t = 0; t < TN; t++) {
+        // p[i] holds the values 4g+i and 16+4g+i of the thread. With 0x6400 set each half reads
+        // as 1024 + q, and taking 1024 off again is exact.
+        uint p[4];
+        if constexpr (BITS == 4) {
+          const uint lo = ws[t][g / 2];
+          const uint hi = ws[t][2 + g / 2];
+          const uint q = (g % 2) == 0 ? (lo & 0xffff) | (hi << 16) : (lo >> 16) | (hi & 0xffff0000);
+AFFINE_UNROLL
+          for (short i = 0; i < 4; i++) {
+            p[i] = (q >> (4 * i)) & 0x000f000f;
+          }
+        } else if constexpr (BITS == 8) {
+AFFINE_UNROLL
+          for (short i = 0; i < 4; i++) {
+            p[i] = ((ws[t][g] >> (8 * i)) & 0xff) | (((ws[t][4 + g] >> (8 * i)) & 0xff) << 16);
+          }
+        } else {
+          // Values 4g to 4g+3 and 16+4g to 16+4g+3, which can span two words
+          uint q[2];
+AFFINE_UNROLL
+          for (short h = 0; h < 2; h++) {
+            const short bit = (16 * h + 4 * g) * BITS;
+            const short word = bit / 32;
+            const short shift = bit % 32;
+            q[h] = ws[t][word] >> shift;
+            if (shift + 4 * BITS > 32) {
+              q[h] |= ws[t][word + 1] << (32 - shift);
+            }
+          }
+AFFINE_UNROLL
+          for (short i = 0; i < 4; i++) {
+            p[i] = ((q[0] >> (BITS * i)) & mask) | (((q[1] >> (BITS * i)) & mask) << 16);
+          }
+        }
+AFFINE_UNROLL
+        for (short i = 0; i < 4; i++) {
+          const half2 v = as_type<half2>(p[i] | 0x64006400) - half2(1024.0h);
+          frag_t a(fma(float(v.x), sc[t], bs[t]), fma(float(v.y), sc[t], bs[t]));
+AFFINE_UNROLL
+          for (short mt = 0; mt < TM; mt++) {
+            frag_mma(C[t][mt], a, b[i][mt], C[t][mt]);
+          }
+        }
+      }
+    }
+  }
+
+  // Add up the partial results of the simdgroups.
+  constexpr int tile_elems = TN * TM * 2;
+  threadgroup float Ps[(WK - 1) * tile_elems * 32];
+  if (simd_gid > 0) {
+    threadgroup float* p = Ps + (simd_gid - 1) * tile_elems * 32 + simd_lid;
+AFFINE_UNROLL
+    for (short t = 0; t < TN; t++) {
+AFFINE_UNROLL
+      for (short mt = 0; mt < TM; mt++) {
+AFFINE_UNROLL
+        for (short j = 0; j < 2; j++) {
+          p[((t * TM + mt) * 2 + j) * 32] = C[t][mt][j];
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0) {
+    for (int s = 0; s < WK - 1; s++) {
+      const threadgroup float* p = Ps + s * tile_elems * 32 + simd_lid;
+AFFINE_UNROLL
+      for (short t = 0; t < TN; t++) {
+AFFINE_UNROLL
+        for (short mt = 0; mt < TM; mt++) {
+AFFINE_UNROLL
+          for (short j = 0; j < 2; j++) {
+            C[t][mt][j] += p[((t * TM + mt) * 2 + j) * 32];
+          }
+        }
+      }
+    }
+AFFINE_UNROLL
+    for (short mt = 0; mt < TM; mt++) {
+AFFINE_UNROLL
+      for (short j = 0; j < 2; j++) {
+        if (x_rows[mt][j]) {
+          device T* yr = y + (8 * mt + fn + j) * static_cast<int64_t>(N) + y_col + fm;
+AFFINE_UNROLL
+          for (short t = 0; t < TN; t++) {
+            yr[8 * t] = static_cast<T>(C[t][mt][j]);
+          }
+        }
+      }
+    }
+  }
+}
+
+#define instantiate_qmv_mma(wk, tm)                                                      \
+  template [[host_name("affine_qmv_mma_wk" #wk "_tm" #tm)]] [[kernel]] decltype(         \
+      affine_qmv_mma<wk, 8, tm>) affine_qmv_mma<wk, 8, tm>;
+
+#define instantiate_qmv_mma_tms(wk) \
+  instantiate_qmv_mma(wk, 1)        \
+  instantiate_qmv_mma(wk, 2)        \
+  instantiate_qmv_mma(wk, 3)        \
+  instantiate_qmv_mma(wk, 4)        \
+  instantiate_qmv_mma(wk, 5)        \
+  instantiate_qmv_mma(wk, 6)
+
+// (The kernel reads 2 to 8 bits: 1-bit matrices use the other kernels.)
+#if AFFINE_BITS >= 2
+instantiate_qmv_mma_tms(4)
+instantiate_qmv_mma_tms(8)
+instantiate_qmv_mma_tms(16)
+#endif
+
+// Loads the BITS words (32 values) of one chunk of a row, with the widest loads the alignment of
+// the chunk allows.
+METAL_FUNC void load_chunk(const device uint* p, thread uint* wq) {
+  if constexpr (BITS == 4) {
+    const uint4 v = *(const device uint4*)p;
+    wq[0] = v.x;
+    wq[1] = v.y;
+    wq[2] = v.z;
+    wq[3] = v.w;
+  } else if constexpr (BITS == 8) {
+    const uint4 v = *(const device uint4*)p;
+    const uint4 u = *(const device uint4*)(p + 4);
+    wq[0] = v.x;
+    wq[1] = v.y;
+    wq[2] = v.z;
+    wq[3] = v.w;
+    wq[4] = u.x;
+    wq[5] = u.y;
+    wq[6] = u.z;
+    wq[7] = u.w;
+  } else if constexpr (BITS == 2 || BITS == 6) {
+    // 8 and 24 bytes: chunks are 8-byte aligned
+#pragma unroll
+    for (int j = 0; j < BITS / 2; j++) {
+      const uint2 v = *(const device uint2*)(p + 2 * j);
+      wq[2 * j] = v.x;
+      wq[2 * j + 1] = v.y;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < BITS; j++) {
+      wq[j] = p[j];
+    }
+  }
+}
+
+// sum_i q[i] * x[i] for the 32 values of a chunk.
+METAL_FUNC float dot32(const thread uint* wq, const thread float* x) {
+  float acc = 0;
+  if constexpr (BITS == 8) {
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const float4 q = float4(as_type<uchar4>(wq[j]));
+      acc = fma(q.x, x[4 * j], acc);
+      acc = fma(q.y, x[4 * j + 1], acc);
+      acc = fma(q.z, x[4 * j + 2], acc);
+      acc = fma(q.w, x[4 * j + 3], acc);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+      const int bit = i * BITS;
+      const int wi = bit / 32;
+      const int sh = bit % 32;
+      uint v = wq[wi] >> sh;
+      if (sh + BITS > 32) {
+        v |= wq[wi + 1] << (32 - sh);
+      }
+      acc = fma(float(v & ((1u << BITS) - 1)), x[i], acc);
+    }
+  }
+  return acc;
+}
+
+// Matrix-vector product for one vector per threadgroup row (grid.y indexes the vector, M = 1 is the
+// case of interest): the 32 lanes of a simdgroup take consecutive chunks of 32 values of K (so a
+// lane loads BITS words of every row it handles with one or two wide loads), a simdgroup handles R
+// consecutive output rows and a threadgroup NSG simdgroups. K may be any multiple of the group size
+// (lanes without a chunk idle in the last step), N any number. grid = (ceil(N / (R * NSG)), M).
+template <int R, int NSG>
+[[kernel]] void affine_qmv1(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  const int row0 = (tid.x * NSG + simd_gid) * R;
+  if (row0 >= N) {
+    return;
+  }
+  const int chunks = K / 32;
+  const int words_per_row = K * BITS / 32;
+  const int groups_per_row = K / GROUP_SIZE;
+  x += (size_t)tid.y * K;
+  y += (size_t)tid.y * N;
+
+  const device uint* wp[R];
+  const device S* sp[R];
+  const device S* bp[R];
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+    const int row = min(row0 + r, N - 1);
+    wp[r] = w + (size_t)row * words_per_row;
+    sp[r] = scales + (size_t)row * groups_per_row;
+    bp[r] = biases + (size_t)row * groups_per_row;
+  }
+
+  float acc[R];
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+    acc[r] = 0;
+  }
+
+  for (int c = simd_lid; c < chunks; c += SIMD_SIZE) {
+    float xc[32];
+    float sumx = 0;
+#pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+      const vec<T, 8> t = *(const device vec<T, 8>*)(x + c * 32 + i);
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        xc[i + j] = float(t[j]);
+        sumx += xc[i + j];
+      }
+    }
+    const int g = (c * 32) / GROUP_SIZE;
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      uint wq[BITS];
+      load_chunk(wp[r] + c * BITS, wq);
+      acc[r] += float(sp[r][g]) * dot32(wq, xc) + float(bp[r][g]) * sumx;
+    }
+  }
+
+#pragma unroll
+  for (int r = 0; r < R; r++) {
+    const float sum = simd_sum(acc[r]);
+    if (simd_lid == 0 && row0 + r < N) {
+      y[row0 + r] = static_cast<T>(sum);
+    }
+  }
+}
+
+#define instantiate_qmv1(name, R, NSG)                              \
+  template [[host_name(name)]] [[kernel]] decltype(affine_qmv1<R, NSG>) \
+      affine_qmv1<R, NSG>;
+
+instantiate_qmv1("affine_qmv1_r1_s1", 1, 1)
+instantiate_qmv1("affine_qmv1_r1_s2", 1, 2)
+instantiate_qmv1("affine_qmv1_r2_s1", 2, 1)
+instantiate_qmv1("affine_qmv1_r2_s2", 2, 2)
+instantiate_qmv1("affine_qmv1_r4_s1", 4, 1)
+
 // A few input vectors (`vecs_per_tg`, grid.x indexes tiles of that many) share every decoded
 // weight: each group of 8 values is decoded once and used for all the vectors of the tile.
 // A simdgroup handles 32 / k_lanes rows with k_lanes lanes splitting the groups of each row.
@@ -1025,6 +1448,9 @@ instantiate_qmv_wide(2)
 instantiate_qmv_wide(3)
 instantiate_qmv_wide(4)
 instantiate_qmv_wide(5)
+instantiate_qmv_wide(6)
+instantiate_qmv_wide(7)
+instantiate_qmv_wide(8)
 
 ///////////////////////////////////////////////////////////////////////////////
 // Matrix-matrix product for larger M (tile kernels with simdgroup matrices)
