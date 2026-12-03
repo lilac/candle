@@ -2122,7 +2122,7 @@ test_device!(
 fn views_with_unaligned_offsets(device: &Device) -> Result<()> {
     let mut rng = Rng(53);
     let mut worst = Worst::default();
-    for (bits, k) in [(4usize, 64usize), (3, 64), (8, 128)] {
+    for (bits, k) in [(4usize, 64usize), (3, 64), (8, 128), (4, 128), (6, 128)] {
         let q = random_q(&mut rng, 40, k, bits, 64, DType::F16, device)?;
         for (start, len) in [(1usize, 5usize), (3, 9), (7, 20), (39, 1)] {
             let sub = q.narrow_rows(start, len)?;
@@ -2153,6 +2153,35 @@ fn views_with_unaligned_offsets(device: &Device) -> Result<()> {
                     &Tensor::from_vec(vec![0u32, (len - 1) as u32], 2, &Device::Cpu)?,
                     0,
                 )?,
+            )?;
+        }
+        // Packed weights, scales and biases that are views starting one element into a buffer
+        // (4 bytes into a 16-byte unit for the weights).
+        let shift = |t: &Tensor| -> Result<Tensor> {
+            let flat = t.flatten_all()?;
+            let pad = Tensor::zeros(1, flat.dtype(), device)?;
+            Tensor::cat(&[&pad, &flat], 0)?
+                .narrow(0, 1, flat.elem_count())?
+                .reshape(t.shape().clone())
+        };
+        let shifted = AffineQTensor::new(
+            shift(q.weight())?,
+            shift(q.scales())?,
+            shift(q.biases())?,
+            bits,
+            64,
+        )?;
+        assert_bits_eq(
+            "shifted dequantize",
+            &shifted.dequantize(DType::F32)?.to_device(&Device::Cpu)?,
+            &q.dequantize(DType::F32)?.to_device(&Device::Cpu)?,
+        )?;
+        for m in [1usize, 3, 8] {
+            let x = random_tensor(&mut rng, &[m, k], DType::F16, device)?;
+            assert_bits_eq(
+                "shifted matmul",
+                &shifted.matmul_t(&x)?.to_device(&Device::Cpu)?,
+                &q.matmul_t(&x)?.to_device(&Device::Cpu)?,
             )?;
         }
     }

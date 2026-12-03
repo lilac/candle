@@ -259,7 +259,8 @@ impl AffineQTensor {
     ///
     /// `k` is derived from the shape of `w`; it must be a multiple of `group_size` and
     /// `k * bits` a multiple of 32. All tensors must be on the same device. Tensors that are not
-    /// contiguous are made contiguous.
+    /// contiguous are made contiguous (and packed weights on a Metal device that are a view
+    /// starting inside a 16-byte unit of their buffer are copied).
     pub fn new(
         w: Tensor,
         scales: Tensor,
@@ -310,8 +311,14 @@ impl AffineQTensor {
                 biases.shape()
             )
         }
+        let mut w = w.contiguous()?;
+        if w.device().is_metal() && !(w.layout().start_offset() * 4).is_multiple_of(16) {
+            // The Metal kernels read the packed words 16 bytes at a time: a view that starts
+            // inside a 16-byte unit of its buffer is copied.
+            w = w.force_contiguous()?;
+        }
         Ok(Self {
-            w: w.contiguous()?,
+            w,
             scales: scales.contiguous()?,
             biases: biases.contiguous()?,
             bits,
