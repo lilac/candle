@@ -12,9 +12,49 @@ pub enum SdpaDType {
     F32,
 }
 
+/// Head sizes handled by the tiled kernel, see [`call_sdpa_full`].
+pub const SDPA_FULL_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
+
+/// Threadgroup memory of a Metal threadgroup, in bytes.
+const THREADGROUP_MEMORY_BYTES: usize = 32 * 1024;
+
+/// Blocks of the tiled kernel: (queries per threadgroup `bq`, keys per block `bk`, and the grid
+/// `wm` x `wn` of simdgroups of a threadgroup).
+fn sdpa_full_blocks(head_dim: usize) -> (usize, usize, usize, usize) {
+    if head_dim == 512 {
+        // reduced tiles to fit 32KB of threadgroup memory (f16 / bf16)
+        (8, 8, 1, 1)
+    } else {
+        (32, if head_dim < 128 { 32 } else { 16 }, 4, 1)
+    }
+}
+
+/// Threadgroup memory in bytes of the tiled kernel (the tiles of q and of k / v, with the
+/// padding that avoids bank conflicts).
+fn sdpa_full_threadgroup_bytes(head_dim: usize, itype: SdpaDType) -> usize {
+    let elem = match itype {
+        SdpaDType::F32 => 4,
+        SdpaDType::F16 | SdpaDType::BF16 => 2,
+    };
+    let (bq, bk, _, _) = sdpa_full_blocks(head_dim);
+    let pad = 16 / elem;
+    let q_tile = bq * (head_dim + pad);
+    let kv_tile = ((bk + pad) * head_dim).max(bk * (head_dim + pad));
+    (q_tile + kv_tile) * elem
+}
+
+/// Whether the tiled kernel exists for a head size and a dtype: [`call_sdpa_full`] has no kernel
+/// for f32 from the head size 256 on (the 32KB of threadgroup memory of the GPU are not enough,
+/// the pipeline cannot be created).
+pub fn sdpa_full_supported(head_dim: usize, itype: SdpaDType) -> bool {
+    SDPA_FULL_HEAD_DIMS.contains(&head_dim)
+        && sdpa_full_threadgroup_bytes(head_dim, itype) <= THREADGROUP_MEMORY_BYTES
+}
+
 /// SDPA full: tiled attention for any number of queries, using the simdgroup matrices.
 ///
-/// - the head dim is one of 32, 64, 72, 80, 96, 128, 256 or 512 (512 is not available for f32);
+/// - the head dim is one of [`SDPA_FULL_HEAD_DIMS`], f32 is only available up to 128 (see
+///   [`sdpa_full_supported`]): the threadgroup memory of the f32 tiles is too large from 256 on;
 /// - q heads can be a multiple of the kv heads (GQA);
 /// - q, k, v have arbitrary batch / head / seq strides and a contiguous head dim;
 /// - the optional additive mask has the dtype of q (`itype`) and is broadcast over the
@@ -81,28 +121,22 @@ pub fn call_sdpa_full(
     }
 
     let bd = q_shape[q_shape.len() - 1];
-    if ![32, 64, 72, 80, 96, 128, 256, 512].contains(&bd) {
+    if !SDPA_FULL_HEAD_DIMS.contains(&bd) {
         return Err(MetalKernelError::SdpaHeadSizeMismatch {
             variation: "full",
             got: bd,
-            expected: vec![32, 64, 72, 80, 96, 128, 256, 512],
+            expected: SDPA_FULL_HEAD_DIMS.to_vec(),
         });
     };
-
-    // BD=512 uses reduced tiles to fit 32KB threadgroup memory (f16/bf16 only).
-    let (bq, bk, wm, wn): (usize, usize, usize, usize) = if bd == 512 {
-        if itype == SdpaDType::F32 {
-            return Err(MetalKernelError::SdpaHeadSizeMismatch {
-                variation: "full (f32 unsupported at head_dim=512)",
-                got: bd,
-                expected: vec![32, 64, 72, 80, 96, 128, 256],
-            });
-        }
-        (8, 8, 1, 1)
-    } else {
-        let bk = if bd < 128 { 32 } else { 16 };
-        (32, bk, 4, 1)
-    };
+    let tgp_bytes = sdpa_full_threadgroup_bytes(bd, itype);
+    if tgp_bytes > THREADGROUP_MEMORY_BYTES {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "sdpa full: the tiled kernel needs {tgp_bytes} bytes of threadgroup memory for the \
+             head size {bd} with {itype:?}, a threadgroup has {THREADGROUP_MEMORY_BYTES}: use \
+             f16 / bf16 (or the vector kernels, which handle up to {SDPA_VECTOR_MAX_QUERIES} queries)"
+        )));
+    }
+    let (bq, bk, wm, wn) = sdpa_full_blocks(bd);
 
     let b = q_shape[0];
     let h = q_shape[1];

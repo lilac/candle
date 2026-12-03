@@ -1155,6 +1155,48 @@ mod metal_sdpa_tests {
     }
 
     #[test]
+    fn sdpa_f32_large_head_sizes_run_on_the_vector_kernels() -> Result<()> {
+        // The tiles of the f32 tiled kernel need 53760 (head size 256) and 41088 (512) bytes of
+        // threadgroup memory, a threadgroup has 32768: f32 with these head sizes only runs on the
+        // vector kernels, whatever the batch (the tiled kernel was picked for more than 128
+        // threadgroups, and failed to create its pipeline).
+        let device = Device::new_metal(0)?;
+        let mut seed = 960;
+        for d in [256, 512] {
+            for (b, q, l) in [
+                (1, 1, 50),
+                (12, 1, 50),
+                (12, 4, 100),
+                (12, 8, 100),
+                (2, 3, 1100),
+            ] {
+                seed += 1;
+                let mut case = Case::chime(q, l, DType::F32, MaskKind::RaggedInf);
+                case.b = b;
+                case.d = d;
+                run_case_on(&device, case, seed)?;
+            }
+            // more queries than the vector kernels have (8), or more queries than keys:
+            // an error that tells why
+            for (q, l) in [(9, 100), (16, 100), (4, 3)] {
+                let mut rng = 4u64;
+                let qt = fast_rand(&mut rng, (2, 16, q, d), &device)?;
+                let kt = fast_rand(&mut rng, (2, 8, l, d), &device)?;
+                let err = candle_nn::ops::sdpa(&qt, &kt, &kt, None, q <= l, 0.1, 1.).unwrap_err();
+                assert!(
+                    err.to_string().contains("threadgroup memory"),
+                    "head size {d}, {q} queries, {l} keys: {err}"
+                );
+                // f16 has the tiled kernel
+                let (qt, kt) = (qt.to_dtype(DType::F16)?, kt.to_dtype(DType::F16)?);
+                let out = candle_nn::ops::sdpa(&qt, &kt, &kt, None, q <= l, 0.1, 1.)?;
+                assert_eq!(out.dims(), [2, 16, q, d]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sdpa_mask_dtype_is_converted() -> Result<()> {
         // A mask whose dtype differs from q is converted.
         let mut seed = 900;
