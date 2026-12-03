@@ -30,8 +30,9 @@
 //!   5 vectors at most re-read the weights).
 //! * `affine_qmv_mma_wk*_tm*`: MLX 0.32.5's simdgroup-matrix matrix-vector kernel, extended to 6
 //!   tiles of 8 vectors. The weights are the left operand of `simdgroup_multiply_accumulate`, read
-//!   once for all the vectors, `WK` simdgroups split K. Ahead of the other kernels from 5 rows to
-//!   about 40 rows (what MLX does with the tile kernel from its batch limit on).
+//!   once for all the vectors, `WK` simdgroups split K, 8 or 16 columns per threadgroup. Ahead of
+//!   the other kernels from 5 rows to about 40 rows (what MLX does with the tile kernel from its
+//!   batch limit on).
 //! * `affine_qmm_t_*`: 32 x 32 tile kernel (4 simdgroups, activation tile in the activation dtype,
 //!   dequantized weights as `f32`), split along K with a reduction kernel when the product has too
 //!   few tiles. Within a few percent of MLX's `qmm_t`.
@@ -39,11 +40,12 @@
 //! Tried and dropped (with the dependent-chain benchmarks of `examples/affine_benchmarks.rs`, MLX's
 //! kernels compiled in the same process): tiles of 64 x 32, 32 x 64 and 64 x 64 for the tile kernel
 //! (1.7 to 20 times slower), a K step of 64 instead of 32 (not faster), an activation tile in `f32`
-//! (5 to 15 % slower); 16 and 32 columns per threadgroup for the simdgroup-matrix kernel (8 to 30 %
-//! slower than 8, MLX 0.32.5 uses 16); register-tiled matrix-vector kernels with several vectors
-//! per pass (not faster than `qmv_wide` below 5 rows, slower than the matrix kernel above); in
-//! `affine_qmv1` 2 or 4 rows per simdgroup (up to 6 % and 9 to 33 % slower) and 4 or 8 simdgroups
-//! per threadgroup (within 2 %).
+//! (5 to 15 % slower); 32 columns per threadgroup for the simdgroup-matrix kernel (10 to 30 %
+//! slower than 8), and 16 (what MLX 0.32.5 uses) for the matrices of a layer (8 to 15 % slower; 5
+//! to 9 % ahead for a vocabulary, where it is used); register-tiled matrix-vector kernels with
+//! several vectors per pass (not faster than `qmv_wide` below 5 rows, slower than the matrix kernel
+//! above); in `affine_qmv1` 2 or 4 rows per simdgroup (up to 6 % and 9 to 33 % slower) and 4 or 8
+//! simdgroups per threadgroup (within 2 %).
 
 use crate::utils::{set_param, BufferOffset, EncoderProvider};
 use crate::{
@@ -249,8 +251,9 @@ pub(crate) enum Plan {
     Qmv,
     /// A few vectors share every decoded weight (`affine_qmv_wide_*`): `vecs` per tile.
     Wide { vecs: usize },
-    /// Simdgroup matrices with `wk` simdgroups splitting K and `tm` tiles of 8 vectors.
-    Mma { wk: usize, tm: usize },
+    /// Simdgroup matrices with `wk` simdgroups splitting K, `bn` output columns per threadgroup
+    /// and `tm` tiles of 8 vectors.
+    Mma { wk: usize, bn: usize, tm: usize },
     /// 32 x 32 tiles, split along K when there are too few of them.
     Qmm,
 }
@@ -276,9 +279,10 @@ fn wide_vecs(m: usize) -> usize {
 /// (`k` a multiple of the block of `qmv_fast`, `n` of 8). From measurements on an M5 Max: `qmv_fast`
 /// reads four rows per simdgroup, which pays off for the smaller matrices of 4 bits and fewer (the
 /// one-row-per-simdgroup kernel launches four times more simdgroups), the new kernel is ahead for
-/// deep narrow matrices, for the biggest ones and with 6 and 8 bits, where it is never behind.
-fn qmv1_beats_qmv_fast(bits: usize, n: usize, k: usize) -> bool {
-    bits >= 6 || (n <= 1024 && k >= 2048) || (bits == 4 && n >= 4096)
+/// deep narrow matrices, for the biggest ones (not with `bf16`, where it is up to 20 % behind for
+/// 4 bits and K = 1024) and with 6 and 8 bits, where it is never behind.
+fn qmv1_beats_qmv_fast(dtype: DType, bits: usize, n: usize, k: usize) -> bool {
+    bits >= 6 || (n <= 1024 && k >= 2048) || (bits == 4 && n >= 4096 && dtype != DType::BF16)
 }
 
 /// Whether the simdgroup-matrix kernel is the fastest for `m >= 2` rows (once the shape allows it,
@@ -286,19 +290,24 @@ fn qmv1_beats_qmv_fast(bits: usize, n: usize, k: usize) -> bool {
 /// with 9 and 10 rows (it reads the weights again for every tile of 5 vectors, which costs little
 /// there); the tile kernel (32 rows per tile) takes over for 25 to 32 rows and again above 40.
 /// The matrix kernel needs more time with every tile of 8 rows, the tile kernel with every tile of
-/// 32. Measured on an M5 Max with 4 and 8 bits, 896 to 3072 values per row, 512 to 6144 rows.
-fn mma_beats_the_others(m: usize, n: usize, k: usize) -> bool {
+/// 32. With `f32` activations (twice the registers per row) the matrix kernel is only ahead up to
+/// 24 rows and not at 11 and 12 rows. Measured on an M5 Max with 4 and 8 bits (and the other
+/// formats and dtypes at fewer shapes), 896 to 3072 values per row, 512 to 6144 rows.
+fn mma_beats_the_others(spec: AffineQuantSpec, m: usize, n: usize, k: usize) -> bool {
+    let f32 = spec.dtype == DType::F32;
     match m {
         2 => n <= 512,
         3 | 4 => n <= 1024,
         5..=8 => true,
-        9 | 10 => false,
-        11 | 12 => n >= 3072,
+        // Ahead of the few-vector kernel for a vocabulary (13 to 15 % with 8 bits) and with 6 and
+        // 8 bits for 3072 columns and more, behind with 4 bits for the other matrices.
+        9 | 10 => n >= 16384 || (spec.bits >= 6 && n >= 3072),
+        11 | 12 => !f32 && n >= 3072,
         13..=24 => true,
         25..=32 => false,
-        33..=40 => true,
+        33..=40 => !f32,
         // Only the biggest matrices: the tile kernel is ahead for the others.
-        41..=MMA_MAX_ROWS => n * k >= 12_000_000,
+        41..=MMA_MAX_ROWS => !f32 && n * k >= 12_000_000,
         _ => false,
     }
 }
@@ -326,13 +335,26 @@ pub(crate) fn plan(
 fn plan_for(gpu: (u32, char), spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> Plan {
     let gen = gpu.0;
     let mma_ok = spec.bits >= 2 && k % 128 == 0 && n % 8 == 0;
-    let mma = |m: usize| Plan::Mma {
-        wk: if k >= 3072 && m <= 8 { 16 } else { 8 },
-        tm: ceil_div(m, 8),
+    // 16 columns per threadgroup are 5 to 9 % ahead for a vocabulary, 8 for the other matrices.
+    let mma = |m: usize| {
+        let bn = if n >= 16384 && n % 16 == 0 && m <= 16 {
+            16
+        } else {
+            8
+        };
+        Plan::Mma {
+            wk: if k >= 3072 && m <= 8 && bn == 8 {
+                16
+            } else {
+                8
+            },
+            bn,
+            tm: ceil_div(m, 8),
+        }
     };
     if m == 1 {
         let fast_ok = n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0;
-        return if fast_ok && (gen < 15 || !qmv1_beats_qmv_fast(spec.bits, n, k)) {
+        return if fast_ok && (gen < 15 || !qmv1_beats_qmv_fast(spec.dtype, spec.bits, n, k)) {
             Plan::Qmv
         } else {
             // Where MLX's fast variant does not apply (k not a multiple of its block, e.g. 896) it
@@ -343,7 +365,7 @@ fn plan_for(gpu: (u32, char), spec: AffineQuantSpec, (m, n, k): (usize, usize, u
         };
     }
     if gen >= 15 {
-        if mma_ok && mma_beats_the_others(m, n, k) {
+        if mma_ok && mma_beats_the_others(spec, m, n, k) {
             return mma(m);
         }
         if m < qmv_batch_limit(k, n, gpu).max(8) && m <= 16 {
@@ -532,7 +554,7 @@ fn kernel_name(
                 )))
             }
         },
-        Plan::Mma { wk, tm } => mma_kernel_name(wk, tm)?,
+        Plan::Mma { wk, bn, tm } => mma_kernel_name(wk, bn, tm)?,
         Plan::Qmm => match (n % 32 == 0, split) {
             (true, false) => "affine_qmm_t_aligned",
             (false, false) => "affine_qmm_t_unaligned",
@@ -555,20 +577,23 @@ pub fn affine_matmul_t_kernel_name(
     kernel_name(plan, spec, (n, k), split).unwrap_or("none")
 }
 
-/// Name of the instantiation of the simdgroup-matrix kernel with `wk` simdgroups per threadgroup
-/// and `tm` tiles of 8 vectors (`tm` up to 6 for `wk` = 8, 1 for `wk` = 16).
-fn mma_kernel_name(wk: usize, tm: usize) -> Result<&'static str, MetalKernelError> {
-    Ok(match (wk, tm) {
-        (8, 1) => "affine_qmv_mma_wk8_tm1",
-        (8, 2) => "affine_qmv_mma_wk8_tm2",
-        (8, 3) => "affine_qmv_mma_wk8_tm3",
-        (8, 4) => "affine_qmv_mma_wk8_tm4",
-        (8, 5) => "affine_qmv_mma_wk8_tm5",
-        (8, 6) => "affine_qmv_mma_wk8_tm6",
-        (16, 1) => "affine_qmv_mma_wk16_tm1",
+/// Name of the instantiation of the simdgroup-matrix kernel with `wk` simdgroups per threadgroup,
+/// `bn` columns per threadgroup and `tm` tiles of 8 vectors (`tm` up to 6 for `wk` = 8 and 8
+/// columns, 1 for `wk` = 16, up to 2 for 16 columns).
+fn mma_kernel_name(wk: usize, bn: usize, tm: usize) -> Result<&'static str, MetalKernelError> {
+    Ok(match (wk, bn, tm) {
+        (8, 8, 1) => "affine_qmv_mma_wk8_tm1",
+        (8, 8, 2) => "affine_qmv_mma_wk8_tm2",
+        (8, 8, 3) => "affine_qmv_mma_wk8_tm3",
+        (8, 8, 4) => "affine_qmv_mma_wk8_tm4",
+        (8, 8, 5) => "affine_qmv_mma_wk8_tm5",
+        (8, 8, 6) => "affine_qmv_mma_wk8_tm6",
+        (16, 8, 1) => "affine_qmv_mma_wk16_tm1",
+        (8, 16, 1) => "affine_qmv_mma_wk8_bn16_tm1",
+        (8, 16, 2) => "affine_qmv_mma_wk8_bn16_tm2",
         _ => {
             return Err(MetalKernelError::InvalidInput(format!(
-                "affine matmul: no simdgroup-matrix kernel for wk={wk}, tm={tm}"
+                "affine matmul: no simdgroup-matrix kernel for wk={wk}, bn={bn}, tm={tm}"
             )))
         }
     })
@@ -832,7 +857,7 @@ pub(crate) fn dispatch_matmul(
                 },
             );
         }
-        Plan::Mma { wk, .. } => {
+        Plan::Mma { wk, bn, .. } => {
             let name = kernel_name(plan, spec, (n, k), false)?;
             let pipeline = load_selecting(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
@@ -858,7 +883,7 @@ pub(crate) fn dispatch_matmul(
             set_rows(encoder);
             encoder.dispatch_thread_groups(
                 MTLSize {
-                    width: n / 8,
+                    width: n / bn,
                     height: 1,
                     depth: 1,
                 },
@@ -987,29 +1012,166 @@ mod tests {
         // A few rows: MLX's few-vector kernel, tiles of 5 vectors at most.
         assert_eq!(p(4, 2, 3072, 1024), Plan::Wide { vecs: 2 });
         assert_eq!(p(4, 4, 3072, 1024), Plan::Wide { vecs: 4 });
-        assert_eq!(p(4, 3, 512, 3072), Plan::Mma { wk: 16, tm: 1 });
+        assert_eq!(
+            p(4, 3, 512, 3072),
+            Plan::Mma {
+                wk: 16,
+                bn: 8,
+                tm: 1
+            }
+        );
         assert_eq!(p(4, 9, 3072, 1024), Plan::Wide { vecs: 5 });
+        assert_eq!(
+            p(8, 9, 3072, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 2
+            }
+        );
         assert_eq!(p(4, 12, 1024, 1024), Plan::Wide { vecs: 6 });
         // The simdgroup-matrix kernel from 5 rows, one tile per 8 rows.
-        assert_eq!(p(4, 5, 3072, 1024), Plan::Mma { wk: 8, tm: 1 });
-        assert_eq!(p(4, 8, 1024, 3072), Plan::Mma { wk: 16, tm: 1 });
-        assert_eq!(p(4, 12, 6144, 1024), Plan::Mma { wk: 8, tm: 2 });
-        assert_eq!(p(4, 16, 3072, 1024), Plan::Mma { wk: 8, tm: 2 });
-        assert_eq!(p(4, 24, 3072, 1024), Plan::Mma { wk: 8, tm: 3 });
+        assert_eq!(
+            p(4, 5, 3072, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 1
+            }
+        );
+        assert_eq!(
+            p(4, 8, 1024, 3072),
+            Plan::Mma {
+                wk: 16,
+                bn: 8,
+                tm: 1
+            }
+        );
+        assert_eq!(
+            p(4, 12, 6144, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 2
+            }
+        );
+        assert_eq!(
+            p(4, 16, 3072, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 2
+            }
+        );
+        assert_eq!(
+            p(4, 24, 3072, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 3
+            }
+        );
         // The tile kernel for 25 to 32 rows, the simdgroup-matrix kernel again up to 40 rows.
         assert_eq!(p(4, 32, 3072, 1024), Plan::Qmm);
-        assert_eq!(p(4, 33, 3072, 1024), Plan::Mma { wk: 8, tm: 5 });
-        assert_eq!(p(4, 40, 3072, 1024), Plan::Mma { wk: 8, tm: 5 });
+        assert_eq!(
+            p(4, 33, 3072, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 5
+            }
+        );
+        assert_eq!(
+            p(4, 40, 3072, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 5
+            }
+        );
         assert_eq!(p(4, 48, 3072, 1024), Plan::Qmm);
-        assert_eq!(p(4, 48, 6144, 3072), Plan::Mma { wk: 8, tm: 6 });
+        assert_eq!(
+            p(4, 48, 6144, 3072),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 6
+            }
+        );
         assert_eq!(p(4, 128, 3072, 1024), Plan::Qmm);
         // What the simdgroup-matrix kernel cannot do: 1 bit, K not a multiple of 128, N not a
         // multiple of 8.
         assert_eq!(p(1, 8, 3072, 1024), Plan::Wide { vecs: 4 });
         assert_eq!(p(4, 8, 3072, 960), Plan::Wide { vecs: 4 });
         assert_eq!(p(4, 8, 3070, 1024), Plan::Wide { vecs: 4 });
+        // A vocabulary: 16 columns per threadgroup, the matrix kernel for 9 and 10 rows too.
+        assert_eq!(
+            p(8, 8, 36864, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 16,
+                tm: 1
+            }
+        );
+        assert_eq!(
+            p(4, 9, 51648, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 16,
+                tm: 2
+            }
+        );
+        assert_eq!(
+            p(8, 16, 36864, 3072),
+            Plan::Mma {
+                wk: 8,
+                bn: 16,
+                tm: 2
+            }
+        );
+        assert_eq!(
+            p(4, 40, 36864, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 5
+            }
+        );
+        // f32 activations: the matrix kernel only up to 24 rows, bf16: no one-row kernel change.
+        let f32 = AffineQuantSpec {
+            dtype: DType::F32,
+            scale_dtype: DType::F32,
+            ..spec(4)
+        };
+        let bf16 = AffineQuantSpec {
+            dtype: DType::BF16,
+            scale_dtype: DType::BF16,
+            ..spec(4)
+        };
+        assert_eq!(plan_for(gpu, f32, (12, 6144, 1024)), Plan::Wide { vecs: 6 });
+        assert_eq!(
+            plan_for(gpu, f32, (24, 3072, 1024)),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 3
+            }
+        );
+        assert_eq!(plan_for(gpu, f32, (40, 6144, 1024)), Plan::Qmm);
+        assert_eq!(plan_for(gpu, bf16, (1, 6144, 1024)), Plan::Qmv);
+        assert_eq!(
+            plan_for(gpu, spec(4), (1, 6144, 1024)),
+            Plan::Qmv1 { rows_per_group: 2 }
+        );
         // Row counts of the products that selected rows make: the same kernels.
-        assert_eq!(p(8, 16, 512, 1024), Plan::Mma { wk: 8, tm: 2 });
+        assert_eq!(
+            p(8, 16, 512, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 2
+            }
+        );
         assert_eq!(p(8, 1, 2000, 1024), Plan::Qmv1 { rows_per_group: 2 });
     }
 
@@ -1020,7 +1182,14 @@ mod tests {
         let p = |m, n, k| plan_for(gpu, spec(4), (m, n, k));
         assert_eq!(p(1, 3072, 1024), Plan::Qmv);
         assert_eq!(p(2, 3072, 1024), Plan::Qmv);
-        assert_eq!(p(8, 3072, 1024), Plan::Mma { wk: 8, tm: 1 });
+        assert_eq!(
+            p(8, 3072, 1024),
+            Plan::Mma {
+                wk: 8,
+                bn: 8,
+                tm: 1
+            }
+        );
         assert_eq!(p(64, 3072, 1024), Plan::Qmm);
     }
 

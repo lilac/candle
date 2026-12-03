@@ -608,10 +608,21 @@ fn legal_plans(
         plans.extend(
             (1..=6)
                 .filter(|tm| m <= 8 * tm)
-                .map(|tm| Plan::Mma { wk: 8, tm }),
+                .map(|tm| Plan::Mma { wk: 8, bn: 8, tm }),
         );
         if m <= 8 {
-            plans.push(Plan::Mma { wk: 16, tm: 1 });
+            plans.push(Plan::Mma {
+                wk: 16,
+                bn: 8,
+                tm: 1,
+            });
+        }
+        if n % 16 == 0 {
+            plans.extend((1..=2).filter(|tm| m <= 8 * tm).map(|tm| Plan::Mma {
+                wk: 8,
+                bn: 16,
+                tm,
+            }));
         }
     }
     plans
@@ -648,7 +659,7 @@ fn matmul_every_kernel() {
                 for (n, k) in [(48usize, 256usize), (37, 7 * group_size)] {
                     let q = HostQ::random(&mut rng, spec, n, k);
                     for m in [1usize, 2, 5, 9, 17] {
-                        for count in [0usize, 8, 13] {
+                        for count in [0usize, 8, 13, 32] {
                             // count 0: the whole matrix
                             let selection =
                                 (count > 0).then(|| random_selection(&mut rng, n, count));
@@ -901,57 +912,68 @@ fn kernels_stay_in_bounds() {
     let device = device();
     let kernels = Kernels::new();
     let mut rng = Rng(7);
-    for bits in [1usize, 3, 4, 6, 8] {
-        for (n, k) in [
-            (37usize, 896usize),
-            (1024, 896),
-            (9, 192),
-            (8, 1024),
-            (130, 3072),
-        ] {
-            let spec = AffineQuantSpec {
-                bits,
-                group_size: 64,
-                dtype: DType::F16,
-                scale_dtype: DType::F16,
-            };
-            let q = HostQ::random(&mut rng, spec, n, k);
-            for m in [1usize, 2, 3, 5, 8, 12, 16, 17, 33, 40] {
-                let x: Vec<f64> = (0..m * k)
-                    .map(|_| round_to(DType::F16, rng.normal()))
-                    .collect();
-                // The whole matrix, and a selection of 13 (not a multiple of anything) of its rows
-                // that includes a row number out of range.
-                let selection = random_selection(&mut rng, n, 13);
-                for selection in [None, Some(&selection[..])] {
-                    let what = format!(
-                        "bits={bits} n={n} k={k} m={m} selection={}",
-                        selection.is_some()
-                    );
-                    let want = run_plain_matmul(&device, &kernels, &q, &x, m, selection);
-                    let (got, intact) =
-                        run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (0, 0));
-                    assert!(intact, "{what}: a kernel wrote outside its output");
-                    assert!(
-                        got == want,
-                        "{what}: result depends on memory around the inputs"
-                    );
-                    // The test would notice a read past the end of the activations, or of the
-                    // row numbers (which are then out of range: zeros).
+    // The last shape is big enough for 16 columns per threadgroup of the matrix kernel.
+    for (bits, n, k, ms) in [1usize, 3, 4, 6, 8]
+        .into_iter()
+        .flat_map(|bits| {
+            [
+                (37usize, 896usize),
+                (1024, 896),
+                (9, 192),
+                (8, 1024),
+                (130, 3072),
+            ]
+            .into_iter()
+            .map(move |(n, k)| (bits, n, k, vec![1usize, 2, 3, 5, 8, 12, 16, 17, 33, 40]))
+        })
+        .chain(
+            [4usize, 8]
+                .into_iter()
+                .map(|bits| (bits, 16400, 1024, vec![1usize, 5, 12, 16])),
+        )
+    {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size: 64,
+            dtype: DType::F16,
+            scale_dtype: DType::F16,
+        };
+        let q = HostQ::random(&mut rng, spec, n, k);
+        for m in ms {
+            let x: Vec<f64> = (0..m * k)
+                .map(|_| round_to(DType::F16, rng.normal()))
+                .collect();
+            // The whole matrix, and a selection of 13 (not a multiple of anything) of its rows
+            // that includes a row number out of range.
+            let selection = random_selection(&mut rng, n, 13);
+            for selection in [None, Some(&selection[..])] {
+                let what = format!(
+                    "bits={bits} n={n} k={k} m={m} selection={}",
+                    selection.is_some()
+                );
+                let want = run_plain_matmul(&device, &kernels, &q, &x, m, selection);
+                let (got, intact) =
+                    run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (0, 0));
+                assert!(intact, "{what}: a kernel wrote outside its output");
+                assert!(
+                    got == want,
+                    "{what}: result depends on memory around the inputs"
+                );
+                // The test would notice a read past the end of the activations, or of the
+                // row numbers (which are then out of range: zeros).
+                let (short, _) =
+                    run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (8, 0));
+                assert!(
+                    short != want,
+                    "{what}: the poison does not reach the result"
+                );
+                if selection.is_some() {
                     let (short, _) =
-                        run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (8, 0));
+                        run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (0, 2));
                     assert!(
                         short != want,
-                        "{what}: the poison does not reach the result"
+                        "{what}: the poison does not reach the result through the row numbers"
                     );
-                    if selection.is_some() {
-                        let (short, _) =
-                            run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (0, 2));
-                        assert!(
-                            short != want,
-                            "{what}: the poison does not reach the result through the row numbers"
-                        );
-                    }
                 }
             }
         }

@@ -961,12 +961,14 @@ METAL_FUNC void frag_mma(
 // thread reads contiguous memory for the weights and for the activations.
 //
 // Compared with the vector kernels, the weights are read once for all the vectors, the number of
-// threadgroups is N / 8 (four times more than with 4 rows per simdgroup) and the K split gives
-// more independent work to narrow and deep matrices. The dequantized weights are float.
-// Requirements: 2 <= BITS <= 8, K a multiple of 128, N a multiple of 8, the activations and the
-// packed weights aligned to 16 bytes (32 for float activations) and the scales to 2 bytes.
-// grid = (N / 8), threadgroup = (32, WK).
-template <int WK, int TM>
+// threadgroups is N / BN (BN = 8: four times more than with 4 rows per simdgroup) and the K split
+// gives more independent work to narrow and deep matrices. The dequantized weights are float.
+// BN = 8 is the best for matrices of a layer of a model, BN = 16 (MLX's choice) a few percent
+// ahead for the very large ones (a vocabulary).
+// Requirements: 2 <= BITS <= 8, K a multiple of 128, N a multiple of BN (8 or 16), the activations
+// and the packed weights aligned to 16 bytes (32 for float activations) and the scales to 2 bytes.
+// grid = (N / BN), threadgroup = (32, WK).
+template <int WK, int BN, int TM>
 [[kernel]] void affine_qmv_mma(
     const device uint32_t* w [[buffer(0)]],
     const device S* scales [[buffer(1)]],
@@ -981,12 +983,12 @@ template <int WK, int TM>
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
   static_assert(TM >= 1 && TM <= 6, "qmv_mma takes at most 48 rows");
+  static_assert(BN == 8 || BN == 16, "qmv_mma takes 8 or 16 columns per threadgroup");
   static_assert(WK < 1 || (BITS >= 2 && BITS <= 8), "qmv_mma reads 2 to 8 bits");
 
   typedef vec<float, 2> frag_t;
   constexpr int BK = 128;
-  constexpr int BN = 8; // output columns of a threadgroup (MLX's kernel also has 16 and 32)
-  constexpr short TN = 1;
+  constexpr short TN = BN / 8; // tiles of 8 columns
   // The 32 values of a thread take BITS words.
   constexpr short words = BITS;
   constexpr uint mask = (1 << BITS) - 1;
@@ -999,13 +1001,21 @@ template <int WK, int TM>
   const int row_scales = K / GROUP_SIZE;
 
   const int y_col = tid.x * BN;
-  // The thread reads the row of the matrix that is its output column.
-  const SelectedRow src = select_row(y_col + fm, rows, n_src);
-  const device uint8_t* wl =
-      (const device uint8_t*)w + src.index * static_cast<int64_t>(row_bytes) + 2 * fn * BITS;
-  const int64_t s_off = src.index * static_cast<int64_t>(row_scales) + 16 * fn / GROUP_SIZE;
-  scales += s_off;
-  biases += s_off;
+  // For every tile of 8 columns the thread reads the row of the matrix that is its output column.
+  SelectedRow src[TN];
+  const device uint8_t* wl[TN];
+  const device S* scales_t[TN];
+  const device S* biases_t[TN];
+AFFINE_UNROLL
+  for (short t = 0; t < TN; t++) {
+    src[t] = select_row(y_col + 8 * t + fm, rows, n_src);
+    wl[t] = (const device uint8_t*)w + src[t].index * static_cast<int64_t>(row_bytes) +
+        2 * fn * BITS;
+    const int64_t s_off =
+        src[t].index * static_cast<int64_t>(row_scales) + 16 * fn / GROUP_SIZE;
+    scales_t[t] = scales + s_off;
+    biases_t[t] = biases + s_off;
+  }
   x += fn * static_cast<int64_t>(K) + 16 * fm;
 
   bool x_rows[TM][2];
@@ -1040,7 +1050,7 @@ AFFINE_UNROLL
     float bs[TN];
 AFFINE_UNROLL
     for (short t = 0; t < TN; t++) {
-      const device uint8_t* wt = wl + 8 * t * static_cast<int64_t>(row_bytes) + k / 8 * BITS;
+      const device uint8_t* wt = wl[t] + k / 8 * BITS;
       if constexpr (words % 4 == 0) {
 AFFINE_UNROLL
         for (short l = 0; l < words; l += 4) {
@@ -1063,9 +1073,8 @@ AFFINE_UNROLL
           ws[t][l] = ((const device uint*)wt)[l];
         }
       }
-      const int64_t si = 8 * t * static_cast<int64_t>(row_scales) + k / GROUP_SIZE;
-      sc[t] = float(scales[si]);
-      bs[t] = float(biases[si]);
+      sc[t] = float(scales_t[t][k / GROUP_SIZE]);
+      bs[t] = float(biases_t[t][k / GROUP_SIZE]);
     }
 
 AFFINE_UNROLL
@@ -1168,7 +1177,7 @@ AFFINE_UNROLL
           device T* yr = y + (8 * mt + fn + j) * static_cast<int64_t>(N) + y_col + fm;
 AFFINE_UNROLL
           for (short t = 0; t < TN; t++) {
-            yr[8 * t] = static_cast<T>(src.valid ? C[t][mt][j] : 0.0f);
+            yr[8 * t] = static_cast<T>(src[t].valid ? C[t][mt][j] : 0.0f);
           }
         }
       }
@@ -1178,7 +1187,10 @@ AFFINE_UNROLL
 
 #define instantiate_qmv_mma(wk, tm)                                              \
   template [[host_name("affine_qmv_mma_wk" #wk "_tm" #tm)]] [[kernel]] decltype( \
-      affine_qmv_mma<wk, tm>) affine_qmv_mma<wk, tm>;
+      affine_qmv_mma<wk, 8, tm>) affine_qmv_mma<wk, 8, tm>;
+#define instantiate_qmv_mma_bn(wk, bn, tm)                                                  \
+  template [[host_name("affine_qmv_mma_wk" #wk "_bn" #bn "_tm" #tm)]] [[kernel]] decltype( \
+      affine_qmv_mma<wk, bn, tm>) affine_qmv_mma<wk, bn, tm>;
 
 #define instantiate_qmv_mma_tms(wk) \
   instantiate_qmv_mma(wk, 1)        \
@@ -1189,11 +1201,15 @@ AFFINE_UNROLL
   instantiate_qmv_mma(wk, 6)
 
 // (The kernel reads 2 to 8 bits: 1-bit matrices use the other kernels.) The host uses WK = 8 with
-// up to 6 tiles of vectors, and WK = 16 for one tile of vectors on deep matrices; defining
-// AFFINE_EXPLORE_INSTANCES also compiles the other shapes that the benchmarks used to choose them.
+// up to 6 tiles of vectors and 8 columns per threadgroup, WK = 16 for one tile of vectors on deep
+// matrices, and 16 columns per threadgroup with up to 2 tiles of vectors for the very large
+// matrices; defining AFFINE_EXPLORE_INSTANCES also compiles the other shapes that the benchmarks
+// used to choose them.
 #if AFFINE_BITS >= 2
 instantiate_qmv_mma_tms(8)
 instantiate_qmv_mma(16, 1)
+instantiate_qmv_mma_bn(8, 16, 1)
+instantiate_qmv_mma_bn(8, 16, 2)
 #ifdef AFFINE_EXPLORE_INSTANCES
 instantiate_qmv_mma_tms(4)
 instantiate_qmv_mma(16, 2)
@@ -1201,6 +1217,10 @@ instantiate_qmv_mma(16, 3)
 instantiate_qmv_mma(16, 4)
 instantiate_qmv_mma(16, 5)
 instantiate_qmv_mma(16, 6)
+instantiate_qmv_mma_bn(4, 16, 1)
+instantiate_qmv_mma_bn(4, 16, 2)
+instantiate_qmv_mma_bn(16, 16, 1)
+instantiate_qmv_mma_bn(16, 16, 2)
 #endif
 #endif
 
