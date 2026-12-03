@@ -87,12 +87,13 @@
 //! (split along the inner dimension when the product is too small to fill the GPU), an embedding
 //! gather and a dequantization kernel. `matmul_t_rows` runs the same product kernels on the
 //! selected rows of the matrix, which they read in place (one dispatch, no copy). Nothing is
-//! dequantized on the CPU and the packed weights are read directly, so a call costs the time of
-//! streaming the quantized weights once. [`AffineQTensor::quantize`] is the one exception, it runs
-//! on the CPU (it is meant for load time). The scales and biases may have a different float dtype
-//! than the activations. Row numbers that live on the GPU (`gather_dequantize`, `matmul_t_rows`)
-//! are not validated on the host, which would force a synchronization: rows that are out of range
-//! give zeros there, row numbers on the CPU are validated and uploaded as usual.
+//! dequantized on the CPU and the packed weights are read directly, so for up to a dozen rows a
+//! call costs about the time of streaming the quantized weights once.
+//! [`AffineQTensor::quantize`] is the one exception, it runs on the CPU (it is meant for load
+//! time). The scales and biases may have a different float dtype than the activations. Row numbers
+//! that live on the GPU (`gather_dequantize`, `matmul_t_rows`) are not validated on the host,
+//! which would force a synchronization: rows that are out of range give zeros there, row numbers
+//! on the CPU are validated and uploaded as usual.
 //!
 //! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements

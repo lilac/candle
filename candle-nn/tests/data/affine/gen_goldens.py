@@ -14,6 +14,9 @@ The fixtures are the ground truth for the MLX-affine quantization module (`candl
   ``matmul.safetensors`` do not show what MLX does in a real model. The weights are not stored: both this
   script and the Rust tests derive them from the same SplitMix64 stream (see ``splitmix_normals``).
 
+* ``matmul_beam.safetensors`` - the same weights with 1 to 128 rows (the one-row, few-row, matrix-vector
+  and matrix-matrix kernels of MLX), first 64 columns of the outputs only.
+
 All values are produced by the default MLX device, the Apple GPU: the CPU backend of MLX rounds
 quantization ties to even and dequantizes with an unfused multiply-add, i.e. it is a *different*
 oracle. The script refuses to run on anything but the GPU. Everything is deterministic (fixed seeds).
@@ -38,6 +41,12 @@ PROD_N, PROD_K, PROD_ROWS = 1024, 1024, 12
 PROD_MS = [1, 3, 4, 6, 12]  # numbers of rows MLX is called with
 PROD_CONFIGS = [("f16", 4, 64), ("bf16", 4, 64), ("f16", 8, 64)]  # (dtype, bits, group)
 PROD_WEIGHT_SEED, PROD_X_SEED = 0x5EED0001, 0x5EED0002
+
+# Row counts from the one-row kernel to the matrix-matrix kernel (matmul_beam.safetensors), mirrored by
+# BEAM_* in tests/affine_tests.rs. Only the first BEAM_COLS columns of MLX's outputs are stored.
+BEAM_ROWS, BEAM_COLS = 128, 64
+BEAM_MS = [1, 2, 3, 5, 8, 12, 16, 17, 32, 128]
+BEAM_CONFIGS = [("f16", 4, 64), ("f16", 8, 64)]
 
 if mx.default_device() != mx.gpu:
     sys.exit("these fixtures must be generated on the MLX GPU backend (see the module docstring)")
@@ -260,8 +269,28 @@ def main():
     prod_meta = dict(meta, gpu_arch=str(info.get("architecture", "unknown")),
                      nax=str(getattr(mx.metal, "is_nax_available", lambda: "unknown")()))
     total += save("matmul_prod.safetensors", tensors, prod_meta)
+    total += gen_beam(prod_meta)
     print(f"total: {total / 1024:.0f} KiB")
-    assert total < 2 * 1024 * 1024, "fixtures must stay below 2 MB"
+    assert total < 3 * 1024 * 1024, "fixtures must stay below 3 MB"
+
+
+def gen_beam(meta):
+    """The weights of matmul_prod with up to BEAM_ROWS rows: one call of MLX per number of rows."""
+    n, k = PROD_N, PROD_K
+    w = prod_weights(n, k, PROD_WEIGHT_SEED)
+    rows = BEAM_ROWS
+    x = (splitmix_normals(PROD_X_SEED, rows * k).reshape(rows, k) * (0.5 + 0.25 * (np.arange(rows) % 4))[:, None]).astype(np.float32)
+    tensors = {"x.f16": mx.array(x).astype(mx.float16)}
+    for dtype, bits, group in BEAM_CONFIGS:
+        _, q, s, b = quantize(w, dtype, bits, group)
+        key = cfg(dtype, bits, group)
+        tensors[key + ".chk"] = mx.array([position_checksum(t) for t in (q, s, b)], dtype=mx.int64)
+        for m in BEAM_MS:
+            y = mx.quantized_matmul(tensors[f"x.{dtype}"][:m], q, s, b, transpose=True, group_size=group, bits=bits)
+            mx.eval(y)
+            assert y.dtype == DTYPES[dtype] and y.shape == (m, n)
+            tensors[f"{key}.m{m}.y"] = y[:, :BEAM_COLS]
+    return save("matmul_beam.safetensors", tensors, meta)
 
 
 if __name__ == "__main__":

@@ -905,6 +905,102 @@ test_device!(
     matmul_matches_mlx_production_shapes_metal
 );
 
+/// `matmul_beam.safetensors`, mirrored by `BEAM_*` in gen_goldens.py: the weights of the production
+/// fixture with 1 to 128 rows, so that every kernel of MLX and of the Metal backend gets a turn.
+const BEAM_ROWS: usize = 128;
+const BEAM_COLS: usize = 64;
+const BEAM_MS: [usize; 10] = [1, 2, 3, 5, 8, 12, 16, 17, 32, 128];
+const BEAM_CONFIGS: [(&str, DType, usize, usize); 2] =
+    [("f16", DType::F16, 4, 64), ("f16", DType::F16, 8, 64)];
+
+fn matmul_matches_mlx_beam_rows(device: &Device) -> Result<()> {
+    let fx = fixture("matmul_beam")?;
+    let prod = fixture("matmul_prod")?;
+    for (dname, dtype, bits, group) in BEAM_CONFIGS {
+        let key = format!("{dname}.b{bits}.g{group}");
+        let w = Tensor::from_slice(prod_weights(), (PROD_N, PROD_K), &Device::Cpu)?
+            .to_dtype(dtype)?
+            .to_device(device)?;
+        let q = AffineQTensor::quantize(&w, bits, group)?;
+        // The same weights as the production fixture, which stores their checksums.
+        let want_sums: Vec<i64> = get(&prod, &format!("{key}.chk")).to_vec1()?;
+        assert_eq!(
+            quantized_checksums(&q)?[..],
+            want_sums[..],
+            "{key}: other weights"
+        );
+        let want_sums: Vec<i64> = get(&fx, &format!("{key}.chk")).to_vec1()?;
+        assert_eq!(
+            quantized_checksums(&q)?[..],
+            want_sums[..],
+            "{key}: other weights"
+        );
+        let x = get(&fx, &format!("x.{dname}"));
+        assert_eq!(x.dims(), &[BEAM_ROWS, PROD_K]);
+        let host = HostQ::from_q(&q)?;
+        let columns: Vec<usize> = (0..BEAM_COLS).collect();
+        let (exact, budget) = host.matmul(&to_f64(&x)?, BEAM_ROWS, &columns);
+        let shape = (PROD_K, group);
+        let wr = weight_rounding(device, dtype);
+        let mut worst_ours = Worst::default();
+        let mut summary = Vec::new();
+        for m in BEAM_MS {
+            let what = format!("{key} m={m}");
+            let n = m * BEAM_COLS;
+            let (exact, budget) = (&exact[..n], &budget[..n]);
+            let mlx = to_f64(&get(&fx, &format!("{key}.m{m}.y")))?;
+            assert_eq!(mlx.len(), n);
+            let y = q.matmul_t(&on(&x.narrow(0, 0, m)?, device)?)?;
+            assert_eq!((y.dims(), y.dtype()), (&[m, PROD_N][..], dtype), "{what}");
+            let ours = to_f64(&y.narrow(1, 0, BEAM_COLS)?.to_device(&Device::Cpu)?)?;
+            check_close(
+                &format!("{what} ours vs exact"),
+                &ours,
+                exact,
+                budget,
+                shape,
+                dtype,
+                wr,
+                &mut worst_ours,
+            );
+            // MLX (this build: 0.32.5 with the NAX kernels) is within the bound of rounded weights.
+            let (mlx_tight, mlx_outside) = error_profile(&mlx, exact, budget, shape, dtype, None);
+            let (mlx_wr, _) = error_profile(&mlx, exact, budget, shape, dtype, Some(dtype));
+            assert!(
+                mlx_wr <= 1.0,
+                "{what}: MLX is {mlx_wr:.3}x beyond the bound for weights rounded to {dtype:?}"
+            );
+            for i in 0..n {
+                let tol = allowed_error(exact[i], budget[i], shape, dtype, wr)
+                    + allowed_error(exact[i], budget[i], shape, dtype, Some(dtype));
+                assert!(
+                    (ours[i] - mlx[i]).abs() <= tol,
+                    "{what}: element {i}: ours {:e} vs mlx {:e} (tolerance {tol:e})",
+                    ours[i],
+                    mlx[i]
+                );
+            }
+            summary.push(format!(
+                "m={m}: {mlx_tight:.2} ({:.1}% out)",
+                100.0 * mlx_outside
+            ));
+        }
+        eprintln!(
+            "[affine] beam goldens {key} on {:?}: ours / allowed <= {:.2}; mlx / f32 bound: {}",
+            device.location(),
+            worst_ours.0,
+            summary.join(", ")
+        );
+    }
+    Ok(())
+}
+test_device!(
+    matmul_matches_mlx_beam_rows,
+    matmul_matches_mlx_beam_rows_cpu,
+    matmul_matches_mlx_beam_rows_cuda,
+    matmul_matches_mlx_beam_rows_metal
+);
+
 // ---------------------------------------------------------------------------------------------
 // Shapes, dtypes, layouts
 // ---------------------------------------------------------------------------------------------
