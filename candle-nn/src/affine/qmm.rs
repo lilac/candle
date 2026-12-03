@@ -549,4 +549,117 @@ mod tests {
             }
         }
     }
+
+    /// A copy of `data` placed so that its last byte is the last readable byte before an
+    /// inaccessible page: any read past the end of the packed weights faults.
+    #[cfg(unix)]
+    struct GuardedWords {
+        base: *mut libc::c_void,
+        total: usize,
+        ptr: *const u32,
+        len: usize,
+    }
+
+    #[cfg(unix)]
+    impl GuardedWords {
+        fn new(data: &[u32]) -> Self {
+            // SAFETY: plain mmap / mprotect calls on a mapping owned by this value; the copy stays
+            // inside the readable pages.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let bytes = data.len() * 4;
+                let pages = bytes.div_ceil(page) + 1;
+                let total = pages * page;
+                let base = libc::mmap(
+                    std::ptr::null_mut(),
+                    total,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                assert_ne!(base, libc::MAP_FAILED, "mmap failed");
+                let guard = base.cast::<u8>().add(total - page);
+                assert_eq!(libc::mprotect(guard.cast(), page, libc::PROT_NONE), 0);
+                let ptr = guard.sub(bytes).cast::<u32>();
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                Self {
+                    base,
+                    total,
+                    ptr,
+                    len: data.len(),
+                }
+            }
+        }
+
+        fn words(&self) -> &[u32] {
+            // SAFETY: `ptr..ptr + len` is the initialized, readable part of the mapping.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for GuardedWords {
+        fn drop(&mut self) {
+            // SAFETY: unmaps the mapping created in `new`.
+            unsafe { libc::munmap(self.base, self.total) };
+        }
+    }
+
+    /// The SIMD kernels must not read past the end of the packed weights (the last chunk of the
+    /// last row is the end of the allocation): run them on weights followed by an inaccessible page.
+    #[cfg(unix)]
+    #[test]
+    fn simd_kernels_do_not_read_past_the_weights() {
+        let mut rng = Rng(7);
+        for bits in [1usize, 2, 3, 4, 5, 6, 8] {
+            for group in [32usize, 64, 128] {
+                let (n, k) = (3usize, 384usize);
+                let (gpr, rw) = (k / group, k * bits / 32);
+                let words: Vec<u32> = (0..n * rw).map(|_| rng.next() as u32).collect();
+                let scales: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32() * 0.1).collect();
+                let biases: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32()).collect();
+                let guarded = GuardedWords::new(&words);
+                let (sc, bi) = (&scales[..], &biases[..]);
+                fn make<'a>(
+                    (bits, group_size, n, k): (usize, usize, usize, usize),
+                    words: &'a [u32],
+                    sc: &'a [f32],
+                    bi: &'a [f32],
+                ) -> CpuQ<'a> {
+                    CpuQ {
+                        bits,
+                        group_size,
+                        n,
+                        k,
+                        words,
+                        scales: FloatSlice::F32(sc),
+                        biases: FloatSlice::F32(bi),
+                    }
+                }
+                let shape = (bits, group, n, k);
+                for m in [1usize, 3, 8, 13] {
+                    let x: Vec<f32> = (0..m * k).map(|_| rng.normal_f32()).collect();
+                    let sumx = group_sums(&x, m, k, group);
+                    let run = |q: &CpuQ| {
+                        let p = Problem {
+                            q,
+                            x: &x,
+                            sumx: &sumx,
+                            m,
+                            rows: None,
+                        };
+                        let mut out = vec![0f32; m * n];
+                        qmm_with(Kernel::Simd, &p, &mut out).unwrap();
+                        out
+                    };
+                    assert_eq!(
+                        run(&make(shape, guarded.words(), sc, bi)),
+                        run(&make(shape, &words, sc, bi)),
+                        "bits={bits} g={group} m={m}"
+                    );
+                }
+            }
+        }
+    }
 }
