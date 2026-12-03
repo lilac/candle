@@ -78,6 +78,8 @@ mod dequant;
 mod format;
 mod generic;
 mod qmm;
+#[cfg(target_arch = "x86_64")]
+mod qmm_avx2;
 #[cfg(target_arch = "aarch64")]
 mod qmm_neon;
 mod quantize;

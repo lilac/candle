@@ -25,16 +25,41 @@ pub(crate) enum Kernel {
     Simd,
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 impl Kernel {
+    /// Whether the SIMD kernel can run on this machine: always on aarch64 (NEON is mandatory), on
+    /// x86_64 when the CPU has AVX2 and FMA. Rosetta 2 runs AVX2 code but does not report it
+    /// through CPUID; setting `CANDLE_AFFINE_ASSUME_AVX2=1` skips the check for such emulators.
+    pub(crate) fn simd_available() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            static AVAILABLE: OnceLock<bool> = OnceLock::new();
+            *AVAILABLE.get_or_init(|| {
+                env_flag("CANDLE_AFFINE_ASSUME_AVX2")
+                    || (std::is_x86_feature_detected!("avx2")
+                        && std::is_x86_feature_detected!("fma"))
+            })
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
     /// The fastest kernel available on this machine. Setting the environment variable
     /// `CANDLE_AFFINE_PORTABLE` to a non-empty value other than `0` selects the portable kernel
     /// (for debugging and for testing it on machines where a SIMD kernel exists).
     pub(crate) fn best() -> Self {
         static BEST: OnceLock<Kernel> = OnceLock::new();
         *BEST.get_or_init(|| {
-            let forced =
-                std::env::var("CANDLE_AFFINE_PORTABLE").is_ok_and(|v| !v.is_empty() && v != "0");
-            if cfg!(target_arch = "aarch64") && !forced {
+            if Self::simd_available() && !env_flag("CANDLE_AFFINE_PORTABLE") {
                 Kernel::Simd
             } else {
                 Kernel::Portable
@@ -174,9 +199,14 @@ fn run_tile<const BITS: usize, O: FloatElem>(p: &Problem, tile: Tile<O>, kernel:
     }
 }
 
-/// Runs the SIMD kernel on up to `MAX_ROWS` activation rows starting at `m0`, returns how many
-/// rows it handled.
+#[cfg(target_arch = "x86_64")]
+use super::qmm_avx2 as simd;
 #[cfg(target_arch = "aarch64")]
+use super::qmm_neon as simd;
+
+/// Runs the SIMD kernel on up to `simd::MAX_ROWS` activation rows starting at `m0`, returns how
+/// many rows it handled.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn simd_block<const BITS: usize>(
     words: &[u32],
     sc: &[f32],
@@ -186,7 +216,6 @@ fn simd_block<const BITS: usize>(
     remaining: usize,
     y: &mut [f32; MB],
 ) -> usize {
-    use super::qmm_neon::{row_dot, MAX_ROWS};
     fn block<const BITS: usize, const R: usize>(
         words: &[u32],
         sc: &[f32],
@@ -200,17 +229,19 @@ fn simd_block<const BITS: usize>(
         let sumx: [&[f32]; R] =
             std::array::from_fn(|i| &p.sumx[(m0 + i) * gpr..(m0 + i + 1) * gpr]);
         let mut out = [0f32; R];
-        // SAFETY: NEON is part of every aarch64 target; the slice lengths are asserted inside.
-        unsafe { row_dot::<BITS, R>(words, sc, bi, p.q.group_size, x, sumx, &mut out) };
+        // SAFETY: the SIMD kernel is only run when `Kernel::simd_available()` (checked in
+        // `qmm_with`), and the slice lengths are asserted inside.
+        unsafe { simd::row_dot::<BITS, R>(words, sc, bi, p.q.group_size, x, sumx, &mut out) };
         y[..R].copy_from_slice(&out);
     }
-    debug_assert!(m0 + remaining.min(MAX_ROWS) <= p.m && p.x.len() >= p.m * p.q.k);
-    match remaining.min(MAX_ROWS) {
+    debug_assert!(m0 + remaining.min(simd::MAX_ROWS) <= p.m && p.x.len() >= p.m * p.q.k);
+    match remaining.min(simd::MAX_ROWS) {
+        #[cfg(target_arch = "aarch64")]
         8.. => {
             block::<BITS, 8>(words, sc, bi, p, m0, y);
             8
         }
-        4..=7 => {
+        4.. => {
             block::<BITS, 4>(words, sc, bi, p, m0, y);
             4
         }
@@ -225,7 +256,7 @@ fn simd_block<const BITS: usize>(
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn simd_block<const BITS: usize>(
     _words: &[u32],
     _sc: &[f32],
@@ -235,7 +266,7 @@ fn simd_block<const BITS: usize>(
     _remaining: usize,
     _y: &mut [f32; MB],
 ) -> usize {
-    unreachable!("the SIMD kernel is only selected on aarch64")
+    unreachable!("the SIMD kernel is only selected where one exists")
 }
 
 /// Splits the `[m, r]` output into disjoint tiles of `nb` columns by `mt` rows.
@@ -292,6 +323,12 @@ pub(crate) fn qmm<O: FloatElem>(p: &Problem, out: &mut [O]) -> Result<()> {
 
 /// [`qmm`] with an explicit choice of the inner kernel.
 pub(crate) fn qmm_with<O: FloatElem>(kernel: Kernel, p: &Problem, out: &mut [O]) -> Result<()> {
+    // Never run SIMD code the CPU cannot execute, whatever the caller asks for.
+    let kernel = if kernel == Kernel::Simd && !Kernel::simd_available() {
+        Kernel::Portable
+    } else {
+        kernel
+    };
     let r = p.rows.map_or(p.q.n, |rows| rows.len());
     if p.m == 0 || r == 0 {
         return Ok(());
@@ -345,6 +382,15 @@ pub(crate) fn group_sums(x: &[f32], m: usize, k: usize, group_size: usize) -> Ve
 mod tests {
     use super::*;
     use crate::affine::cpu::FloatSlice;
+
+    /// The portable kernel and, where it can run, the SIMD kernel.
+    fn test_kernels() -> Vec<Kernel> {
+        let mut kernels = vec![Kernel::Portable];
+        if Kernel::simd_available() {
+            kernels.push(Kernel::Simd);
+        }
+        kernels
+    }
 
     /// SplitMix64.
     struct Rng(u64);
@@ -428,7 +474,7 @@ mod tests {
                             };
                             let sel = rows.unwrap_or(&all_rows);
                             let mut results = Vec::new();
-                            for kernel in [Kernel::Portable, Kernel::best()] {
+                            for kernel in test_kernels() {
                                 let mut out = vec![0f32; m * sel.len()];
                                 qmm_with(kernel, &p, &mut out).unwrap();
                                 results.push(out);
@@ -483,7 +529,7 @@ mod tests {
         };
         let x: Vec<f32> = (0..40 * k).map(|_| rng.normal_f32()).collect();
         let sumx = group_sums(&x, 40, k, group);
-        for kernel in [Kernel::Portable, Kernel::best()] {
+        for kernel in test_kernels() {
             let run = |m: usize| {
                 let p = Problem {
                     q: &q,
