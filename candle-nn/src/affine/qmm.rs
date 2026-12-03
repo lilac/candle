@@ -1,0 +1,668 @@
+//! CPU quantized matrix multiplication `y = x * W^T`.
+//!
+//! The kernels accumulate in f32 and never materialize more than one decoded quantization group.
+//! For a weight row `w = scale * q + bias` per group the dot product is evaluated in the factored
+//! form `scale * sum(x * q) + bias * sum(x)` (the same factorization MLX's Metal kernels use), where
+//! `sum(x)` per group is computed once per call. Every output element is produced by a single task
+//! with a fixed summation order, so results do not depend on the number of threads and an output
+//! row is bit-identical whatever the batch size `m` it was computed with.
+//!
+//! This file holds the portable kernel, which is the reference implementation, the tiling over the
+//! output and the dispatch to the SIMD kernels of `qmm_neon.rs` and `qmm_avx2.rs`.
+//!
+//! Parts of the design (factored dot product, group-wise processing) follow the MLX CPU and Metal
+//! quantized kernels (MIT License, Copyright (c) 2023-2026 Apple Inc.).
+
+use super::cpu::CpuQ;
+use super::format::{dispatch_bits, unpack32, FloatElem, CHUNK};
+use candle::Result;
+use rayon::prelude::*;
+use std::sync::OnceLock;
+
+/// The implementation of the inner loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kernel {
+    /// Portable Rust, vectorized by the compiler where it can. The reference implementation.
+    Portable,
+    /// Hand-written SIMD: NEON on aarch64 (`qmm_neon.rs`), AVX2 + FMA on x86_64 (`qmm_avx2.rs`).
+    Simd,
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+impl Kernel {
+    /// Whether the SIMD kernel can run on this machine: always on aarch64 (NEON is mandatory), on
+    /// x86_64 when the CPU has AVX2 and FMA. Rosetta 2 runs AVX2 code but does not report it
+    /// through CPUID; setting `CANDLE_AFFINE_ASSUME_AVX2=1` skips the check for such emulators.
+    pub(crate) fn simd_available() -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            static AVAILABLE: OnceLock<bool> = OnceLock::new();
+            *AVAILABLE.get_or_init(|| {
+                env_flag("CANDLE_AFFINE_ASSUME_AVX2")
+                    || (std::is_x86_feature_detected!("avx2")
+                        && std::is_x86_feature_detected!("fma"))
+            })
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
+    /// The fastest kernel available on this machine. Setting the environment variable
+    /// `CANDLE_AFFINE_PORTABLE` to a non-empty value other than `0` selects the portable kernel
+    /// (for debugging and for testing it on machines where a SIMD kernel exists).
+    pub(crate) fn best() -> Self {
+        static BEST: OnceLock<Kernel> = OnceLock::new();
+        *BEST.get_or_init(|| {
+            if Self::simd_available() && !env_flag("CANDLE_AFFINE_PORTABLE") {
+                Kernel::Simd
+            } else {
+                Kernel::Portable
+            }
+        })
+    }
+}
+
+/// Number of activation rows processed against one decoded weight group.
+const MB: usize = 16;
+/// Number of independent accumulator lanes of the dot product (two 4-wide vectors).
+const LANES: usize = 8;
+/// Problems with fewer multiply-accumulates than this run on the calling thread.
+const SERIAL_WORK: usize = 1 << 17;
+/// Largest group size.
+const MAX_GROUP: usize = 128;
+
+/// A quantized matmul problem with f32 activations.
+pub(crate) struct Problem<'a> {
+    /// Quantized weights.
+    pub q: &'a CpuQ<'a>,
+    /// Activations, `[m, k]` row major.
+    pub x: &'a [f32],
+    /// Per-group sums of the activations, `[m, k / group_size]`.
+    pub sumx: &'a [f32],
+    /// Number of activation rows.
+    pub m: usize,
+    /// Weight rows to use as output columns (all rows in order when `None`); validated by the caller.
+    pub rows: Option<&'a [usize]>,
+}
+
+/// Fused multiply-add where it is a single instruction, plain `a * b + c` otherwise.
+#[inline(always)]
+fn fma(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(any(target_arch = "aarch64", target_feature = "fma")) {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+#[inline(always)]
+fn hsum(l: &[f32; LANES]) -> f32 {
+    ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]))
+}
+
+/// Computes the dot products of one weight row with `mcnt` activation rows starting at row `m0`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn row_kernel<const BITS: usize>(
+    words: &[u32],
+    sc: &[f32],
+    bi: &[f32],
+    group_size: usize,
+    p: &Problem,
+    m0: usize,
+    mcnt: usize,
+    y: &mut [f32; MB],
+) {
+    let k = p.q.k;
+    let groups = sc.len();
+    let chunks = group_size / CHUNK;
+    let mut lanes = [[0f32; LANES]; MB];
+    let mut ybias = [0f32; MB];
+    let mut qf = [0f32; MAX_GROUP];
+    for g in 0..groups {
+        for c in 0..chunks {
+            let base = g * chunks + c;
+            let q = unpack32::<BITS>(&words[base * BITS..]);
+            for (d, &v) in qf[c * CHUNK..(c + 1) * CHUNK].iter_mut().zip(q.iter()) {
+                *d = v as f32;
+            }
+        }
+        let qg = &qf[..group_size];
+        let (scale, bias) = (sc[g], bi[g]);
+        for mi in 0..mcnt {
+            let off = (m0 + mi) * k + g * group_size;
+            let xg = &p.x[off..off + group_size];
+            let mut acc = [0f32; LANES];
+            let (xc, _) = xg.as_chunks::<LANES>();
+            let (qc, _) = qg.as_chunks::<LANES>();
+            for (xc, qc) in xc.iter().zip(qc) {
+                for l in 0..LANES {
+                    acc[l] = fma(xc[l], qc[l], acc[l]);
+                }
+            }
+            let lm = &mut lanes[mi];
+            for l in 0..LANES {
+                lm[l] = fma(scale, acc[l], lm[l]);
+            }
+            ybias[mi] = fma(bias, p.sumx[(m0 + mi) * groups + g], ybias[mi]);
+        }
+    }
+    for mi in 0..mcnt {
+        y[mi] = hsum(&lanes[mi]) + ybias[mi];
+    }
+}
+
+/// A rectangular block of the output: columns `j0..j0 + rows[i].len()` of the output rows
+/// `m0 + i`. Each entry of `rows` is the disjoint slice of one output row.
+struct Tile<'a, O> {
+    j0: usize,
+    m0: usize,
+    rows: Vec<&'a mut [O]>,
+}
+
+fn run_tile<const BITS: usize, O: FloatElem>(p: &Problem, tile: Tile<O>, kernel: Kernel) {
+    let Tile { j0, m0, mut rows } = tile;
+    let q = p.q;
+    let (rw, gpr) = (q.row_words(), q.row_groups());
+    let ncols = rows[0].len();
+    let mut sc = vec![0f32; gpr];
+    let mut bi = vec![0f32; gpr];
+    for jj in 0..ncols {
+        let r = p.rows.map_or(j0 + jj, |ids| ids[j0 + jj]);
+        q.scales.load_f32(r * gpr, &mut sc);
+        q.biases.load_f32(r * gpr, &mut bi);
+        let words = &q.words[r * rw..(r + 1) * rw];
+        let mut done = 0;
+        while done < rows.len() {
+            let mut y = [0f32; MB];
+            let mcnt = match kernel {
+                Kernel::Portable => {
+                    let mcnt = MB.min(rows.len() - done);
+                    row_kernel::<BITS>(words, &sc, &bi, q.group_size, p, m0 + done, mcnt, &mut y);
+                    mcnt
+                }
+                Kernel::Simd => {
+                    simd_block::<BITS>(words, &sc, &bi, p, m0 + done, rows.len() - done, &mut y)
+                }
+            };
+            for i in 0..mcnt {
+                rows[done + i][jj] = O::from_f32(y[i]);
+            }
+            done += mcnt;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+use super::qmm_avx2 as simd;
+#[cfg(target_arch = "aarch64")]
+use super::qmm_neon as simd;
+
+/// Runs the SIMD kernel on up to `simd::MAX_ROWS` activation rows starting at `m0`, returns how
+/// many rows it handled.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn simd_block<const BITS: usize>(
+    words: &[u32],
+    sc: &[f32],
+    bi: &[f32],
+    p: &Problem,
+    m0: usize,
+    remaining: usize,
+    y: &mut [f32; MB],
+) -> usize {
+    fn block<const BITS: usize, const R: usize>(
+        words: &[u32],
+        sc: &[f32],
+        bi: &[f32],
+        p: &Problem,
+        m0: usize,
+        y: &mut [f32],
+    ) {
+        let (k, gpr) = (p.q.k, sc.len());
+        let x: [&[f32]; R] = std::array::from_fn(|i| &p.x[(m0 + i) * k..(m0 + i + 1) * k]);
+        let sumx: [&[f32]; R] =
+            std::array::from_fn(|i| &p.sumx[(m0 + i) * gpr..(m0 + i + 1) * gpr]);
+        let mut out = [0f32; R];
+        // SAFETY: the SIMD kernel is only run when `Kernel::simd_available()` (checked in
+        // `qmm_with`), and the slice lengths are asserted inside.
+        unsafe { simd::row_dot::<BITS, R>(words, sc, bi, p.q.group_size, x, sumx, &mut out) };
+        y[..R].copy_from_slice(&out);
+    }
+    debug_assert!(m0 + remaining.min(simd::MAX_ROWS) <= p.m && p.x.len() >= p.m * p.q.k);
+    match remaining.min(simd::MAX_ROWS) {
+        #[cfg(target_arch = "aarch64")]
+        8.. => {
+            block::<BITS, 8>(words, sc, bi, p, m0, y);
+            8
+        }
+        4.. => {
+            block::<BITS, 4>(words, sc, bi, p, m0, y);
+            4
+        }
+        2 | 3 => {
+            block::<BITS, 2>(words, sc, bi, p, m0, y);
+            2
+        }
+        _ => {
+            block::<BITS, 1>(words, sc, bi, p, m0, y);
+            1
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn simd_block<const BITS: usize>(
+    _words: &[u32],
+    _sc: &[f32],
+    _bi: &[f32],
+    _p: &Problem,
+    _m0: usize,
+    _remaining: usize,
+    _y: &mut [f32; MB],
+) -> usize {
+    unreachable!("the SIMD kernel is only selected where one exists")
+}
+
+/// Splits the `[m, r]` output into disjoint tiles of `nb` columns by `mt` rows.
+fn split_tiles<O>(out: &mut [O], m: usize, r: usize, nb: usize, mt: usize) -> Vec<Tile<'_, O>> {
+    let mut rest: Vec<&mut [O]> = out.chunks_mut(r).collect();
+    debug_assert_eq!(rest.len(), m);
+    let mut tiles = Vec::new();
+    let mut j0 = 0;
+    while j0 < r {
+        let len = nb.min(r - j0);
+        let mut heads: Vec<&mut [O]> = Vec::with_capacity(m);
+        for row in rest.iter_mut() {
+            let (head, tail) = std::mem::take(row).split_at_mut(len);
+            heads.push(head);
+            *row = tail;
+        }
+        let mut m0 = 0;
+        while !heads.is_empty() {
+            let take = mt.min(heads.len());
+            let remaining = heads.split_off(take);
+            tiles.push(Tile {
+                j0,
+                m0,
+                rows: heads,
+            });
+            heads = remaining;
+            m0 += take;
+        }
+        j0 += len;
+    }
+    tiles
+}
+
+/// Chooses the tile shape `(columns, rows)` for an `[m, r]` output.
+fn plan(r: usize, m: usize, k: usize) -> (usize, usize) {
+    let threads = rayon::current_num_threads();
+    if threads <= 1 || r * m * k < SERIAL_WORK {
+        return (r, m);
+    }
+    let nb = r.div_ceil(threads * 4).clamp(4, 256).min(r);
+    let jblocks = r.div_ceil(nb);
+    let mut mt = m;
+    if jblocks < threads * 2 && m > MB {
+        let want = (threads * 4).div_ceil(jblocks);
+        mt = (m.div_ceil(want)).next_multiple_of(MB).min(m);
+    }
+    (nb, mt)
+}
+
+/// Computes `out[m, r] = x * W[rows]^T`, converting the f32 results to `O`.
+pub(crate) fn qmm<O: FloatElem>(p: &Problem, out: &mut [O]) -> Result<()> {
+    qmm_with(Kernel::best(), p, out)
+}
+
+/// [`qmm`] with an explicit choice of the inner kernel.
+pub(crate) fn qmm_with<O: FloatElem>(kernel: Kernel, p: &Problem, out: &mut [O]) -> Result<()> {
+    // Never run SIMD code the CPU cannot execute, whatever the caller asks for.
+    let kernel = if kernel == Kernel::Simd && !Kernel::simd_available() {
+        Kernel::Portable
+    } else {
+        kernel
+    };
+    let r = p.rows.map_or(p.q.n, |rows| rows.len());
+    if p.m == 0 || r == 0 {
+        return Ok(());
+    }
+    debug_assert_eq!(out.len(), p.m * r);
+    let (nb, mt) = plan(r, p.m, p.q.k);
+    let tiles = split_tiles(out, p.m, r, nb, mt);
+    dispatch_bits!(p.q.bits, B => {
+        if tiles.len() == 1 {
+            for tile in tiles {
+                run_tile::<B, O>(p, tile, kernel);
+            }
+        } else {
+            tiles
+                .into_par_iter()
+                .for_each(|tile| run_tile::<B, O>(p, tile, kernel));
+        }
+    });
+    Ok(())
+}
+
+/// Per-group sums of `x` (`[m, k]`) as used by the factored dot product.
+pub(crate) fn group_sums(x: &[f32], m: usize, k: usize, group_size: usize) -> Vec<f32> {
+    let groups = k / group_size;
+    let mut sums = vec![0f32; m * groups];
+    let work = |row: &[f32], dst: &mut [f32]| {
+        for (g, d) in dst.iter_mut().enumerate() {
+            let mut lanes = [0f32; LANES];
+            let (chunks, _) = row[g * group_size..(g + 1) * group_size].as_chunks::<LANES>();
+            for c in chunks {
+                for l in 0..LANES {
+                    lanes[l] += c[l];
+                }
+            }
+            *d = hsum(&lanes);
+        }
+    };
+    if m * k < SERIAL_WORK {
+        for (row, dst) in x.chunks(k).zip(sums.chunks_mut(groups)) {
+            work(row, dst);
+        }
+    } else {
+        x.par_chunks(k)
+            .zip(sums.par_chunks_mut(groups))
+            .for_each(|(row, dst)| work(row, dst));
+    }
+    sums
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::affine::cpu::FloatSlice;
+
+    /// The portable kernel and, where it can run, the SIMD kernel.
+    fn test_kernels() -> Vec<Kernel> {
+        let mut kernels = vec![Kernel::Portable];
+        if Kernel::simd_available() {
+            kernels.push(Kernel::Simd);
+        }
+        kernels
+    }
+
+    /// SplitMix64.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn uniform(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn normal_f32(&mut self) -> f32 {
+            ((0..12).map(|_| self.uniform()).sum::<f64>() - 6.0) as f32
+        }
+    }
+
+    /// Value `i` of a row: bits `[i * bits, (i + 1) * bits)` of the little-endian bit stream.
+    fn ref_value(words: &[u32], bits: usize, i: usize) -> u32 {
+        (0..bits).fold(0u32, |v, b| {
+            let pos = i * bits + b;
+            v | (((words[pos / 32] >> (pos % 32)) & 1) << b)
+        })
+    }
+
+    /// Runs every kernel on random packed weights (any bit pattern is a valid weight) and checks the
+    /// results against an f64 reference with the bound of the integration tests.
+    #[test]
+    fn kernels_match_the_f64_reference() {
+        let mut rng = Rng(5);
+        for bits in [1usize, 2, 3, 4, 5, 6, 8] {
+            for group in [32usize, 64, 128] {
+                for k in [384usize, 896] {
+                    // K = 896 (not a multiple of 256) only for the widths used in practice.
+                    if !k.is_multiple_of(group) || (k == 896 && ![3, 4, 8].contains(&bits)) {
+                        continue;
+                    }
+                    let (n, gpr, rw) = (19usize, k / group, k * bits / 32);
+                    let words: Vec<u32> = (0..n * rw).map(|_| rng.next() as u32).collect();
+                    let scales: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32() * 0.1).collect();
+                    let biases: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32()).collect();
+                    let q = CpuQ {
+                        bits,
+                        group_size: group,
+                        n,
+                        k,
+                        words: &words,
+                        scales: FloatSlice::F32(&scales),
+                        biases: FloatSlice::F32(&biases),
+                    };
+                    let all_rows: Vec<usize> = (0..n).collect();
+                    let some_rows = [17usize, 0, 5, 5, 18];
+                    // Decoded values of every row, from the bit stream definition.
+                    let qvals: Vec<Vec<f64>> = (0..n)
+                        .map(|r| {
+                            (0..k)
+                                .map(|i| ref_value(&words[r * rw..(r + 1) * rw], bits, i) as f64)
+                                .collect()
+                        })
+                        .collect();
+                    for m in [1usize, 2, 3, 5, 8, 9, 17, 33] {
+                        let x: Vec<f32> = (0..m * k).map(|_| rng.normal_f32()).collect();
+                        let sumx = group_sums(&x, m, k, group);
+                        let variants: &[Option<&[usize]>] = if [1, 3, 9, 17].contains(&m) {
+                            &[None, Some(&some_rows[..])]
+                        } else {
+                            &[None]
+                        };
+                        for &rows in variants {
+                            let p = Problem {
+                                q: &q,
+                                x: &x,
+                                sumx: &sumx,
+                                m,
+                                rows,
+                            };
+                            let sel = rows.unwrap_or(&all_rows);
+                            let mut results = Vec::new();
+                            for kernel in test_kernels() {
+                                let mut out = vec![0f32; m * sel.len()];
+                                qmm_with(kernel, &p, &mut out).unwrap();
+                                results.push(out);
+                            }
+                            let depth = (group / 8 + k / group + 8) as f64;
+                            for (mi, xrow) in x.chunks(k).enumerate() {
+                                for (j, &r) in sel.iter().enumerate() {
+                                    let (mut exact, mut budget) = (0f64, 0f64);
+                                    for (i, &xv) in xrow.iter().enumerate() {
+                                        let g = r * gpr + i / group;
+                                        let qv = qvals[r][i];
+                                        let w = scales[g] as f64 * qv + biases[g] as f64;
+                                        exact += xv as f64 * w;
+                                        budget += (xv as f64).abs()
+                                            * (scales[g].abs() as f64 * qv
+                                                + biases[g].abs() as f64);
+                                    }
+                                    let allowed = depth * 2f64.powi(-24) * budget;
+                                    for (ki, out) in results.iter().enumerate() {
+                                        let got = out[mi * sel.len() + j] as f64;
+                                        assert!(
+                                            (got - exact).abs() <= allowed,
+                                            "bits={bits} g={group} k={k} m={m} kernel#{ki} row {r}: {got} vs {exact} (allowed {allowed})"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The result of a row must not depend on the other rows of the batch, for every kernel.
+    #[test]
+    fn kernels_are_batch_invariant() {
+        let mut rng = Rng(6);
+        let (bits, group, k, n) = (4usize, 64usize, 384usize, 11usize);
+        let (gpr, rw) = (k / group, k * bits / 32);
+        let words: Vec<u32> = (0..n * rw).map(|_| rng.next() as u32).collect();
+        let scales: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32() * 0.1).collect();
+        let biases: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32()).collect();
+        let q = CpuQ {
+            bits,
+            group_size: group,
+            n,
+            k,
+            words: &words,
+            scales: FloatSlice::F32(&scales),
+            biases: FloatSlice::F32(&biases),
+        };
+        let x: Vec<f32> = (0..40 * k).map(|_| rng.normal_f32()).collect();
+        let sumx = group_sums(&x, 40, k, group);
+        for kernel in test_kernels() {
+            let run = |m: usize| {
+                let p = Problem {
+                    q: &q,
+                    x: &x[..m * k],
+                    sumx: &sumx[..m * gpr],
+                    m,
+                    rows: None,
+                };
+                let mut out = vec![0f32; m * n];
+                qmm_with(kernel, &p, &mut out).unwrap();
+                out
+            };
+            let full = run(40);
+            for m in [1usize, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31] {
+                let part = run(m);
+                assert_eq!(part[..], full[..m * n], "{kernel:?} m={m}");
+            }
+        }
+    }
+
+    /// A copy of `data` placed so that its last byte is the last readable byte before an
+    /// inaccessible page: any read past the end of the packed weights faults.
+    #[cfg(unix)]
+    struct GuardedWords {
+        base: *mut libc::c_void,
+        total: usize,
+        ptr: *const u32,
+        len: usize,
+    }
+
+    #[cfg(unix)]
+    impl GuardedWords {
+        fn new(data: &[u32]) -> Self {
+            // SAFETY: plain mmap / mprotect calls on a mapping owned by this value; the copy stays
+            // inside the readable pages.
+            unsafe {
+                let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+                let bytes = data.len() * 4;
+                let pages = bytes.div_ceil(page) + 1;
+                let total = pages * page;
+                let base = libc::mmap(
+                    std::ptr::null_mut(),
+                    total,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                );
+                assert_ne!(base, libc::MAP_FAILED, "mmap failed");
+                let guard = base.cast::<u8>().add(total - page);
+                assert_eq!(libc::mprotect(guard.cast(), page, libc::PROT_NONE), 0);
+                let ptr = guard.sub(bytes).cast::<u32>();
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                Self {
+                    base,
+                    total,
+                    ptr,
+                    len: data.len(),
+                }
+            }
+        }
+
+        fn words(&self) -> &[u32] {
+            // SAFETY: `ptr..ptr + len` is the initialized, readable part of the mapping.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for GuardedWords {
+        fn drop(&mut self) {
+            // SAFETY: unmaps the mapping created in `new`.
+            unsafe { libc::munmap(self.base, self.total) };
+        }
+    }
+
+    /// The SIMD kernels must not read past the end of the packed weights (the last chunk of the
+    /// last row is the end of the allocation): run them on weights followed by an inaccessible page.
+    #[cfg(unix)]
+    #[test]
+    fn simd_kernels_do_not_read_past_the_weights() {
+        let mut rng = Rng(7);
+        for bits in [1usize, 2, 3, 4, 5, 6, 8] {
+            for group in [32usize, 64, 128] {
+                let (n, k) = (3usize, 384usize);
+                let (gpr, rw) = (k / group, k * bits / 32);
+                let words: Vec<u32> = (0..n * rw).map(|_| rng.next() as u32).collect();
+                let scales: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32() * 0.1).collect();
+                let biases: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32()).collect();
+                let guarded = GuardedWords::new(&words);
+                let (sc, bi) = (&scales[..], &biases[..]);
+                fn make<'a>(
+                    (bits, group_size, n, k): (usize, usize, usize, usize),
+                    words: &'a [u32],
+                    sc: &'a [f32],
+                    bi: &'a [f32],
+                ) -> CpuQ<'a> {
+                    CpuQ {
+                        bits,
+                        group_size,
+                        n,
+                        k,
+                        words,
+                        scales: FloatSlice::F32(sc),
+                        biases: FloatSlice::F32(bi),
+                    }
+                }
+                let shape = (bits, group, n, k);
+                for m in [1usize, 3, 8, 13] {
+                    let x: Vec<f32> = (0..m * k).map(|_| rng.normal_f32()).collect();
+                    let sumx = group_sums(&x, m, k, group);
+                    let run = |q: &CpuQ| {
+                        let p = Problem {
+                            q,
+                            x: &x,
+                            sumx: &sumx,
+                            m,
+                            rows: None,
+                        };
+                        let mut out = vec![0f32; m * n];
+                        qmm_with(Kernel::Simd, &p, &mut out).unwrap();
+                        out
+                    };
+                    assert_eq!(
+                        run(&make(shape, guarded.words(), sc, bi)),
+                        run(&make(shape, &words, sc, bi)),
+                        "bits={bits} g={group} m={m}"
+                    );
+                }
+            }
+        }
+    }
+}
