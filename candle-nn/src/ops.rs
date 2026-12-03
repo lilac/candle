@@ -1094,12 +1094,24 @@ impl candle::CustomOp3 for Sdpa {
         // F32 full attention at head_dim=512 exceeds 32KB Metal threadgroup memory
         let supports_sdpa_full_dtype = !(q_head == 512 && q.dtype() == DType::F32);
         let vector_head_dim = candle_metal_kernels::SDPA_VECTOR_HEAD_DIMS.contains(&q_head);
-        let supports_sdpa_vector = q_seq == 1 && vector_head_dim && k_seq >= 1;
-        // The tiled kernel handles any number of queries. A single query only goes through it
-        // when there is no vector kernel for the head size (72, 80).
-        let supports_sdpa_full = supports_sdpa_full_mask
+        // The vector kernels run one threadgroup per (batch, head, query). For a handful of
+        // queries they beat the tiled kernel, which only launches `batch * heads` threadgroups
+        // (and underfills the GPU), as long as that does not flood the GPU: at most 128
+        // threadgroups, measured on an M5 Max (batch 1: up to 8 queries, batch 4: up to 2).
+        // Softcapping is only available on the vector kernels.
+        const VECTOR_MAX_THREADGROUPS: usize = 128;
+        let few_queries = q_seq <= candle_metal_kernels::SDPA_VECTOR_MAX_QUERIES && q_seq <= k_seq;
+        let prefer_vector = q_seq == 1
+            || (few_queries
+                && (b * n_heads * q_seq <= VECTOR_MAX_THREADGROUPS || self.softcapping != 1.));
+        let supports_sdpa_vector = prefer_vector && vector_head_dim && k_seq >= 1;
+        // The tiled kernel handles the rest, including the single queries of the head sizes
+        // that have no vector kernel (72, 80).
+        let supports_sdpa_full = q_seq >= 1
+            && k_seq >= 1
+            && supports_sdpa_full_mask
             && supports_sdpa_full_dtype
-            && (q_seq > 1 || (!vector_head_dim && k_seq >= 1));
+            && !supports_sdpa_vector;
 
         if !(supports_sdpa_full || supports_sdpa_vector) {
             candle::bail!(

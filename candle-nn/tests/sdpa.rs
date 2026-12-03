@@ -764,6 +764,116 @@ mod metal_sdpa_tests {
     }
 
     #[test]
+    fn sdpa_causal() -> Result<()> {
+        // Causal masking aligned on the bottom right (the last query sees every key).
+        let mut seed = 1200;
+        for dtype in [DType::F16, DType::F32] {
+            for (q, l) in [
+                (1, 77),
+                (2, 50),
+                (8, 200),
+                (8, 8),
+                (16, 16),
+                (33, 100),
+                (4, 1500),
+            ] {
+                seed += 1;
+                let mut case = Case::chime(q, l, dtype, MaskKind::None);
+                case.causal = true;
+                case.b = 2;
+                run_case(case, seed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_few_queries_vector_kernels() -> Result<()> {
+        // A few queries on a small batch run on the vector kernels (single and 2 pass), with the
+        // queries of a row in the same threadgroup: ragged / dense masks, causal, every dtype.
+        let mut seed = 1300;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            for q in [2, 3, 4, 8] {
+                for l in [8, 90, 1024, 2500] {
+                    for (mask, causal) in [
+                        (MaskKind::RaggedInf, false),
+                        (MaskKind::Bias, false),
+                        (MaskKind::None, true),
+                    ] {
+                        seed += 1;
+                        let mut case = Case::chime(q, l, dtype, mask);
+                        case.b = 1;
+                        case.causal = causal;
+                        run_case(case, seed)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_few_queries_vector_kernels_layouts() -> Result<()> {
+        let mut seed = 1400;
+        for kv_layout in [
+            KvLayout::Cache,
+            KvLayout::CacheHeadSlice,
+            KvLayout::Transposed,
+        ] {
+            for q_transposed in [false, true] {
+                for (q, l) in [(2, 70), (5, 1100), (8, 1100)] {
+                    seed += 1;
+                    let mut case = Case::chime(q, l, DType::F16, MaskKind::RaggedInf);
+                    case.b = 1;
+                    case.kv_layout = kv_layout;
+                    case.q_transposed = q_transposed;
+                    case.mask_view = true;
+                    run_case(case, seed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_few_queries_batched_routing() -> Result<()> {
+        // Around the point where the tiled kernel takes over from the vector kernels
+        // (batch * heads * queries <= 128 stays on the vector kernels).
+        let mut seed = 1500;
+        for (b, q) in [
+            (1, 8),
+            (2, 4),
+            (2, 5),
+            (4, 2),
+            (4, 3),
+            (8, 2),
+            (12, 2),
+            (12, 8),
+        ] {
+            for l in [64, 300] {
+                seed += 1;
+                let mut case = Case::chime(q, l, DType::F16, MaskKind::RaggedInf);
+                case.b = b;
+                run_case(case, seed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_softcapping_few_queries() -> Result<()> {
+        // Softcapping is only available on the vector kernels: it is honored for a few queries
+        // whatever the batch, and rejected by the tiled kernel (more than 8 queries).
+        let mut case = Case::chime(4, 100, DType::F32, MaskKind::RaggedInf);
+        case.softcap = 30.;
+        case.b = 12;
+        run_case(case, 1600)?;
+        case.q = 16;
+        assert!(run_case(case, 1601).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn sdpa_reference_matches_cpu() -> Result<()> {
         // The reference used by the other tests (composed ops on the device) against the same
         // composed ops on the CPU.
