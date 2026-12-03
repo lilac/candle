@@ -27,29 +27,35 @@
 //!   sub-allocation costs ~0.1us, does not need its own residency-set entry (the heap is the
 //!   entry) and does not pay page population per buffer.
 //! * **Batched residency.** Device buffers (and heaps) are added to the residency set when they
-//!   are created and removed when they are released, *staged* rather than committed: the set is
-//!   committed once per command buffer submission (`Commands` flushes it right before every
-//!   `MTLCommandBuffer::commit`), so allocations made before a kernel was encoded are resident
-//!   before that kernel can run, and a burst of N allocations pays for one commit, not N.
-//!   Removals are committed as soon as buffers are released, because the set retains
-//!   allocations and would otherwise keep the memory alive.
+//!   are created, *staged* rather than committed: the set is committed once per command buffer
+//!   submission (`Commands` flushes it right before every `MTLCommandBuffer::commit`), so
+//!   allocations made before a kernel was encoded are resident before that kernel can run, and a
+//!   burst of N allocations pays for one commit, not N.
 //!
-//! # Reuse safety
+//! # Safety of reusing and releasing blocks
 //!
-//! Recycling a buffer on its last `Arc` drop means it can be handed out again while earlier
-//! kernels that read or write it are still queued. This is safe for GPU work for the same reason
-//! it always was in candle: every dispatch registers its buffers with the encoder, which orders
-//! hazards on the same `MTLBuffer` (barriers within an encoder, fences across encoders, see
+//! *Recycling.* A recycled buffer can be handed out again while earlier kernels that read or
+//! write it are still queued. That is safe for GPU work for the same reason it always was in
+//! candle: every dispatch registers its buffers with the encoder, which orders hazards on the
+//! same `MTLBuffer` (barriers within an encoder, fences across encoders, see
 //! `ComputeCommandEncoder`), and recycling preserves the identity of the `MTLBuffer`. It would
 //! *not* be safe for the CPU to write into a recycled buffer, so the CPU-initialised allocation
-//! path ([`Allocator::alloc_with_data`]) never recycles: it always produces a fresh block, which
-//! Metal itself keeps alive until every command buffer that retains it has completed.
+//! path ([`Allocator::alloc_with_data`]) never recycles: it always produces a fresh block.
 //!
-//! Evicting a buffer while command buffers that reference it are still in flight is safe too:
-//! command buffers retain the resources they use, so releasing the allocator's reference only
-//! frees the memory after the GPU is done with it.
+//! *Releasing.* A block that queued GPU work may still use is not released (nor removed from
+//! the residency set) until that work has completed. Metal keeps the resources of a committed
+//! command buffer alive by itself, so this is not what makes releasing memory-safe; it keeps the
+//! allocator's own invariants simple: a freed heap block can only be handed out again, and
+//! written by the CPU ([`Allocator::alloc_with_data`]), after every kernel that could read the
+//! previous block has finished, and residency-set removals never overlap with in-flight use.
+//! Whenever the allocator gives a block up (cache eviction, [`Allocator::trim`], dropping a block
+//! that is not recycled) it therefore remembers the position of the [`SubmissionClock`] and keeps
+//! the block in a pending queue until the clock says that everything encoded up to that position
+//! has completed. The queue is drained by every allocation and release, and by
+//! [`Allocator::reap`] (call it after synchronizing). Heaps are only released once all their
+//! blocks are gone.
 
-use super::{Buffer, Device, ResidencySet};
+use super::{Buffer, Device, ResidencySet, SubmissionClock};
 use crate::{MetalKernelError, RESOURCE_OPTIONS};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice as _, MTLHeap, MTLHeapDescriptor, MTLResourceOptions};
@@ -166,7 +172,11 @@ pub struct AllocatorStats {
     pub peak_total_bytes: usize,
     pub cache_limit: usize,
     pub gc_limit: usize,
-    /// Bytes reserved by heaps (a subset of what `active`/`cache` blocks live in).
+    /// Bytes of blocks that were given up (evicted or dropped without being recycled) but are
+    /// kept until queued GPU work that may still use them has completed.
+    pub pending_bytes: usize,
+    pub pending_buffers: usize,
+    /// Bytes reserved by heaps (a subset of what `active`/`cache`/`pending` blocks live in).
     pub heap_bytes: usize,
     /// Requests of [`Allocator::alloc`] served from the cache.
     pub hits: u64,
@@ -201,7 +211,21 @@ struct Cached {
 
 struct Victim {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    len: usize,
     heap: bool,
+}
+
+/// A block (or heap) that was given up but may still be used by queued GPU work.
+struct Pending {
+    /// `SubmissionClock::encoded()` when the block was given up: everything that could use it
+    /// was encoded before that.
+    seq: u64,
+    item: PendingItem,
+}
+
+enum PendingItem {
+    Buffer(Victim),
+    Heap(HeapSlot),
 }
 
 struct HeapSlot {
@@ -217,6 +241,10 @@ struct State {
     active_buffers: usize,
     cache_bytes: usize,
     cached_buffers: usize,
+    /// Blocks given up, oldest first; see [`Pending`].
+    pending: VecDeque<Pending>,
+    pending_bytes: usize,
+    pending_buffers: usize,
     peak_active: usize,
     peak_total: usize,
     /// `free[kind][class]`: idle buffers, oldest first.
@@ -260,6 +288,7 @@ impl State {
 pub(crate) struct Shared {
     device: Device,
     residency: ResidencySet,
+    clock: Arc<SubmissionClock>,
     options: [MTLResourceOptions; KINDS],
     classes: Vec<usize>,
     max_len: usize,
@@ -287,15 +316,34 @@ impl std::fmt::Debug for Allocator {
 }
 
 impl Allocator {
-    /// Creates an allocator with the defaults of [`AllocatorConfig::for_device`].
+    /// Creates an allocator with the defaults of [`AllocatorConfig::for_device`], for buffers
+    /// that are not used by work submitted through a [`Commands`](super::Commands) (see
+    /// [`Allocator::with_clock`]).
     pub fn new(device: &Device, residency_set: &ResidencySet) -> Self {
         Self::with_config(device, residency_set, AllocatorConfig::for_device(device))
     }
 
+    /// Like [`Allocator::with_clock`] with a clock that never has work in flight: blocks that
+    /// are given up are released at once.
     pub fn with_config(
         device: &Device,
         residency_set: &ResidencySet,
         config: AllocatorConfig,
+    ) -> Self {
+        Self::with_clock(device, residency_set, config, SubmissionClock::new())
+    }
+
+    /// Creates an allocator for buffers used by the work that is submitted through the
+    /// [`Commands`](super::Commands) `clock` belongs to.
+    ///
+    /// Blocks that the allocator gives up (evicted from the cache, or dropped without being
+    /// recycled) are only released, and removed from the residency set, once the clock says that
+    /// all the work that was encoded when they were given up has completed.
+    pub fn with_clock(
+        device: &Device,
+        residency_set: &ResidencySet,
+        config: AllocatorConfig,
+        clock: Arc<SubmissionClock>,
     ) -> Self {
         let max_len = device.as_ref().maxBufferLength();
         let page = unsafe { getpagesize() } as usize;
@@ -309,6 +357,9 @@ impl Allocator {
             active_buffers: 0,
             cache_bytes: 0,
             cached_buffers: 0,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            pending_buffers: 0,
             peak_active: 0,
             peak_total: 0,
             free: [new_kind_lists(), new_kind_lists()],
@@ -323,6 +374,7 @@ impl Allocator {
         let shared = Shared {
             device: device.clone(),
             residency: residency_set.clone(),
+            clock,
             options: [config.shared_options, config.private_options],
             classes,
             max_len,
@@ -353,8 +405,9 @@ impl Allocator {
             recycle: true,
         };
 
-        let mut victims = Vec::new();
+        let mut ready = Vec::new();
         let mut st = sh.lock();
+        sh.take_completed(&mut st, &mut ready);
         if let Some(cached) = st.free[k][class].pop_back() {
             st.cache_bytes -= cached.len;
             st.cached_buffers -= 1;
@@ -363,11 +416,15 @@ impl Allocator {
             st.hits += 1;
             st.note_peaks();
             drop(st);
+            sh.finish(ready);
             return Ok(sh.wrap(cached.raw, meta(cached.heap)));
         }
 
         st.misses += 1;
+        let mut victims = Vec::new();
         sh.evict_for_growth(&mut st, len, &mut victims);
+        sh.push_pending(&mut st, victims);
+        sh.take_completed(&mut st, &mut ready);
         let from_heap = if len <= sh.heap_alloc_max {
             sh.heap_alloc(&mut st, k, len)
         } else {
@@ -380,7 +437,7 @@ impl Allocator {
         st.active_buffers += 1;
         st.note_peaks();
         drop(st);
-        sh.release_victims(victims);
+        sh.finish(ready);
 
         match from_heap {
             Some(raw) => Ok(sh.wrap(raw, meta(true))),
@@ -410,9 +467,12 @@ impl Allocator {
         } else {
             data.len()
         };
+        let mut ready = Vec::new();
         let mut victims = Vec::new();
         let mut st = sh.lock();
         sh.evict_for_growth(&mut st, len, &mut victims);
+        sh.push_pending(&mut st, victims);
+        sh.take_completed(&mut st, &mut ready);
         let from_heap = if len <= sh.heap_alloc_max {
             sh.heap_alloc(&mut st, k, len)
         } else {
@@ -425,7 +485,7 @@ impl Allocator {
         st.active_buffers += 1;
         st.note_peaks();
         drop(st);
-        sh.release_victims(victims);
+        sh.finish(ready);
 
         let meta = |heap| BlockMeta {
             kind: StorageKind::Shared,
@@ -476,14 +536,17 @@ impl Allocator {
         let sh = &self.shared;
         let k = kind as usize;
         let len = size.max(MIN_BLOCK);
+        let mut ready = Vec::new();
         let mut victims = Vec::new();
         let mut st = sh.lock();
         sh.evict_for_growth(&mut st, len, &mut victims);
+        sh.push_pending(&mut st, victims);
+        sh.take_completed(&mut st, &mut ready);
         st.active_bytes += len;
         st.active_buffers += 1;
         st.note_peaks();
         drop(st);
-        sh.release_victims(victims);
+        sh.finish(ready);
         match sh.create_device_buffer(k, len) {
             Ok(raw) => Ok(sh.wrap(
                 raw,
@@ -502,26 +565,43 @@ impl Allocator {
         }
     }
 
-    /// Releases idle buffers, least recently used first, until at most `keep_bytes` remain
-    /// cached, and returns the number of bytes released. `trim(0)` empties the cache and also
+    /// Gives up idle buffers, least recently used first, until at most `keep_bytes` remain
+    /// cached, and returns the number of bytes given up. `trim(0)` empties the cache and also
     /// gives back heaps that no longer hold any block.
     ///
-    /// Safe to call at any time, including while GPU work is in flight: command buffers retain
-    /// the resources they use.
+    /// Safe to call at any time. Blocks that queued GPU work may still use are held back until
+    /// that work has completed (see [`Allocator::reap`] and [`SubmissionClock`]); on an idle
+    /// queue they are released before `trim` returns.
     pub fn trim(&self, keep_bytes: usize) -> usize {
         let sh = &self.shared;
+        let mut ready = Vec::new();
         let mut victims = Vec::new();
         let released = {
             let mut st = sh.lock();
             let before = st.cache_bytes;
             sh.evict_to(&mut st, keep_bytes, &mut victims);
+            sh.push_pending(&mut st, victims);
+            sh.take_completed(&mut st, &mut ready);
             before - st.cache_bytes
         };
-        sh.release_victims(victims);
+        sh.finish(ready);
         if keep_bytes == 0 {
             sh.release_idle_heaps();
         }
         released
+    }
+
+    /// Releases the blocks that were given up (evicted or dropped without being recycled) and
+    /// that no queued GPU work can still use. Called by every allocation and release; call it
+    /// after synchronizing with the GPU to return memory promptly.
+    pub fn reap(&self) {
+        let sh = &self.shared;
+        let mut ready = Vec::new();
+        {
+            let mut st = sh.lock();
+            sh.take_completed(&mut st, &mut ready);
+        }
+        sh.finish(ready);
     }
 
     /// The maximum number of bytes of idle buffers retained.
@@ -533,14 +613,17 @@ impl Allocator {
     /// previous limit.
     pub fn set_cache_limit(&self, limit: usize) -> usize {
         let sh = &self.shared;
+        let mut ready = Vec::new();
         let mut victims = Vec::new();
         let previous = {
             let mut st = sh.lock();
             let previous = std::mem::replace(&mut st.cache_limit, limit);
             sh.evict_to(&mut st, limit, &mut victims);
+            sh.push_pending(&mut st, victims);
+            sh.take_completed(&mut st, &mut ready);
             previous
         };
-        sh.release_victims(victims);
+        sh.finish(ready);
         previous
     }
 
@@ -566,6 +649,8 @@ impl Allocator {
             peak_total_bytes: st.peak_total,
             cache_limit: st.cache_limit,
             gc_limit: st.gc_limit,
+            pending_bytes: st.pending_bytes,
+            pending_buffers: st.pending_buffers,
             heap_bytes: st.heap_bytes.iter().sum(),
             hits: st.hits,
             misses: st.misses,
@@ -670,12 +755,15 @@ impl Shared {
     }
 
     fn trim_all(&self) {
+        let mut ready = Vec::new();
         let mut victims = Vec::new();
         {
             let mut st = self.lock();
             self.evict_to(&mut st, 0, &mut victims);
+            self.push_pending(&mut st, victims);
+            self.take_completed(&mut st, &mut ready);
         }
-        self.release_victims(victims);
+        self.finish(ready);
     }
 
     /// Evicts idle buffers until at most `target` bytes remain cached.
@@ -689,6 +777,7 @@ impl Shared {
             st.evictions += 1;
             victims.push(Victim {
                 raw: cached.raw,
+                len: cached.len,
                 heap: cached.heap,
             });
         }
@@ -696,27 +785,71 @@ impl Shared {
 
     /// Makes room, by evicting idle buffers, for creating `len` more bytes.
     fn evict_for_growth(&self, st: &mut State, len: usize, victims: &mut Vec<Victim>) {
-        let projected = st.active_bytes + st.cache_bytes + len;
+        let projected = st.active_bytes + st.cache_bytes + st.pending_bytes + len;
         if projected > st.gc_limit {
             let target = st.cache_bytes.saturating_sub(projected - st.gc_limit);
             self.evict_to(st, target, victims);
         }
     }
 
-    /// Releases evicted buffers. Must be called without holding the state lock.
-    fn release_victims(&self, victims: Vec<Victim>) {
+    /// Hands blocks over to the pending queue: they are released once all the GPU work that was
+    /// encoded so far has completed. With the state lock held.
+    fn push_pending(&self, st: &mut State, victims: Vec<Victim>) {
         if victims.is_empty() {
             return;
         }
+        // Read under the lock so that `seq` is non-decreasing along the queue.
+        let seq = self.clock.encoded();
+        for victim in victims {
+            st.pending_bytes += victim.len;
+            st.pending_buffers += 1;
+            st.pending.push_back(Pending {
+                seq,
+                item: PendingItem::Buffer(victim),
+            });
+        }
+    }
+
+    /// Moves the pending blocks that no queued GPU work can still use to `ready`. With the state
+    /// lock held; the blocks are then released by `finish`, without the lock.
+    fn take_completed(&self, st: &mut State, ready: &mut Vec<Pending>) {
+        if st.pending.is_empty() {
+            return;
+        }
+        let completed = self.clock.completed();
+        while st.pending.front().is_some_and(|p| p.seq <= completed) {
+            let Some(pending) = st.pending.pop_front() else {
+                break;
+            };
+            if let PendingItem::Buffer(victim) = &pending.item {
+                st.pending_bytes -= victim.len;
+                st.pending_buffers -= 1;
+            }
+            ready.push(pending);
+        }
+    }
+
+    /// Releases blocks that are no longer in use. Must be called without holding the state lock.
+    fn finish(&self, ready: Vec<Pending>) {
+        if ready.is_empty() {
+            return;
+        }
         let mut removed = false;
-        for victim in &victims {
-            // Heap blocks are covered by their heap's entry.
-            if !victim.heap {
-                self.residency.stage_remove_buffer(&victim.raw);
-                removed = true;
+        for pending in &ready {
+            match &pending.item {
+                // Heap blocks are covered by their heap's entry.
+                PendingItem::Buffer(victim) if !victim.heap => {
+                    self.residency.stage_remove_buffer(&victim.raw);
+                    removed = true;
+                }
+                PendingItem::Buffer(_) => {}
+                PendingItem::Heap(slot) => {
+                    self.residency.stage_remove_heap(&slot.heap);
+                    removed = true;
+                }
             }
         }
-        drop(victims);
+        drop(ready);
         if removed {
             // The residency set retains its allocations: commit the removals so that the memory
             // is actually freed rather than lingering until the next submission.
@@ -755,30 +888,28 @@ impl Shared {
 
     /// Releases heaps that do not hold any block any more.
     fn release_idle_heaps(&self) {
-        let mut released = Vec::new();
+        let mut ready = Vec::new();
         {
             let mut st = self.lock();
+            let seq = self.clock.encoded();
             for k in 0..KINDS {
                 let mut kept = Vec::new();
                 for slot in std::mem::take(&mut st.heaps[k]) {
                     if slot.heap.usedSize() == 0 {
                         st.heap_bytes[k] -= slot.size;
-                        released.push(slot);
+                        st.pending.push_back(Pending {
+                            seq,
+                            item: PendingItem::Heap(slot),
+                        });
                     } else {
                         kept.push(slot);
                     }
                 }
                 st.heaps[k] = kept;
             }
+            self.take_completed(&mut st, &mut ready);
         }
-        if released.is_empty() {
-            return;
-        }
-        for slot in &released {
-            self.residency.stage_remove_heap(&slot.heap);
-        }
-        drop(released);
-        self.residency.flush();
+        self.finish(ready);
     }
 
     /// Called when the last reference to a managed buffer goes away.
@@ -788,6 +919,7 @@ impl Shared {
         meta: BlockMeta,
         recyclable: bool,
     ) {
+        let mut ready = Vec::new();
         let mut victims = Vec::new();
         let mut st = self.lock();
         st.active_bytes = st.active_bytes.saturating_sub(meta.len);
@@ -808,34 +940,14 @@ impl Shared {
         } else {
             victims.push(Victim {
                 raw,
+                len: meta.len,
                 heap: meta.heap,
             });
         }
+        self.push_pending(&mut st, victims);
+        self.take_completed(&mut st, &mut ready);
         drop(st);
-        self.release_victims(victims);
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        // Hand the cached memory back: the residency set (which outlives us when the queue still
-        // references it) retains whatever is registered in it.
-        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
-        for lists in st.free.iter_mut() {
-            for list in lists.iter_mut() {
-                for cached in list.drain(..) {
-                    if !cached.heap {
-                        self.residency.stage_remove_buffer(&cached.raw);
-                    }
-                }
-            }
-        }
-        for heaps in st.heaps.iter_mut() {
-            for slot in heaps.drain(..) {
-                self.residency.stage_remove_heap(&slot.heap);
-            }
-        }
-        self.residency.flush();
+        self.finish(ready);
     }
 }
 

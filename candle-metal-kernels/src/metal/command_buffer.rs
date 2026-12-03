@@ -1,4 +1,5 @@
 use super::{BlitCommandEncoder, ComputeCommandEncoder, Device, Fence, PrevCeOutputs};
+use block2::RcBlock;
 use objc2::{
     rc::{autoreleasepool, Retained},
     runtime::ProtocolObject,
@@ -6,6 +7,7 @@ use objc2::{
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLDispatchType};
 use std::borrow::Cow;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,14 @@ impl CommandBuffer {
                 })
                 .unwrap()
         })
+    }
+
+    /// Runs `handler` on a Metal thread once the command buffer has completed (successfully or
+    /// not). Must be called before the command buffer is committed.
+    pub fn add_completed_handler(&self, handler: impl Fn() + 'static) {
+        let block =
+            RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| handler());
+        unsafe { self.raw.addCompletedHandler(RcBlock::as_ptr(&block)) };
     }
 
     pub fn commit(&self) {

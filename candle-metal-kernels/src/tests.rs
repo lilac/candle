@@ -2856,7 +2856,12 @@ fn allocator_reuse_is_ordered_after_queued_work() {
     let queue = dev.new_command_queue().unwrap();
     let residency_set = ResidencySet::new(&dev);
     let commands = Commands::new(queue, &residency_set).unwrap();
-    let alloc = allocator_with(&dev, &residency_set, |_| {});
+    let alloc = Allocator::with_clock(
+        &dev,
+        &residency_set,
+        AllocatorConfig::for_device(&dev),
+        commands.clock(),
+    );
 
     let n = 16 * 1024;
     let bytes = n * 4;
@@ -2944,4 +2949,117 @@ fn commands_forget_outputs_of_completed_encoders() {
         );
         thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+#[test]
+fn submission_clock_follows_encoded_and_completed_work() {
+    let dev = device();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    let clock = commands.clock();
+    assert_eq!((clock.encoded(), clock.completed()), (0, 0));
+    assert!(clock.is_idle());
+
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(clock.encoded(), 1);
+    assert!(!clock.is_idle());
+    drop(commands.blit_command_encoder().unwrap());
+    assert_eq!(clock.encoded(), 2);
+    assert_eq!(clock.completed(), 0);
+
+    commands.wait_until_completed().unwrap();
+    assert_eq!(clock.completed(), 2);
+    assert!(clock.is_idle());
+
+    // Readbacks that wait on their own command buffer advance it as well.
+    drop(commands.blit_command_encoder().unwrap());
+    commands.flush_and_wait_current().unwrap();
+    assert_eq!((clock.encoded(), clock.completed()), (3, 3));
+}
+
+/// A block that queued work may still use is held back, not released, until that work has
+/// completed.
+#[test]
+fn allocator_holds_back_blocks_that_queued_work_may_still_use() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    let alloc = Allocator::with_clock(
+        &dev,
+        &residency_set,
+        AllocatorConfig::for_device(&dev),
+        commands.clock(),
+    );
+
+    let n = 4096;
+    let bytes = n * 4;
+    // An upload (released when dropped, never recycled) and a recycled block...
+    let input = alloc.alloc_with_data(&vec![0u8; bytes]).unwrap();
+    let output = alloc.alloc(StorageKind::Private, bytes).unwrap();
+    let class_size = output.length();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_affine(
+            &dev,
+            &encoder,
+            &kernels,
+            "affine_f32",
+            4,
+            n,
+            BufferOffset::zero_offset(&input),
+            &output,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+    }
+    // ...both used by a kernel that has not even been committed yet.
+    drop(input);
+    let stats = alloc.stats();
+    assert_eq!((stats.pending_buffers, stats.pending_bytes), (1, bytes));
+    drop(output);
+    assert_eq!(alloc.stats().cached_buffers, 1);
+    assert_eq!(alloc.trim(0), class_size);
+    let stats = alloc.stats();
+    assert_eq!((stats.cache_bytes, stats.pending_buffers), (0, 2));
+    assert_eq!(stats.pending_bytes, bytes + class_size);
+
+    // Nothing is released as long as the work has not completed (not even when it is committed
+    // but still running: the clock only moves when the command buffer is done)...
+    alloc.reap();
+    assert_eq!(alloc.stats().pending_buffers, 2);
+    // ...and everything is, once it has.
+    commands.wait_until_completed().unwrap();
+    alloc.reap();
+    let stats = alloc.stats();
+    assert_eq!((stats.pending_buffers, stats.pending_bytes), (0, 0));
+}
+
+#[test]
+fn allocator_counts_pending_blocks_towards_the_gc_limit() {
+    let dev = device();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    let size = 1 << 20;
+    let mut config = AllocatorConfig::for_device(&dev);
+    config.heap_alloc_max = 0;
+    config.gc_limit = 3 * size;
+    let alloc = Allocator::with_clock(&dev, &residency_set, config, commands.clock());
+    // Work is "in flight": an encoder was acquired and not completed.
+    drop(commands.command_encoder().unwrap());
+    let a = alloc.alloc_persistent(StorageKind::Private, size).unwrap();
+    let b = alloc.alloc_persistent(StorageKind::Private, size).unwrap();
+    drop((a, b));
+    assert_eq!(alloc.stats().pending_bytes, 2 * size);
+    let _c = alloc.alloc_persistent(StorageKind::Private, size).unwrap();
+    let stats = alloc.stats();
+    assert_eq!(stats.active_bytes, size);
+    assert_eq!(stats.pending_bytes, 2 * size);
+    commands.wait_until_completed().unwrap();
+    alloc.reap();
+    assert_eq!(alloc.stats().pending_bytes, 0);
 }
