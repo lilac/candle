@@ -1040,60 +1040,47 @@ impl candle::CustomOp3 for Sdpa {
         v_l: &Layout,
     ) -> Result<(candle::MetalStorage, Shape)> {
         use candle::backend::BackendStorage;
-        use candle_metal_kernels::SdpaDType;
+        use candle_metal_kernels::{SdpaDType, SdpaOperand};
 
         let device = q.device();
 
-        let out_dims = vec![q_l.dim(0)?, q_l.dim(1)?, q_l.dim(2)?, v_l.dim(3)?];
-        let elem_count: usize = out_dims.iter().product();
-        let out_shape = Shape::from_dims(&out_dims);
-        let out_layout = Layout::contiguous(out_shape.clone());
-
-        let output = device
-            .new_buffer_builder()
-            .with_size_for(elem_count, q.dtype())
-            .with_label("sdpa_o")
-            .build()?;
+        let (b, n_heads, q_seq, q_head) = q_l.shape().dims4()?;
+        let (k_b, n_kv_heads, k_seq, k_head) = k_l.shape().dims4()?;
+        let (v_b, v_kv_heads, v_seq, v_head) = v_l.shape().dims4()?;
 
         // q,k must have matching emb dim
-        if q_l.dim(D::Minus1)? != k_l.dim(D::Minus1)? {
+        if q_head != k_head {
             candle::bail!("`q` and `k` last dims must match");
         }
 
         // k,v must have matching n kv heads
-        if v_l.dim(D::Minus(3))? != k_l.dim(D::Minus(3))? {
+        if v_kv_heads != n_kv_heads {
             candle::bail!("`k` and `v` head dims must match");
         }
 
         // n_heads % n_kv_heads == 0; n_heads >= 1, n_kv_heads >= 1.
-        if q_l.dim(D::Minus(3))? % k_l.dim(D::Minus(3))? != 0 {
+        if n_kv_heads == 0 || n_heads % n_kv_heads != 0 {
             candle::bail!("query `n_heads` must be a multiple of `n_kv_heads`");
         }
 
-        let k_head = k_l.dim(D::Minus1)?;
-        let q_head = q_l.dim(D::Minus1)?;
-        let q_seq = q_l.dim(2)?;
-        let k_seq = k_l.dim(2)?;
+        if k_b != b || v_b != b || v_seq != k_seq {
+            candle::bail!(
+                "inconsistent batch / sequence sizes: q dims {:?}, k dims {:?}, v dims {:?}",
+                q_l.dims(),
+                k_l.dims(),
+                v_l.dims()
+            );
+        }
+        // The kernels compute the output with the head size of `q`.
+        if v_head != q_head {
+            candle::bail!(
+                "`v` head size {v_head} must match the head size of `q` {q_head}: q dims {:?}, v dims {:?}",
+                q_l.dims(),
+                v_l.dims()
+            );
+        }
 
-        let mut implementation_supports_use_case = q_head == k_head;
-        let supported_head_dim = q_head == 32
-            || q_head == 64
-            || q_head == 72
-            || q_head == 80
-            || q_head == 96
-            || q_head == 128
-            || q_head == 256
-            || q_head == 512;
-
-        let supports_sdpa_full_mask = self.mask.is_none() || q_seq <= k_seq;
-        // F32 full attention at head_dim=512 exceeds 32KB Metal threadgroup memory
-        let supports_sdpa_full_dtype = !(q_head == 512 && q.dtype() == DType::F32);
-        let supports_sdpa_full =
-            q_seq > 1 && supported_head_dim && supports_sdpa_full_mask && supports_sdpa_full_dtype;
-        let supports_sdpa_vector = q_seq == 1 && supported_head_dim && q_seq <= k_seq;
-
-        implementation_supports_use_case &= supports_sdpa_full || supports_sdpa_vector;
-
+        let supported_head_dim = matches!(q_head, 32 | 64 | 72 | 80 | 96 | 128 | 256 | 512);
         if !supported_head_dim {
             candle::bail!(
                 "Meta SDPA does not support q head dim {q_head}: q dims {:?}, k dims {:?}, v dims {:?}.",
@@ -1102,7 +1089,19 @@ impl candle::CustomOp3 for Sdpa {
                 v_l.dims()
             );
         }
-        if !implementation_supports_use_case {
+
+        let supports_sdpa_full_mask = self.mask.is_none() || q_seq <= k_seq;
+        // F32 full attention at head_dim=512 exceeds 32KB Metal threadgroup memory
+        let supports_sdpa_full_dtype = !(q_head == 512 && q.dtype() == DType::F32);
+        let vector_head_dim = candle_metal_kernels::SDPA_VECTOR_HEAD_DIMS.contains(&q_head);
+        let supports_sdpa_vector = q_seq == 1 && vector_head_dim && k_seq >= 1;
+        // The tiled kernel handles any number of queries. A single query only goes through it
+        // when there is no vector kernel for the head size (72, 80).
+        let supports_sdpa_full = supports_sdpa_full_mask
+            && supports_sdpa_full_dtype
+            && (q_seq > 1 || (!vector_head_dim && k_seq >= 1));
+
+        if !(supports_sdpa_full || supports_sdpa_vector) {
             candle::bail!(
                 "Meta SDPA does not support q dims {:?}, k dims {:?}, v dims {:?}.",
                 q_l.dims(),
@@ -1123,79 +1122,130 @@ impl candle::CustomOp3 for Sdpa {
             DType::F32 => SdpaDType::F32,
             other => candle::bail!("unsupported sdpa type {other:?}"),
         };
+        let dtype_size = q.dtype().size_in_bytes();
+
+        // The additive mask, broadcast over the batch / heads / queries when their size is 1.
+        let mask_s_l = self.mask.as_ref().map(|m| m.storage_and_layout());
+        let mask_operand = match (&self.mask, &mask_s_l) {
+            (Some(mask), Some((mask_s, mask_l))) => {
+                let mask_buffer = match &**mask_s {
+                    candle::Storage::Metal(m) => m.buffer(),
+                    _ => candle::bail!("Expected metal device for mask"),
+                };
+                if mask.dtype() != q.dtype() {
+                    candle::bail!(
+                        "Mask type {:?} must match q type {:?}",
+                        mask.dtype(),
+                        q.dtype()
+                    );
+                }
+                let d = mask_l.dims();
+                let ok = d.len() == 4
+                    && (d[0] == 1 || d[0] == b)
+                    && (d[1] == 1 || d[1] == n_heads)
+                    && (d[2] == 1 || d[2] == q_seq)
+                    && d[3] == k_seq
+                    && (d[3] == 1 || mask_l.stride()[3] == 1);
+                if !ok {
+                    candle::bail!(
+                        "Mask shape must be broadcastable to {:?} (bs, qheads, qseq, kseq) with a contiguous last dim, got {:?} with strides {:?}",
+                        [b, n_heads, q_seq, k_seq],
+                        mask_l.dims(),
+                        mask_l.stride()
+                    );
+                }
+                Some(SdpaOperand {
+                    buffer: mask_buffer,
+                    offset_in_bytes: mask_l.start_offset() * dtype_size,
+                    shape: mask_l.dims(),
+                    strides: mask_l.stride(),
+                })
+            }
+            _ => None,
+        };
+
+        let out_dims = vec![b, n_heads, q_seq, q_head];
+        let elem_count: usize = out_dims.iter().product();
+        let out_shape = Shape::from_dims(&out_dims);
+        let out_layout = Layout::contiguous(out_shape.clone());
+
+        let output = device
+            .new_buffer_builder()
+            .with_size_for(elem_count, q.dtype())
+            .with_label("sdpa_o")
+            .build()?;
+
+        let q_operand = SdpaOperand {
+            buffer: q.buffer(),
+            offset_in_bytes: q_l.start_offset() * dtype_size,
+            shape: q_l.dims(),
+            strides: q_l.stride(),
+        };
+        let k_operand = SdpaOperand {
+            buffer: k.buffer(),
+            offset_in_bytes: k_l.start_offset() * dtype_size,
+            shape: k_l.dims(),
+            strides: k_l.stride(),
+        };
+        let v_operand = SdpaOperand {
+            buffer: v.buffer(),
+            offset_in_bytes: v_l.start_offset() * dtype_size,
+            shape: v_l.dims(),
+            strides: v_l.stride(),
+        };
+
+        // When an explicit additive mask is supplied it already encodes causality.
+        let do_causal = self.do_causal && mask_operand.is_none();
 
         let encoder = q.device().command_encoder()?;
         if supports_sdpa_vector {
+            encoder.set_label("vector_attention");
             // Route to the 2 pass fused attention if the k seqlen is large.
             // https://github.com/ml-explore/mlx/pull/1597
-            const TWO_PASS_K_THRESHOLD: usize = 1024;
-            if k_seq >= TWO_PASS_K_THRESHOLD {
-                let mut intermediate_shape = [
-                    &out_dims[0..out_dims.len() - 2],
-                    &[candle_metal_kernels::SDPA_2PASS_BLOCKS],
-                    &[out_dims[out_dims.len() - 1]],
-                ]
-                .concat();
-                let intermediate = device
+            if let Some(blocks) = candle_metal_kernels::sdpa_vector_2pass_blocks(
+                k_seq,
+                q_seq,
+                n_heads / n_kv_heads,
+                q_head,
+            ) {
+                let scratch_bytes = candle_metal_kernels::sdpa_vector_2pass_scratch_bytes(
+                    b, n_heads, q_seq, q_head, blocks,
+                );
+                let scratch = device
                     .new_buffer_builder()
-                    .with_size_for(intermediate_shape.iter().product::<usize>(), DType::F32)
-                    .with_label("sdpa_2pass_intermediate")
+                    .with_size_for(scratch_bytes / 4, DType::F32)
+                    .with_label("sdpa_2pass_scratch")
                     .build()?;
-                let _ = intermediate_shape.pop().unwrap();
-                let sums = device
-                    .new_buffer_builder()
-                    .with_size_for(intermediate_shape.iter().product::<usize>(), DType::F32)
-                    .with_label("sdpa_2pass_sums")
-                    .build()?;
-                let maxs = device
-                    .new_buffer_builder()
-                    .with_size_for(intermediate_shape.iter().product::<usize>(), DType::F32)
-                    .with_label("sdpa_2pass_maxs")
-                    .build()?;
-
-                encoder.set_label("vector_attention");
                 candle_metal_kernels::call_sdpa_vector_2pass(
                     q.device().device(),
                     &encoder,
                     q.device().kernels(),
-                    q_l.start_offset() * q.dtype().size_in_bytes(),
-                    q_l.dims(),
-                    q.buffer(),
-                    k_l.start_offset() * k.dtype().size_in_bytes(),
-                    k_l.dims(),
-                    k_l.stride(),
-                    k.buffer(),
-                    v_l.start_offset() * v.dtype().size_in_bytes(),
-                    v_l.stride(),
-                    v.buffer(),
+                    q_operand,
+                    k_operand,
+                    v_operand,
+                    mask_operand,
                     &output,
-                    &intermediate,
-                    &sums,
-                    &maxs,
+                    &scratch,
+                    blocks,
                     self.scale,
                     self.softcapping,
+                    do_causal,
                     itype,
                 )
                 .map_err(candle::Error::wrap)?;
             } else {
-                encoder.set_label("vector_attention");
                 candle_metal_kernels::call_sdpa_vector(
                     q.device().device(),
                     &encoder,
                     q.device().kernels(),
-                    q_l.start_offset() * q.dtype().size_in_bytes(),
-                    q_l.dims(),
-                    q.buffer(),
-                    k_l.start_offset() * k.dtype().size_in_bytes(),
-                    k_l.dims(),
-                    k_l.stride(),
-                    k.buffer(),
-                    v_l.start_offset() * v.dtype().size_in_bytes(),
-                    v_l.stride(),
-                    v.buffer(),
+                    q_operand,
+                    k_operand,
+                    v_operand,
+                    mask_operand,
                     &output,
                     self.scale,
                     self.softcapping,
+                    do_causal,
                     itype,
                 )
                 .map_err(candle::Error::wrap)?;
@@ -1206,61 +1256,22 @@ impl candle::CustomOp3 for Sdpa {
                 candle::bail!("SDPA full requires softcapping to be disabled (1.0)");
             }
 
-            let mask_s_l = self.mask.as_ref().map(|m| m.storage_and_layout());
-
-            let (mask_type, mask_buffer, mask_strides) = if let Some(mask) = &self.mask {
-                let (mask_s, mask_l) = mask_s_l.as_ref().unwrap();
-
-                let mask_buffer = match &**mask_s {
-                    candle::Storage::Metal(m) => m.buffer(),
-                    _ => candle::bail!("Expected metal device for mask"),
-                };
-
-                let mask_type = match mask.dtype() {
-                    DType::BF16 => SdpaDType::BF16,
-                    DType::F16 => SdpaDType::F16,
-                    DType::F32 => SdpaDType::F32,
-                    other => candle::bail!("unsupported sdpa type {other:?}"),
-                };
-                if mask_type != itype {
-                    candle::bail!("Mask type {mask_type:?} must match q type {itype:?}");
-                }
-
-                if mask_l.dims() != [q_l.dim(0)?, q_l.dim(1)?, q_l.dim(2)?, k_seq] {
-                    candle::bail!(
-                        "Mask shape must be {:?} (bs, qheads, qseq, kseq), got {:?}",
-                        [q_l.dim(0)?, q_head, q_l.dim(2)?, k_seq],
-                        mask_l.dims()
-                    );
-                }
-
-                (
-                    Some(mask_type),
-                    Some(mask_buffer),
-                    Some(mask_l.stride().to_vec()),
-                )
-            } else {
-                (None, None, None)
-            };
-
             candle_metal_kernels::call_sdpa_full(
                 q.device().device(),
                 &encoder,
                 q.device().kernels(),
-                q_l.start_offset() * q.dtype().size_in_bytes(),
+                q_operand.offset_in_bytes,
                 q_l.dims(),
                 q_l.stride(),
                 q.buffer(),
-                k_l.start_offset() * k.dtype().size_in_bytes(),
+                k_operand.offset_in_bytes,
                 k_l.dims(),
                 k_l.stride(),
                 k.buffer(),
-                v_l.start_offset() * v.dtype().size_in_bytes(),
+                v_operand.offset_in_bytes,
                 v.buffer(),
                 v_l.stride(),
-                mask_type,
-                mask_buffer,
-                mask_strides.as_deref(),
+                mask_operand,
                 &output,
                 out_layout.stride(),
                 self.scale,
@@ -1284,22 +1295,30 @@ impl candle::CustomOp3 for Sdpa {
 /// **Inputs shapes:**
 /// - `q`: (bs, qhead, seq, hidden)
 /// - `k`: (bs, kv_head, kv_seq, hidden)
-/// - `k`: (bs, kv_head, kv_seq, v_hidden)
-/// - `mask`: (bs, qhead, seq, kv_seq)
+/// - `v`: (bs, kv_head, kv_seq, hidden)
+/// - `mask`: additive mask, broadcastable to (bs, qhead, seq, kv_seq): the batch, head and seq
+///   dimensions can be 1 (typically (bs, 1, seq, kv_seq)); the kv_seq dimension must match. A
+///   mask that does not have the dtype of `q` is converted to it. A `-inf` entry removes the key
+///   (its K / V rows are not even read by the vector kernels), a finite entry is added to the
+///   scaled score. A query for which every key is masked gets a zero output.
 /// - `do_causal`: Apply causal masking. If this is true, the mask does not need to be provided.
+///   When a mask is provided it already encodes causality and `do_causal` is ignored.
 /// - `scale` is applied before softmax.
 /// - If `softcapping` != 1.0:
 ///      - Computation is: softmax(tanh(qk^T*scale/cap)*cap)v
 ///
-/// **Output shape:** (bs, qhead, seq, v_hidden)
+/// **Output shape:** (bs, qhead, seq, hidden)
 ///
 /// Note: For Grouped Query Attention and Multi-Query Attention, the k and v inputs should not be pre-tiled to match q.
+/// `k` and `v` can be arbitrarily strided views (for instance `narrow`ed from a preallocated KV
+/// cache) as long as the last (hidden) dimension is contiguous.
 ///
 /// ## On Metal:
 /// - If `seq` == 1:
-///     - Use a vectorized kernel
+///     - Use a vectorized kernel (a 2 pass kernel when `kv_seq` is large)
 ///     - Supports `seq` != `kv_seq` (cross attn. support)
 ///     - Supports GQA when `qhead` is a multiple of `kv_head`
+///     - Masking is supported
 /// - Otherwise:
 ///     - Masking is supported
 ///     - Supports `seq` != `kv_seq` (cross attn. support)
@@ -1314,13 +1333,31 @@ pub fn sdpa(
     scale: f32,
     softcapping: f32,
 ) -> Result<Tensor> {
+    // The kernels read the hidden dimension with a unit stride.
+    fn unit_last_stride(t: &Tensor) -> Result<Tensor> {
+        match (t.dims().last(), t.stride().last()) {
+            (Some(&n), Some(&s)) if n > 1 && s != 1 => t.contiguous(),
+            _ => Ok(t.clone()),
+        }
+    }
+    let mask = match mask {
+        None => None,
+        Some(m) => {
+            let m = match m.dtype() {
+                dt if dt == q.dtype() => m.clone(),
+                DType::F16 | DType::BF16 | DType::F32 => m.to_dtype(q.dtype())?,
+                dt => candle::bail!("sdpa: unsupported mask dtype {dt:?}, the mask is additive"),
+            };
+            Some(unit_last_stride(&m)?)
+        }
+    };
     q.apply_op3_no_bwd(
-        k,
-        v,
+        &unit_last_stride(k)?,
+        &unit_last_stride(v)?,
         &Sdpa {
             scale,
             softcapping,
-            mask: mask.cloned(),
+            mask,
             do_causal,
         },
     )

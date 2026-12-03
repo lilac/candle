@@ -12,12 +12,14 @@ pub enum SdpaDType {
     F32,
 }
 
-/// SDPA full is supported when:
-/// - q head dim == 64, 128
-/// - no mask
-/// - q heads == kv heads
-/// - final type != bf16 (TODO maybe just template this kernel too?)
-/// - q,k,v are contiguous
+/// SDPA full: tiled attention for any number of queries, using the simdgroup matrices.
+///
+/// - the head dim is one of 32, 64, 72, 80, 96, 128, 256 or 512 (512 is not available for f32);
+/// - q heads can be a multiple of the kv heads (GQA);
+/// - q, k, v have arbitrary batch / head / seq strides and a contiguous head dim;
+/// - the optional additive mask has the dtype of q (`itype`) and is broadcast over the
+///   dimensions of size 1, see [`SdpaOperand`];
+/// - softcapping is not supported.
 #[allow(clippy::too_many_arguments)]
 pub fn call_sdpa_full(
     device: &Device,
@@ -34,9 +36,7 @@ pub fn call_sdpa_full(
     v_offset: usize,
     v_buffer: &Buffer,
     v_strides: &[usize],
-    mask_type: Option<SdpaDType>,
-    mask_buffer: Option<&Buffer>,
-    m_strides: Option<&[usize]>,
+    mask: Option<SdpaOperand>,
     output: &Buffer,
     o_strides: &[usize],
     scale: f32,
@@ -107,7 +107,7 @@ pub fn call_sdpa_full(
 
     let align_q = (ql % bq) == 0;
     let align_k = (kl % bk) == 0;
-    let has_mask = mask_buffer.is_some();
+    let has_mask = mask.is_some();
 
     // When an explicit additive mask is supplied it already encodes causality.
     // Also enabling the in-kernel `do_causal` path double-applies causality and,
@@ -120,14 +120,9 @@ pub fn call_sdpa_full(
         SdpaDType::F16 => "float16",
         SdpaDType::F32 => "float32",
     };
-    let mask_repr = match mask_type {
-        Some(SdpaDType::BF16) => "bfloat16",
-        Some(SdpaDType::F16) => "float16",
-        Some(SdpaDType::F32) => "float32",
-        None => itype_repr,
-    };
+    // The mask has the dtype of q.
     let name =
-        format!("steel_attention_{itype_repr}_bq{bq}_bk{bk}_bd{bd}_wm{wm}_wn{wn}_mask{mask_repr}");
+        format!("steel_attention_{itype_repr}_bq{bq}_bk{bk}_bd{bd}_wm{wm}_wn{wn}_mask{itype_repr}");
 
     let constants = Some(ConstantValues::new(vec![
         (200, Value::Bool(/* align_Q */ align_q)),
@@ -203,14 +198,9 @@ pub fn call_sdpa_full(
         }
     }
 
-    if let Some(mask) = mask_buffer {
-        let mask_strides = m_strides.unwrap();
+    if let Some(mask) = mask {
         let mask_params = AttnMaskParams {
-            m_strides: [
-                mask_strides[0] as i64,
-                mask_strides[1] as i64,
-                mask_strides[2] as i64,
-            ],
+            m_strides: mask.strides3(),
         };
 
         set_params!(
@@ -222,7 +212,7 @@ pub fn call_sdpa_full(
                 Output::new(output),
                 params,
                 mask_params,
-                mask
+                (mask.buffer, mask.offset_in_bytes)
             )
         );
     } else {
@@ -253,109 +243,312 @@ pub fn call_sdpa_full(
     Ok(())
 }
 
-/// SDPA full is supported when:
-/// - q head dim == 64, 96, 128
-/// - no mask
-/// - q,k,v are contiguous
+/// Head sizes handled by the vector kernels.
+pub const SDPA_VECTOR_HEAD_DIMS: [usize; 6] = [32, 64, 96, 128, 256, 512];
+
+/// The vector kernels handle at most this many queries per (batch, head).
+pub const SDPA_VECTOR_MAX_QUERIES: usize = 8;
+
+/// The 2-pass vector kernel is used from this number of keys.
+pub const SDPA_2PASS_MIN_KEYS: usize = 1024;
+
+impl SdpaDType {
+    fn index(self) -> usize {
+        match self {
+            SdpaDType::F16 => 0,
+            SdpaDType::BF16 => 1,
+            SdpaDType::F32 => 2,
+        }
+    }
+}
+
+macro_rules! vector_names {
+    ($prefix:literal, $ty:literal) => {
+        [
+            concat!($prefix, "_", $ty, "_32"),
+            concat!($prefix, "_", $ty, "_64"),
+            concat!($prefix, "_", $ty, "_96"),
+            concat!($prefix, "_", $ty, "_128"),
+            concat!($prefix, "_", $ty, "_256"),
+            concat!($prefix, "_", $ty, "_512"),
+        ]
+    };
+}
+
+macro_rules! vector_names_all_dtypes {
+    ($prefix:literal) => {
+        [
+            vector_names!($prefix, "float16_t"),
+            vector_names!($prefix, "bfloat16_t"),
+            vector_names!($prefix, "float"),
+        ]
+    };
+}
+
+const SDPA_VECTOR_NAMES: [[&str; 6]; 3] = vector_names_all_dtypes!("sdpa_vector");
+const SDPA_VECTOR_2PASS_1_NAMES: [[&str; 6]; 3] = vector_names_all_dtypes!("sdpa_vector_2pass_1");
+const SDPA_VECTOR_2PASS_2_NAMES: [[&str; 6]; 3] = vector_names_all_dtypes!("sdpa_vector_2pass_2");
+
+fn vector_kernel_name(
+    names: &[[&'static str; 6]; 3],
+    variation: &'static str,
+    head_dim: usize,
+    itype: SdpaDType,
+) -> Result<&'static str, MetalKernelError> {
+    match SDPA_VECTOR_HEAD_DIMS.iter().position(|&d| d == head_dim) {
+        Some(i) => Ok(names[itype.index()][i]),
+        None => Err(MetalKernelError::SdpaHeadSizeMismatch {
+            variation,
+            got: head_dim,
+            expected: SDPA_VECTOR_HEAD_DIMS.to_vec(),
+        }),
+    }
+}
+
+/// A `[batch, head, seq, dim]` operand of the vector sdpa kernels. The last dimension has to be
+/// contiguous, the other strides are arbitrary (in elements). Dimensions of size 1 are
+/// broadcast, this is how masks that are shared by the heads / batch rows / queries are expressed.
+#[derive(Debug, Clone, Copy)]
+pub struct SdpaOperand<'a> {
+    pub buffer: &'a Buffer,
+    pub offset_in_bytes: usize,
+    pub shape: &'a [usize],
+    pub strides: &'a [usize],
+}
+
+impl SdpaOperand<'_> {
+    fn strides3(&self) -> [i64; 3] {
+        std::array::from_fn(|i| {
+            if self.shape[i] == 1 {
+                0
+            } else {
+                self.strides[i] as i64
+            }
+        })
+    }
+}
+
+#[derive(Debug)]
+#[repr(C)]
+struct SdpaVectorParams {
+    gqa_factor: i32,
+    n: i32,
+    ql: i32,
+    blocks: i32,
+    scale: f32,
+    softcapping: f32,
+    q_strides: [i64; 3],
+    k_strides: [i64; 3],
+    v_strides: [i64; 3],
+    m_strides: [i64; 3],
+}
+
+impl EncoderParam for SdpaVectorParams {
+    fn set_param(encoder: &ComputeCommandEncoder, position: usize, data: Self) {
+        encoder.set_bytes(position, &data);
+    }
+}
+
+struct VectorProblem {
+    batch: usize,
+    heads: usize,
+    q_seq: usize,
+    head_dim: usize,
+    n_keys: usize,
+    gqa_factor: usize,
+}
+
+/// Checks the shapes and builds the kernel parameters shared by the single and 2-pass kernels.
+#[allow(clippy::too_many_arguments)]
+fn vector_params(
+    q: &SdpaOperand,
+    k: &SdpaOperand,
+    v: &SdpaOperand,
+    mask: Option<&SdpaOperand>,
+    scale: f32,
+    softcapping: f32,
+    blocks: usize,
+) -> Result<(VectorProblem, SdpaVectorParams), MetalKernelError> {
+    let invalid = |msg: String| MetalKernelError::InvalidInput(format!("sdpa vector: {msg}"));
+    for (name, t) in [("q", q), ("k", k), ("v", v)] {
+        if t.shape.len() != 4 || t.strides.len() != 4 {
+            return Err(invalid(format!(
+                "{name} must have 4 dims, got {:?}",
+                t.shape
+            )));
+        }
+    }
+    let (b, h, q_seq, d) = (q.shape[0], q.shape[1], q.shape[2], q.shape[3]);
+    let (h_kv, n) = (k.shape[1], k.shape[2]);
+    if k.shape[0] != b || v.shape[0] != b || v.shape[1] != h_kv || v.shape[2] != n {
+        return Err(invalid(format!(
+            "inconsistent shapes q {:?} k {:?} v {:?}",
+            q.shape, k.shape, v.shape
+        )));
+    }
+    if k.shape[3] != d || v.shape[3] != d {
+        return Err(invalid(format!(
+            "q, k and v must share the head size, got {:?} {:?} {:?}",
+            q.shape, k.shape, v.shape
+        )));
+    }
+    if h_kv == 0 || h % h_kv != 0 {
+        return Err(invalid(format!(
+            "the number of query heads {h} must be a multiple of the number of kv heads {h_kv}"
+        )));
+    }
+    for (name, t) in [("q", q), ("k", k), ("v", v)] {
+        if t.strides[3] != 1 && d != 1 {
+            return Err(invalid(format!(
+                "{name} must be contiguous in the last dim, got strides {:?}",
+                t.strides
+            )));
+        }
+    }
+    let mut m_strides = [0i64; 3];
+    if let Some(m) = mask {
+        if m.shape.len() != 4 || m.strides.len() != 4 {
+            return Err(invalid(format!("mask must have 4 dims, got {:?}", m.shape)));
+        }
+        let ok = (m.shape[0] == 1 || m.shape[0] == b)
+            && (m.shape[1] == 1 || m.shape[1] == h)
+            && (m.shape[2] == 1 || m.shape[2] == q_seq)
+            && m.shape[3] == n
+            && (m.strides[3] == 1 || n == 1);
+        if !ok {
+            return Err(invalid(format!(
+                "mask shape {:?} strides {:?} cannot be broadcast to [{b}, {h}, {q_seq}, {n}] with a contiguous last dim",
+                m.shape, m.strides
+            )));
+        }
+        m_strides = m.strides3();
+    }
+    let params = SdpaVectorParams {
+        gqa_factor: (h / h_kv) as i32,
+        n: n as i32,
+        ql: q_seq as i32,
+        blocks: blocks as i32,
+        scale,
+        softcapping,
+        q_strides: q.strides3(),
+        k_strides: k.strides3(),
+        v_strides: v.strides3(),
+        m_strides,
+    };
+    let problem = VectorProblem {
+        batch: b,
+        heads: h,
+        q_seq,
+        head_dim: d,
+        n_keys: n,
+        gqa_factor: h / h_kv,
+    };
+    Ok((problem, params))
+}
+
+fn vector_constants(has_mask: bool, do_causal: bool) -> Option<ConstantValues> {
+    Some(ConstantValues::new(vec![
+        (20, Value::Bool(/* sdpa_vector_has_mask */ has_mask)),
+        (22, Value::Bool(/* sdpa_vector_do_causal */ do_causal)),
+    ]))
+}
+
+/// Vector sdpa (single pass): `softmax(q k^T * scale (+ mask)) v` for at most
+/// [`SDPA_VECTOR_MAX_QUERIES`] queries per (batch, head), GQA without materializing the repeated
+/// KV heads.
+///
+/// - `q`, `k` and `v` are `[batch, head, seq, dim]` with `dim` in [`SDPA_VECTOR_HEAD_DIMS`].
+///   Their batch / head / seq strides are arbitrary, so `k` and `v` can be views of a
+///   preallocated cache.
+/// - `mask` is an optional additive mask with the dtype of `q`, broadcastable to
+///   `[batch, head, q_seq, n_keys]` (see [`SdpaOperand`]). Keys whose mask is `-inf` are skipped.
+///   A query for which every key is masked gets a zero output.
+/// - `do_causal` applies a causal mask aligned on the bottom right (the last query sees all the
+///   keys); it is only useful when `q_seq > 1`.
+/// - `output` is a contiguous `[batch, head, q_seq, dim]` buffer.
+/// - `softcapping == 1.` disables the softcapping, otherwise the scores go through
+///   `tanh(score / softcapping) * softcapping` before the mask is added.
 #[allow(clippy::too_many_arguments)]
 pub fn call_sdpa_vector(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
-    q_offset: usize,
-    q_shape: &[usize],
-    q_buffer: &Buffer,
-    k_offset: usize,
-    k_shape: &[usize],
-    k_stride: &[usize],
-    k_buffer: &Buffer,
-    v_offset: usize,
-    v_stride: &[usize],
-    v_buffer: &Buffer,
+    q: SdpaOperand,
+    k: SdpaOperand,
+    v: SdpaOperand,
+    mask: Option<SdpaOperand>,
     output: &Buffer,
-    alpha: f32,
+    scale: f32,
     softcapping: f32,
+    do_causal: bool,
     itype: SdpaDType,
 ) -> Result<(), MetalKernelError> {
-    let bk = q_shape.last().unwrap();
-
-    let gqa_factor = (q_shape[1] / k_shape[1]) as i32;
-    let n = k_shape[2] as i32;
-    let b = (q_shape[0] * q_shape[1]) as i32;
-    let kstride = k_stride[1];
-    let vstride = v_stride[1];
-
-    let name = match (bk, itype) {
-        (32, SdpaDType::F16) => "sdpa_vector_float16_t_32",
-        (64, SdpaDType::F16) => "sdpa_vector_float16_t_64",
-        (96, SdpaDType::F16) => "sdpa_vector_float16_t_96",
-        (128, SdpaDType::F16) => "sdpa_vector_float16_t_128",
-        (256, SdpaDType::F16) => "sdpa_vector_float16_t_256",
-        (512, SdpaDType::F16) => "sdpa_vector_float16_t_512",
-        (32, SdpaDType::BF16) => "sdpa_vector_bfloat16_t_32",
-        (64, SdpaDType::BF16) => "sdpa_vector_bfloat16_t_64",
-        (96, SdpaDType::BF16) => "sdpa_vector_bfloat16_t_96",
-        (128, SdpaDType::BF16) => "sdpa_vector_bfloat16_t_128",
-        (256, SdpaDType::BF16) => "sdpa_vector_bfloat16_t_256",
-        (512, SdpaDType::BF16) => "sdpa_vector_bfloat16_t_512",
-        (32, SdpaDType::F32) => "sdpa_vector_float_32",
-        (64, SdpaDType::F32) => "sdpa_vector_float_64",
-        (96, SdpaDType::F32) => "sdpa_vector_float_96",
-        (128, SdpaDType::F32) => "sdpa_vector_float_128",
-        (256, SdpaDType::F32) => "sdpa_vector_float_256",
-        (512, SdpaDType::F32) => "sdpa_vector_float_512",
-        (other, _) => {
-            return Err(MetalKernelError::SdpaHeadSizeMismatch {
-                variation: "vector",
-                got: *other,
-                expected: vec![32, 64, 96, 128, 256, 512],
-            })
-        }
-    };
-
-    let alpha = if softcapping != 1. {
-        alpha / softcapping
-    } else {
-        alpha
-    };
-
-    let constants = Some(ConstantValues::new(vec![(
-        20,
-        Value::Bool(/* sdpa_vector_has_mask */ false),
-    )]));
-
-    let pipeline = kernels.load_pipeline_with_constants(device, Source::Sdpa, name, constants)?;
+    let (p, mut params) = vector_params(&q, &k, &v, mask.as_ref(), scale, softcapping, 0)?;
+    if p.q_seq == 0 || p.n_keys == 0 || p.batch == 0 || p.heads == 0 {
+        return Ok(());
+    }
+    if p.q_seq > SDPA_VECTOR_MAX_QUERIES {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "sdpa vector: at most {SDPA_VECTOR_MAX_QUERIES} queries are supported, got {}",
+            p.q_seq
+        )));
+    }
+    let name = vector_kernel_name(&SDPA_VECTOR_NAMES, "vector", p.head_dim, itype)?;
+    // With softcapping the scale is applied before the tanh.
+    if softcapping != 1. {
+        params.scale = scale / softcapping;
+    }
+    let pipeline = kernels.load_pipeline_with_constants(
+        device,
+        Source::Sdpa,
+        name,
+        vector_constants(mask.is_some(), do_causal),
+    )?;
+    const THREADS: usize = 1024;
+    if pipeline.max_total_threads_per_threadgroup() < THREADS {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "sdpa vector: the kernel supports {} threads per threadgroup, {THREADS} are needed",
+            pipeline.max_total_threads_per_threadgroup()
+        )));
+    }
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
-    debug_group!(encoder, "sdpa_vector bk={bk} B={b} N={n}");
-
-    // q = (bs, qhead, seq, hidden)
-    // k/v = (bs, kv_head, kv_seq, hidden)
-
-    set_params!(
+    debug_group!(
         encoder,
-        (
-            (q_buffer, q_offset),
-            (k_buffer, k_offset),
-            (v_buffer, v_offset),
-            Output::new(output),
-            gqa_factor,
-            n,
-            kstride,
-            vstride,
-            alpha,
-            softcapping
-        )
+        "sdpa_vector {name} B={} H={} Q={} N={}",
+        p.batch,
+        p.heads,
+        p.q_seq,
+        p.n_keys
     );
 
+    let q_buf = (q.buffer, q.offset_in_bytes);
+    let k_buf = (k.buffer, k.offset_in_bytes);
+    let v_buf = (v.buffer, v.offset_in_bytes);
+    if let Some(m) = &mask {
+        set_params!(
+            encoder,
+            (
+                q_buf,
+                k_buf,
+                v_buf,
+                Output::new(output),
+                params,
+                (m.buffer, m.offset_in_bytes)
+            )
+        );
+    } else {
+        set_params!(encoder, (q_buf, k_buf, v_buf, Output::new(output), params));
+    }
+
     let grid_dims = MTLSize {
-        width: 1,
-        height: b as usize,
-        depth: 1,
+        width: p.heads,
+        height: p.q_seq,
+        depth: p.batch,
     };
     let group_dims = MTLSize {
-        width: 1024,
+        width: THREADS,
         height: 1,
         depth: 1,
     };
@@ -363,172 +556,190 @@ pub fn call_sdpa_vector(
     Ok(())
 }
 
-pub const SDPA_2PASS_BLOCKS: usize = 32;
+/// Number of key blocks of the 2-pass vector kernel for `n_keys` keys, `None` when the single
+/// pass kernel should be used (few keys, or too many query rows per KV head to give every
+/// (query, head) of a KV head a simdgroup of the same threadgroup).
+pub fn sdpa_vector_2pass_blocks(
+    n_keys: usize,
+    q_seq: usize,
+    gqa_factor: usize,
+    head_dim: usize,
+) -> Option<usize> {
+    if n_keys < SDPA_2PASS_MIN_KEYS
+        || q_seq == 0
+        || q_seq > SDPA_VECTOR_MAX_QUERIES
+        || gqa_factor * q_seq > 32
+        || !SDPA_VECTOR_HEAD_DIMS.contains(&head_dim)
+    {
+        return None;
+    }
+    Some(64)
+}
 
-/// SDPA vector 2pass is supported when:
-/// - q head dim == 64, 96, 128
-/// - no mask
-/// - q,k,v are contiguous
+/// Size in bytes of the scratch buffer of the 2-pass vector kernel.
+pub fn sdpa_vector_2pass_scratch_bytes(
+    batch: usize,
+    heads: usize,
+    q_seq: usize,
+    head_dim: usize,
+    blocks: usize,
+) -> usize {
+    let rows = batch * heads * q_seq;
+    // partial outputs, sums, maxs (f32)
+    4 * (rows * blocks * head_dim + 2 * rows * blocks)
+}
+
+/// 2-pass version of [`call_sdpa_vector`] for long KV: the keys are split in `blocks` blocks (see
+/// [`sdpa_vector_2pass_blocks`]) processed by independent threadgroups, then merged.
+/// `scratch` must hold at least [`sdpa_vector_2pass_scratch_bytes`] bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn call_sdpa_vector_2pass(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
-    q_offset: usize,
-    q_shape: &[usize],
-    q_buffer: &Buffer,
-    k_offset: usize,
-    k_shape: &[usize],
-    k_stride: &[usize],
-    k_buffer: &Buffer,
-    v_offset: usize,
-    v_stride: &[usize],
-    v_buffer: &Buffer,
+    q: SdpaOperand,
+    k: SdpaOperand,
+    v: SdpaOperand,
+    mask: Option<SdpaOperand>,
     output: &Buffer,
-    intermediate: &Buffer,
-    sums: &Buffer,
-    maxs: &Buffer,
-    alpha: f32,
+    scratch: &Buffer,
+    blocks: usize,
+    scale: f32,
     softcapping: f32,
+    do_causal: bool,
     itype: SdpaDType,
 ) -> Result<(), MetalKernelError> {
-    let bk = q_shape.last().unwrap();
+    let (p, mut params) = vector_params(&q, &k, &v, mask.as_ref(), scale, softcapping, blocks)?;
+    if p.q_seq == 0 || p.n_keys == 0 || p.batch == 0 || p.heads == 0 {
+        return Ok(());
+    }
+    if blocks == 0 || (blocks & 31) != 0 {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "sdpa vector 2pass: blocks must be a multiple of 32, got {blocks}"
+        )));
+    }
+    if p.q_seq > SDPA_VECTOR_MAX_QUERIES || p.gqa_factor * p.q_seq > 32 {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "sdpa vector 2pass: unsupported q_seq {} with gqa factor {}",
+            p.q_seq, p.gqa_factor
+        )));
+    }
+    let scratch_bytes =
+        sdpa_vector_2pass_scratch_bytes(p.batch, p.heads, p.q_seq, p.head_dim, blocks);
+    if scratch.length() < scratch_bytes {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "sdpa vector 2pass: scratch buffer is too small, {} < {scratch_bytes}",
+            scratch.length()
+        )));
+    }
+    if softcapping != 1. {
+        params.scale = scale / softcapping;
+    }
+    let name1 = vector_kernel_name(
+        &SDPA_VECTOR_2PASS_1_NAMES,
+        "vector_2pass_1",
+        p.head_dim,
+        itype,
+    )?;
+    let name2 = vector_kernel_name(
+        &SDPA_VECTOR_2PASS_2_NAMES,
+        "vector_2pass_2",
+        p.head_dim,
+        itype,
+    )?;
+
+    let rows = p.batch * p.heads * p.q_seq;
+    let partials_bytes = 4 * rows * blocks * p.head_dim;
+    let sums_offset = partials_bytes;
+    let maxs_offset = partials_bytes + 4 * rows * blocks;
 
     // First pass
     {
-        let name_pass1 = match (bk, itype) {
-            (32, SdpaDType::F16) => "sdpa_vector_2pass_1_float16_t_32",
-            (64, SdpaDType::F16) => "sdpa_vector_2pass_1_float16_t_64",
-            (96, SdpaDType::F16) => "sdpa_vector_2pass_1_float16_t_96",
-            (128, SdpaDType::F16) => "sdpa_vector_2pass_1_float16_t_128",
-            (256, SdpaDType::F16) => "sdpa_vector_2pass_1_float16_t_256",
-            (512, SdpaDType::F16) => "sdpa_vector_2pass_1_float16_t_512",
-            (32, SdpaDType::BF16) => "sdpa_vector_2pass_1_bfloat16_t_32",
-            (64, SdpaDType::BF16) => "sdpa_vector_2pass_1_bfloat16_t_64",
-            (96, SdpaDType::BF16) => "sdpa_vector_2pass_1_bfloat16_t_96",
-            (128, SdpaDType::BF16) => "sdpa_vector_2pass_1_bfloat16_t_128",
-            (256, SdpaDType::BF16) => "sdpa_vector_2pass_1_bfloat16_t_256",
-            (512, SdpaDType::BF16) => "sdpa_vector_2pass_1_bfloat16_t_512",
-            (32, SdpaDType::F32) => "sdpa_vector_2pass_1_float_32",
-            (64, SdpaDType::F32) => "sdpa_vector_2pass_1_float_64",
-            (96, SdpaDType::F32) => "sdpa_vector_2pass_1_float_96",
-            (128, SdpaDType::F32) => "sdpa_vector_2pass_1_float_128",
-            (256, SdpaDType::F32) => "sdpa_vector_2pass_1_float_256",
-            (512, SdpaDType::F32) => "sdpa_vector_2pass_1_float_512",
-            (other, _) => {
-                return Err(MetalKernelError::SdpaHeadSizeMismatch {
-                    variation: "vector_2pass_1",
-                    got: *other,
-                    expected: vec![32, 64, 96, 128, 256, 512],
-                })
-            }
-        };
-
-        let gqa_factor = (q_shape[1] / k_shape[1]) as i32;
-        let n = k_shape[2] as i32;
-        let b = (q_shape[0] * q_shape[1]) as i32;
-        let kstride = k_stride[1];
-        let vstride = v_stride[1];
-
-        let alpha = if softcapping != 1. {
-            alpha / softcapping
-        } else {
-            alpha
-        };
-
-        let constants = Some(ConstantValues::new(vec![(
-            20,
-            Value::Bool(/* sdpa_vector_has_mask */ false),
-        )]));
-
-        let pipeline =
-            kernels.load_pipeline_with_constants(device, Source::Sdpa, name_pass1, constants)?;
+        let pipeline = kernels.load_pipeline_with_constants(
+            device,
+            Source::Sdpa,
+            name1,
+            vector_constants(mask.is_some(), do_causal),
+        )?;
+        let threads = 32 * p.gqa_factor * p.q_seq;
+        if pipeline.max_total_threads_per_threadgroup() < threads {
+            return Err(MetalKernelError::InvalidInput(format!(
+                "sdpa vector 2pass: the kernel supports {} threads per threadgroup, {threads} are needed",
+                pipeline.max_total_threads_per_threadgroup()
+            )));
+        }
         let encoder = ep.encoder();
         let encoder: &ComputeCommandEncoder = encoder.as_ref();
         encoder.set_compute_pipeline_state(&pipeline);
-        debug_group!(encoder, "sdpa_vector_2pass pass1 bk={bk} B={b} N={n}");
-
-        // q = (bs, qhead, seq, hidden)
-        // k/v = (bs, kv_head, kv_seq, hidden)
-
-        set_params!(
+        debug_group!(
             encoder,
-            (
-                (q_buffer, q_offset),
-                (k_buffer, k_offset),
-                (v_buffer, v_offset),
-                Output::new(intermediate),
-                Output::new(sums),
-                Output::new(maxs),
-                gqa_factor,
-                n,
-                kstride,
-                vstride,
-                alpha,
-                softcapping
-            )
+            "sdpa_vector_2pass pass1 {name1} B={} H={} Q={} N={} blocks={blocks}",
+            p.batch,
+            p.heads,
+            p.q_seq,
+            p.n_keys
         );
 
+        let q_buf = (q.buffer, q.offset_in_bytes);
+        let k_buf = (k.buffer, k.offset_in_bytes);
+        let v_buf = (v.buffer, v.offset_in_bytes);
+        let partials = Output::with_offset(scratch, 0);
+        let sums = Output::with_offset(scratch, sums_offset);
+        let maxs = Output::with_offset(scratch, maxs_offset);
+        if let Some(m) = &mask {
+            set_params!(
+                encoder,
+                (
+                    q_buf,
+                    k_buf,
+                    v_buf,
+                    partials,
+                    sums,
+                    maxs,
+                    params,
+                    (m.buffer, m.offset_in_bytes)
+                )
+            );
+        } else {
+            set_params!(encoder, (q_buf, k_buf, v_buf, partials, sums, maxs, params));
+        }
+
+        let h_kv = p.heads / p.gqa_factor;
         let grid_dims = MTLSize {
-            width: 1,
-            height: b as usize,
-            depth: SDPA_2PASS_BLOCKS,
+            width: h_kv,
+            height: p.batch,
+            depth: blocks,
         };
         let group_dims = MTLSize {
-            width: 8 * 32,
-            height: 1,
-            depth: 1,
+            width: 32,
+            height: p.gqa_factor,
+            depth: p.q_seq,
         };
-
         encoder.dispatch_thread_groups(grid_dims, group_dims);
     }
 
     // Final pass
     {
-        let name_pass2 = match (bk, itype) {
-            (32, SdpaDType::F16) => "sdpa_vector_2pass_2_float16_t_32",
-            (64, SdpaDType::F16) => "sdpa_vector_2pass_2_float16_t_64",
-            (96, SdpaDType::F16) => "sdpa_vector_2pass_2_float16_t_96",
-            (128, SdpaDType::F16) => "sdpa_vector_2pass_2_float16_t_128",
-            (256, SdpaDType::F16) => "sdpa_vector_2pass_2_float16_t_256",
-            (512, SdpaDType::F16) => "sdpa_vector_2pass_2_float16_t_512",
-            (32, SdpaDType::BF16) => "sdpa_vector_2pass_2_bfloat16_t_32",
-            (64, SdpaDType::BF16) => "sdpa_vector_2pass_2_bfloat16_t_64",
-            (96, SdpaDType::BF16) => "sdpa_vector_2pass_2_bfloat16_t_96",
-            (128, SdpaDType::BF16) => "sdpa_vector_2pass_2_bfloat16_t_128",
-            (256, SdpaDType::BF16) => "sdpa_vector_2pass_2_bfloat16_t_256",
-            (512, SdpaDType::BF16) => "sdpa_vector_2pass_2_bfloat16_t_512",
-            (32, SdpaDType::F32) => "sdpa_vector_2pass_2_float_32",
-            (64, SdpaDType::F32) => "sdpa_vector_2pass_2_float_64",
-            (96, SdpaDType::F32) => "sdpa_vector_2pass_2_float_96",
-            (128, SdpaDType::F32) => "sdpa_vector_2pass_2_float_128",
-            (256, SdpaDType::F32) => "sdpa_vector_2pass_2_float_256",
-            (512, SdpaDType::F32) => "sdpa_vector_2pass_2_float_512",
-            (other, _) => {
-                return Err(MetalKernelError::SdpaHeadSizeMismatch {
-                    variation: "vector_2pass_2",
-                    got: *other,
-                    expected: vec![32, 64, 96, 128, 256, 512],
-                })
-            }
-        };
-
-        let b = q_shape[0] * q_shape[1];
-
-        let pipeline = kernels.load_pipeline(device, Source::Sdpa, name_pass2)?;
+        let pipeline = kernels.load_pipeline(device, Source::Sdpa, name2)?;
         let encoder = ep.encoder();
         let encoder: &ComputeCommandEncoder = encoder.as_ref();
         encoder.set_compute_pipeline_state(&pipeline);
-        debug_group!(encoder, "sdpa_vector_2pass pass2 bk={bk} B={b}");
+        debug_group!(encoder, "sdpa_vector_2pass pass2 {name2} rows={rows}");
 
-        // q = (bs, qhead, seq, hidden)
-        // k/v = (bs, kv_head, kv_seq, hidden)
-
-        set_params!(encoder, (intermediate, sums, maxs, Output::new(output)));
+        set_params!(
+            encoder,
+            (
+                (scratch, 0),
+                (scratch, sums_offset),
+                (scratch, maxs_offset),
+                Output::new(output),
+                blocks as i32
+            )
+        );
 
         let grid_dims = MTLSize {
-            width: 1,
-            height: b,
+            width: p.batch * p.heads,
+            height: p.q_seq,
             depth: 1,
         };
         let group_dims = MTLSize {
@@ -536,7 +747,6 @@ pub fn call_sdpa_vector_2pass(
             height: 1,
             depth: 1,
         };
-
         encoder.dispatch_thread_groups(grid_dims, group_dims);
     }
     Ok(())

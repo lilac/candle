@@ -28,7 +28,10 @@ pub use quantized::{
 pub use quantized_moe::*;
 pub use random::*;
 pub use reduce::*;
-pub use sdpa::{call_sdpa_full, call_sdpa_vector, call_sdpa_vector_2pass, SdpaDType};
+pub use sdpa::{
+    call_sdpa_full, call_sdpa_vector, call_sdpa_vector_2pass, sdpa_vector_2pass_blocks,
+    sdpa_vector_2pass_scratch_bytes, SdpaDType, SdpaOperand,
+};
 pub use sort::{call_arg_sort, call_mlx_arg_sort};
 pub use ternary::call_where_cond;
 pub use unary::*;

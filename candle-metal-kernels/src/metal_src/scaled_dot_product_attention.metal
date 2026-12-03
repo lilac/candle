@@ -1,4 +1,7 @@
 // Updated from MLX commit has f70764a
+// The vector (decode) kernels, sdpa_vector*, are ported from MLX v0.32.5:
+// https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/kernels/sdpa_vector.h
+// Copyright © 2024 Apple Inc. (MIT License)
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
@@ -301,330 +304,6 @@ struct MLXScaledDotProductAttentionParams {
   const float INV_ALPHA = 0.08838834764831843f;
 };
 
-// ============ "mlx/backend/metal/kernels/scaled_dot_product_attention_params.sdpa_vector"
-
-constant bool sdpa_vector_has_mask [[function_constant(20)]];
-
-template <typename T, int D>
-[[kernel]] void sdpa_vector(
-    const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device T* values [[buffer(2)]],
-    device T* out [[buffer(3)]],
-    const constant int& gqa_factor,
-    const constant int& N,
-    const constant size_t& k_stride,
-    const constant size_t& v_stride,
-    const constant float& scale,
-    const constant float& softcapping,
-    const device bool* mask [[function_constant(sdpa_vector_has_mask)]],
-    const constant int& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],
-    const constant int& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int BN = 32;
-  constexpr int BD = 32;
-  constexpr int elem_per_thread = D / BD;
-  constexpr int stride = BN * D;
-
-  typedef float U;
-
-  thread U q[elem_per_thread];
-  thread U k[elem_per_thread];
-  thread U o[elem_per_thread];
-
-  threadgroup U outputs[BN * BD];
-  threadgroup U max_scores[BN];
-  threadgroup U sum_exp_scores[BN];
-
-  // Adjust positions
-  const int head_idx = tid.y;
-  const int kv_head_idx = head_idx / gqa_factor;
-  queries += head_idx * D + simd_lid * elem_per_thread;
-  keys += kv_head_idx * k_stride + simd_gid * D + simd_lid * elem_per_thread;
-  values += kv_head_idx * v_stride + simd_gid * D + simd_lid * elem_per_thread;
-  if (sdpa_vector_has_mask) {
-    mask += head_idx * mask_head_stride + simd_gid * mask_seq_stride;
-  }
-  out += head_idx * D + simd_gid * elem_per_thread;
-
-  // Read the query and 0 the output accumulator
-  for (int i = 0; i < elem_per_thread; i++) {
-    q[i] = static_cast<U>(scale) * queries[i];
-  }
-  for (int i = 0; i < elem_per_thread; i++) {
-    o[i] = 0;
-  }
-
-  U max_score = -INFINITY;
-  U sum_exp_score = 0;
-
-  // For each key
-  for (int i = simd_gid; i < N; i += BN) {
-    if (!sdpa_vector_has_mask || mask[0]) {
-      // Read the key
-      for (int j = 0; j < elem_per_thread; j++) {
-        k[j] = keys[j];
-      }
-
-      // Compute the i-th score
-      U score = 0;
-      for (int j = 0; j < elem_per_thread; j++) {
-        score += q[j] * k[j];
-      }
-      score = simd_sum(score);
-      if (softcapping != 1.) {
-        score = precise::tanh(score);
-        score = score * softcapping;
-      }
-
-      // Update the accumulators
-      U new_max = max(max_score, score);
-      U factor = fast::exp(max_score - new_max);
-      U exp_score = fast::exp(score - new_max);
-
-      max_score = new_max;
-      sum_exp_score = sum_exp_score * factor + exp_score;
-
-      // Update the output accumulator
-      for (int j = 0; j < elem_per_thread; j++) {
-        o[j] = o[j] * factor + exp_score * values[j];
-      }
-    }
-
-    // Move the pointers to the next kv
-    keys += stride;
-    values += stride;
-    if (sdpa_vector_has_mask) {
-      mask += BN * mask_seq_stride;
-    }
-  }
-
-  // Each thread has a partial part of the output so we need to combine them.
-
-  // First let's communicate the max and sum_exp
-  if (simd_lid == 0) {
-    max_scores[simd_gid] = max_score;
-    sum_exp_scores[simd_gid] = sum_exp_score;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  max_score = max_scores[simd_lid];
-  U new_max = simd_max(max_score);
-  U factor = fast::exp(max_score - new_max);
-  sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
-
-  // Now we need to aggregate all the outputs
-  for (int i = 0; i < elem_per_thread; i++) {
-    outputs[simd_lid * BD + simd_gid] = o[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) / sum_exp_score;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  // And write the output
-  if (simd_lid == 0) {
-    for (int i = 0; i < elem_per_thread; i++) {
-      out[i] = static_cast<T>(o[i]);
-    }
-  }
-}
-
-template <typename T, int D>
-[[kernel]] void sdpa_vector_2pass_1(
-    const device T* queries [[buffer(0)]],
-    const device T* keys [[buffer(1)]],
-    const device T* values [[buffer(2)]],
-    device float* out [[buffer(3)]],
-    device float* sums [[buffer(4)]],
-    device float* maxs [[buffer(5)]],
-    const constant int& gqa_factor,
-    const constant int& N,
-    const constant size_t& k_stride,
-    const constant size_t& v_stride,
-    const constant float& scale,
-    const constant float& softcapping,
-    const device bool* mask [[function_constant(sdpa_vector_has_mask)]],
-    const constant int& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],
-    const constant int& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int BN = 8;
-  constexpr int BD = 32;
-  constexpr int elem_per_thread = D / BD;
-  constexpr int stride = BN * D;
-  constexpr int blocks = 32;
-
-  typedef float U;
-
-  thread U q[elem_per_thread];
-  thread U k[elem_per_thread];
-  thread U o[elem_per_thread];
-
-  threadgroup U outputs[BN * BD];
-  threadgroup U max_scores[BN];
-  threadgroup U sum_exp_scores[BN];
-
-  // Adjust positions
-  const int block_idx = tid.z;
-  const int head_idx = tid.y;
-  const int kv_head_idx = head_idx / gqa_factor;
-  queries += head_idx * D + simd_lid * elem_per_thread;
-  keys += kv_head_idx * k_stride + (block_idx * BN + simd_gid) * D +
-      simd_lid * elem_per_thread;
-  values += kv_head_idx * v_stride + (block_idx * BN + simd_gid) * D +
-      simd_lid * elem_per_thread;
-  out += head_idx * blocks * D + block_idx * D + simd_lid * elem_per_thread;
-  if (sdpa_vector_has_mask) {
-    mask += head_idx * mask_head_stride +
-        (block_idx * BN + simd_gid) * mask_seq_stride;
-  }
-  sums += head_idx * blocks + block_idx;
-  maxs += head_idx * blocks + block_idx;
-
-  // Read the query and 0 the output accumulator
-  for (int i = 0; i < elem_per_thread; i++) {
-    q[i] = static_cast<U>(scale) * queries[i];
-  }
-  for (int i = 0; i < elem_per_thread; i++) {
-    o[i] = 0;
-  }
-
-  U max_score = -1e9;
-  U sum_exp_score = 0;
-
-  // For each key
-  for (int i = block_idx * BN + simd_gid; i < N; i += blocks * BN) {
-    if (!sdpa_vector_has_mask || mask[0]) {
-      // Read the key
-      for (int i = 0; i < elem_per_thread; i++) {
-        k[i] = keys[i];
-      }
-
-      // Compute the i-th score
-      U score = 0;
-      for (int i = 0; i < elem_per_thread; i++) {
-        score += q[i] * k[i];
-      }
-      score = simd_sum(score);
-      if (softcapping != 1.) {
-        score = precise::tanh(score);
-        score = score * softcapping;
-      }
-
-      // Update the accumulators
-      U new_max = max(max_score, score);
-      U factor = fast::exp(max_score - new_max);
-      U exp_score = fast::exp(score - new_max);
-
-      max_score = new_max;
-      sum_exp_score = sum_exp_score * factor + exp_score;
-
-      // Update the output accumulator
-      for (int i = 0; i < elem_per_thread; i++) {
-        o[i] = o[i] * factor + exp_score * values[i];
-      }
-    }
-
-    // Move the pointers to the next kv
-    keys += blocks * stride;
-    values += blocks * stride;
-    if (sdpa_vector_has_mask) {
-      mask += BN * blocks * mask_seq_stride;
-    }
-  }
-
-  // Each thread has a partial part of the output so we need to combine them.
-
-  // First let's communicate the max and sum_exp
-  if (simd_lid == 0) {
-    max_scores[simd_gid] = max_score;
-    sum_exp_scores[simd_gid] = sum_exp_score;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  max_score = (simd_lid < BN) ? max_scores[simd_lid] : -1e9;
-  U new_max = simd_max(max_score);
-  U factor = fast::exp(max_score - new_max);
-  sum_exp_score = (simd_lid < BN) ? sum_exp_scores[simd_lid] : 0;
-  sum_exp_score = simd_sum(sum_exp_score * factor);
-
-  // Write the sum and new max
-  if (simd_gid == 0) {
-    sums[0] = sum_exp_score;
-    maxs[0] = new_max;
-  }
-
-  // Now we need to aggregate all the outputs
-  for (int i = 0; i < elem_per_thread; i++) {
-    outputs[simd_lid * BN + simd_gid] =
-        o[i] * fast::exp(max_scores[simd_gid] - new_max);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // And write the output
-    if (simd_gid == 0) {
-      U output = outputs[simd_lid * BN];
-      for (int j = 1; j < BN; j++) {
-        output += outputs[simd_lid * BN + j];
-      }
-      out[i] = static_cast<T>(output);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-}
-
-template <typename T, int D>
-[[kernel]] void sdpa_vector_2pass_2(
-    const device float* partials [[buffer(0)]],
-    const device float* sums [[buffer(1)]],
-    const device float* maxs [[buffer(2)]],
-    device T* out [[buffer(3)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int BN = 32;
-  constexpr int BD = 32;
-  constexpr int elem_per_thread = D / BD;
-  constexpr int blocks = 32;
-
-  typedef float U;
-
-  thread U o[elem_per_thread];
-  threadgroup U outputs[BN * BD];
-
-  // Adjust positions
-  const int head_idx = tid.y;
-  partials += head_idx * blocks * D + simd_gid * D + simd_lid * elem_per_thread;
-  sums += head_idx * blocks;
-  maxs += head_idx * blocks;
-  out += head_idx * D + simd_gid * elem_per_thread;
-
-  // First everybody reads the max and sum_exp
-  U max_score = maxs[simd_lid];
-  U new_max = simd_max(max_score);
-  U factor = fast::exp(max_score - new_max);
-  U sum_exp_score = simd_sum(sums[simd_lid] * factor);
-
-  // Now read the block into registers and then use shared memory to transpose
-  // it
-  for (int i = 0; i < elem_per_thread; i++) {
-    o[i] = partials[i];
-  }
-  for (int i = 0; i < elem_per_thread; i++) {
-    outputs[simd_lid * BD + simd_gid] = o[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor) / sum_exp_score;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  // And write the output
-  if (simd_lid == 0) {
-    for (int i = 0; i < elem_per_thread; i++) {
-      out[i] = static_cast<T>(o[i]);
-    }
-  }
-}
-
 // ============ "mlx/backend/metal/kernels/utils.h"
 
 template <typename U>
@@ -671,6 +350,463 @@ instantiate_default_limit(int64_t);
 instantiate_float_limit(half);
 instantiate_float_limit(float);
 instantiate_float_limit(bfloat16_t);
+
+// ============ "mlx/backend/metal/kernels/sdpa_vector.h"
+//
+// Vector (decode) attention kernels: one query row (or a handful of them) against a long KV.
+// Ported from MLX v0.32.5 (MIT license, Copyright © 2024 Apple Inc.) and adapted to candle:
+//  - q, k, v and the mask are addressed through explicit (batch, head, seq) strides, so a KV cache
+//    that is `narrow`ed along the sequence dimension and a mask that broadcasts over the batch,
+//    the heads or the queries are read in place (no `repeat_kv`, no materialized mask);
+//  - the additive mask has the dtype of q. A key whose mask is below the dtype's finite minimum
+//    (-inf) is skipped before its K / V rows are read, so ragged valid lengths only cost the mask
+//    read for the padded part of the cache;
+//  - candle's optional tanh softcapping is kept (applied before the mask is added);
+//  - the partial results of the 2-pass kernels are kept in f32.
+
+constant bool sdpa_vector_has_mask [[function_constant(20)]];
+constant bool sdpa_vector_do_causal [[function_constant(22)]];
+
+struct SdpaVectorParams {
+  int gqa_factor; ///< Query heads per KV head
+  int N; ///< Number of keys
+  int qL; ///< Number of queries per (batch, head)
+  int blocks; ///< 2-pass: number of key blocks
+  float scale;
+  float softcapping; ///< 1.0 disables the softcapping
+  int64_t q_strides[3]; ///< Query strides (B, H, L, D = 1)
+  int64_t k_strides[3]; ///< Key strides (B, H, L, D = 1)
+  int64_t v_strides[3]; ///< Value strides (B, H, L, D = 1)
+  int64_t m_strides[3]; ///< Mask strides (B, H, qL, kL = 1), 0 for broadcast dims
+};
+
+METAL_FUNC float sdpa_vector_softcap(float score, float softcapping) {
+  if (softcapping != 1.) {
+    score = precise::tanh(score);
+    score = score * softcapping;
+  }
+  return score;
+}
+
+// Grid: (heads, queries, batch) threadgroups of 32 simdgroups. Every simdgroup walks over a
+// strided subset of the keys, the simdgroups are merged at the end.
+template <typename T, int D>
+[[kernel]] void sdpa_vector(
+    const device T* queries [[buffer(0)]],
+    const device T* keys [[buffer(1)]],
+    const device T* values [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant SdpaVectorParams& params [[buffer(4)]],
+    const device T* mask [[buffer(5), function_constant(sdpa_vector_has_mask)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 32;
+  constexpr int BD = 32;
+  constexpr int elem_per_thread = D / BD;
+
+  typedef float U;
+
+  thread U q[elem_per_thread];
+  thread U k[elem_per_thread];
+  thread U o[elem_per_thread];
+
+  threadgroup U outputs[BN * BD];
+  threadgroup U max_scores[BN];
+  threadgroup U sum_exp_scores[BN];
+
+  // Adjust positions
+  const int head_idx = tid.x;
+  const int q_seq_idx = tid.y;
+  const int batch_idx = tid.z;
+  const int kv_head_idx = head_idx / params.gqa_factor;
+  const int N = params.N;
+  const int q_len = tpg.y;
+  queries += batch_idx * params.q_strides[0] + head_idx * params.q_strides[1] +
+      q_seq_idx * params.q_strides[2] + simd_lid * elem_per_thread;
+  keys += batch_idx * params.k_strides[0] + kv_head_idx * params.k_strides[1] +
+      simd_gid * params.k_strides[2] + simd_lid * elem_per_thread;
+  values += batch_idx * params.v_strides[0] + kv_head_idx * params.v_strides[1] +
+      simd_gid * params.v_strides[2] + simd_lid * elem_per_thread;
+  if (sdpa_vector_has_mask) {
+    mask += batch_idx * params.m_strides[0] + head_idx * params.m_strides[1] +
+        q_seq_idx * params.m_strides[2] + simd_gid;
+  }
+  out += ((int64_t(batch_idx) * tpg.x + head_idx) * tpg.y + q_seq_idx) * D +
+      simd_gid * elem_per_thread;
+
+  // Read the query and 0 the output accumulator
+  for (int i = 0; i < elem_per_thread; i++) {
+    q[i] = static_cast<U>(params.scale) * queries[i];
+  }
+  for (int i = 0; i < elem_per_thread; i++) {
+    o[i] = 0;
+  }
+
+  U max_score = Limits<U>::finite_min;
+  U sum_exp_score = 0;
+
+  const int64_t k_inner_stride = BN * params.k_strides[2];
+  const int64_t v_inner_stride = BN * params.v_strides[2];
+
+  // For each key
+  for (int i = simd_gid; i < N; i += BN) {
+    bool use_key = true;
+    if (sdpa_vector_do_causal) {
+      use_key = i <= (N - q_len + q_seq_idx);
+    }
+    if (sdpa_vector_has_mask) {
+      use_key = use_key && (mask[0] >= Limits<T>::finite_min);
+    }
+    if (use_key) {
+      // Read the key
+      for (int j = 0; j < elem_per_thread; j++) {
+        k[j] = keys[j];
+      }
+
+      // Compute the i-th score
+      U score = 0;
+      for (int j = 0; j < elem_per_thread; j++) {
+        score += q[j] * k[j];
+      }
+      score = simd_sum(score);
+      score = sdpa_vector_softcap(score, params.softcapping);
+      if (sdpa_vector_has_mask) {
+        score += static_cast<U>(mask[0]);
+      }
+
+      // Update the accumulators
+      U new_max = max(max_score, score);
+      U factor = fast::exp(max_score - new_max);
+      U exp_score = fast::exp(score - new_max);
+
+      max_score = new_max;
+      sum_exp_score = sum_exp_score * factor + exp_score;
+
+      // Update the output accumulator
+      for (int j = 0; j < elem_per_thread; j++) {
+        o[j] = o[j] * factor + exp_score * values[j];
+      }
+    }
+
+    // Move the pointers to the next kv
+    keys += k_inner_stride;
+    values += v_inner_stride;
+    if (sdpa_vector_has_mask) {
+      mask += BN;
+    }
+  }
+
+  // Each thread has a partial part of the output so we need to combine them.
+
+  // First let's communicate the max and sum_exp
+  if (simd_lid == 0) {
+    max_scores[simd_gid] = max_score;
+    sum_exp_scores[simd_gid] = sum_exp_score;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  max_score = max_scores[simd_lid];
+  U new_max = simd_max(max_score);
+  U factor = fast::exp(max_score - new_max);
+  sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
+
+  // Now we need to aggregate all the outputs
+  for (int i = 0; i < elem_per_thread; i++) {
+    outputs[simd_lid * BD + simd_gid] = o[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
+    // Every key masked out: the output is 0 (and not NaN)
+    o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // And write the output
+  if (simd_lid == 0) {
+    for (int i = 0; i < elem_per_thread; i++) {
+      out[i] = static_cast<T>(o[i]);
+    }
+  }
+}
+
+// Long KV: the keys are split in `blocks` interleaved blocks, one threadgroup per
+// (kv head, batch, block). The threadgroup has one simdgroup per (query head of the group,
+// query), i.e. threads per threadgroup = (32, gqa_factor, qL), so that the simdgroups sharing a
+// KV head read the same K / V rows at the same time.
+// Writes the f32 unnormalized partial output, the sum of exps and the max score of every block.
+template <typename T, int D, int TK>
+[[kernel]] void sdpa_vector_2pass_1(
+    const device T* queries [[buffer(0)]],
+    const device T* keys [[buffer(1)]],
+    const device T* values [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    device float* sums [[buffer(4)]],
+    device float* maxs [[buffer(5)]],
+    const constant SdpaVectorParams& params [[buffer(6)]],
+    const device T* mask [[buffer(7), function_constant(sdpa_vector_has_mask)]],
+    uint3 tptg [[threads_per_threadgroup]],
+    uint3 tidtg [[thread_position_in_threadgroup]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BD = 32;
+  constexpr int elem_per_thread = D / BD;
+
+  typedef float U;
+
+  thread U q[elem_per_thread];
+  thread U o[elem_per_thread];
+
+  // Adjust positions
+  const int kv_head_idx = tid.x;
+  const int batch_idx = tid.y;
+  const int block_idx = tid.z;
+  const int blocks = tpg.z;
+  const int gqa_factor = tptg.y;
+  const int q_seq_len = tptg.z;
+  const int q_seq_idx = tidtg.z;
+  const int q_head_idx = gqa_factor * kv_head_idx + tidtg.y;
+  const int num_kv_heads = tpg.x;
+  const int num_q_heads = num_kv_heads * gqa_factor;
+  const int N = params.N;
+  const int64_t o_offset =
+      (int64_t(batch_idx) * num_q_heads + q_head_idx) * q_seq_len + q_seq_idx;
+
+  queries += batch_idx * params.q_strides[0] + q_head_idx * params.q_strides[1] +
+      q_seq_idx * params.q_strides[2] + simd_lid * elem_per_thread;
+  keys += batch_idx * params.k_strides[0] + kv_head_idx * params.k_strides[1] +
+      block_idx * params.k_strides[2] + simd_lid * elem_per_thread;
+  values += batch_idx * params.v_strides[0] + kv_head_idx * params.v_strides[1] +
+      block_idx * params.v_strides[2] + simd_lid * elem_per_thread;
+  out += o_offset * blocks * D + block_idx * D + simd_lid * elem_per_thread;
+  if (sdpa_vector_has_mask) {
+    mask += batch_idx * params.m_strides[0] + q_head_idx * params.m_strides[1] +
+        q_seq_idx * params.m_strides[2] + block_idx;
+  }
+  sums += o_offset * blocks + block_idx;
+  maxs += o_offset * blocks + block_idx;
+
+  // Read the query and 0 the output accumulator
+  for (int i = 0; i < elem_per_thread; i++) {
+    q[i] = static_cast<U>(params.scale) * queries[i];
+  }
+  for (int i = 0; i < elem_per_thread; i++) {
+    o[i] = 0;
+  }
+
+  U max_score = Limits<U>::finite_min;
+  U sum_exp_score = 0;
+
+  const int64_t stride_k_tok = int64_t(blocks) * params.k_strides[2];
+  const int64_t stride_v_tok = int64_t(blocks) * params.v_strides[2];
+
+  // For each key
+  int i = block_idx;
+
+  for (; i + (TK - 1) * blocks < N; i += blocks * TK) {
+    // Which of the TK keys take part (causal / masked-out keys are skipped without reading
+    // their K / V rows).
+    bool use_key[TK];
+    U mask_add[TK];
+    for (int t = 0; t < TK; t++) {
+      bool use = true;
+      U madd = 0;
+      if (sdpa_vector_do_causal) {
+        use = (i + t * blocks) <= (N - q_seq_len + q_seq_idx);
+      }
+      if (sdpa_vector_has_mask) {
+        T m = mask[t * blocks];
+        use = use && (m >= Limits<T>::finite_min);
+        madd = static_cast<U>(m);
+      }
+      use_key[t] = use;
+      mask_add[t] = madd;
+    }
+
+    // Prefetch: issue all the K/V loads first so the HW can overlap them.
+    T k_reg[TK][elem_per_thread];
+    T v_reg[TK][elem_per_thread];
+    for (int t = 0; t < TK; t++) {
+      if (use_key[t]) {
+        const device T* kp = keys + t * stride_k_tok;
+        for (int j = 0; j < elem_per_thread; j++) {
+          k_reg[t][j] = kp[j];
+        }
+      }
+    }
+    for (int t = 0; t < TK; t++) {
+      if (use_key[t]) {
+        const device T* vp = values + t * stride_v_tok;
+        for (int j = 0; j < elem_per_thread; j++) {
+          v_reg[t][j] = vp[j];
+        }
+      }
+    }
+
+    for (int t = 0; t < TK; t++) {
+      if (use_key[t]) {
+        U score = 0;
+        for (int j = 0; j < elem_per_thread; j++) {
+          score += q[j] * static_cast<U>(k_reg[t][j]);
+        }
+        score = simd_sum(score);
+        score = sdpa_vector_softcap(score, params.softcapping);
+        score += mask_add[t];
+
+        U new_max = max(max_score, score);
+        U factor = fast::exp(max_score - new_max);
+        U exp_score = fast::exp(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        for (int j = 0; j < elem_per_thread; j++) {
+          o[j] = o[j] * factor + exp_score * static_cast<U>(v_reg[t][j]);
+        }
+      }
+    }
+
+    keys += TK * stride_k_tok;
+    values += TK * stride_v_tok;
+    if (sdpa_vector_has_mask) {
+      mask += TK * blocks;
+    }
+  }
+
+  // Tail (fewer than TK remaining keys)
+  for (; i < N; i += blocks) {
+    bool use_key = true;
+    if (sdpa_vector_do_causal) {
+      use_key = i <= (N - q_seq_len + q_seq_idx);
+    }
+    if (sdpa_vector_has_mask) {
+      use_key = use_key && (mask[0] >= Limits<T>::finite_min);
+    }
+    if (use_key) {
+      // Compute the i-th score
+      U score = 0;
+      for (int j = 0; j < elem_per_thread; j++) {
+        score += q[j] * static_cast<U>(keys[j]);
+      }
+      score = simd_sum(score);
+      score = sdpa_vector_softcap(score, params.softcapping);
+      if (sdpa_vector_has_mask) {
+        score += static_cast<U>(mask[0]);
+      }
+
+      // Update the accumulators
+      U new_max = max(max_score, score);
+      U factor = fast::exp(max_score - new_max);
+      U exp_score = fast::exp(score - new_max);
+
+      max_score = new_max;
+      sum_exp_score = sum_exp_score * factor + exp_score;
+
+      // Update the output accumulator
+      for (int j = 0; j < elem_per_thread; j++) {
+        o[j] = o[j] * factor + exp_score * static_cast<U>(values[j]);
+      }
+    }
+
+    // Move the pointers to the next kv
+    keys += stride_k_tok;
+    values += stride_v_tok;
+    if (sdpa_vector_has_mask) {
+      mask += blocks;
+    }
+  }
+
+  // Write the sum and max and outputs
+  if (simd_lid == 0) {
+    sums[0] = sum_exp_score;
+    maxs[0] = max_score;
+  }
+
+  for (int j = 0; j < elem_per_thread; j++) {
+    out[j] = o[j];
+  }
+}
+
+// Merges the `blocks` partial results of sdpa_vector_2pass_1 (blocks is a multiple of 32).
+// Grid: (batch * heads, queries) threadgroups of 1024 threads.
+template <typename T, int D>
+[[kernel]] void sdpa_vector_2pass_2(
+    const device float* partials [[buffer(0)]],
+    const device float* sums [[buffer(1)]],
+    const device float* maxs [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant int& blocks [[buffer(4)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BN = 32;
+  constexpr int BD = 32;
+  constexpr int elem_per_thread = D / BD;
+
+  typedef float U;
+
+  thread U o[elem_per_thread];
+  threadgroup U outputs[BN * BD];
+
+  // Adjust positions
+  const int head_idx = tid.x;
+  const int q_seq_idx = tid.y;
+  const int64_t q_offset = int64_t(head_idx) * tpg.y + q_seq_idx;
+  partials += q_offset * blocks * D + simd_gid * D + simd_lid * elem_per_thread;
+  sums += q_offset * blocks;
+  maxs += q_offset * blocks;
+  out += q_offset * D + simd_gid * elem_per_thread;
+
+  for (int i = 0; i < elem_per_thread; i++) {
+    o[i] = 0;
+  }
+
+  // Set defaults
+  U sum_exp_score = 0.0;
+  U max_score = Limits<U>::finite_min;
+
+  // Reduce the max
+  for (int b = 0; b < blocks / BN; ++b) {
+    max_score = max(max_score, maxs[simd_lid + BN * b]);
+  }
+  max_score = simd_max(max_score);
+
+  // Reduce the d
+  for (int b = 0; b < blocks / BN; ++b) {
+    U factor = fast::exp(maxs[simd_lid + BN * b] - max_score);
+    sum_exp_score += factor * sums[simd_lid + BN * b];
+  }
+  sum_exp_score = simd_sum(sum_exp_score);
+
+  // Reduce the sum exp and partials
+  for (int b = 0; b < blocks / BN; ++b) {
+    U factor = fast::exp(maxs[simd_gid] - max_score);
+
+    // Update the output accumulator
+    for (int i = 0; i < elem_per_thread; i++) {
+      o[i] += factor * partials[i];
+    }
+    maxs += BN;
+    sums += BN;
+    partials += BN * D;
+  }
+
+  // Use shared memory to transpose and reduce the final block
+  for (int i = 0; i < elem_per_thread; i++) {
+    outputs[simd_lid * BD + simd_gid] = o[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
+    o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // And write the output
+  if (simd_lid == 0) {
+    for (int i = 0; i < elem_per_thread; i++) {
+      out[i] = static_cast<T>(o[i]);
+    }
+  }
+}
+
 
 
 // ============ "mlx/backend/metal/kernels/steel/attn/loader.h"
@@ -2337,66 +2473,28 @@ instantiate_attn(bfloat16, bfloat16_t,  8, 8, 512, 1, 1, bfloat16, bfloat16_t)
 instantiate_attn(bfloat16, bfloat16_t,  8, 8, 512, 1, 1, bool_,    bool)
 
 // SDPA vector instantiations
-#define instantiate_sdpa_vector(type, head_dim)                              \
-  template [[host_name("sdpa_vector_" #type "_" #head_dim)]]                 \
-  [[kernel]] void sdpa_vector<type, head_dim>(                               \
-      const device type* queries [[buffer(0)]],                              \
-      const device type* keys [[buffer(1)]],                                 \
-      const device type* values [[buffer(2)]],                               \
-      device type* out [[buffer(3)]],                                        \
-      const constant int& gqa_factor,                                        \
-      const constant int& N,                                                 \
-      const constant size_t& k_stride,                                       \
-      const constant size_t& v_stride,                                       \
-      const constant float& scale,                                           \
-      const constant float& softcapping,                                     \
-      const device bool* mask [[function_constant(sdpa_vector_has_mask)]],              \
-      const constant int& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],   \
-      const constant int& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],  \
-      uint3 tid [[threadgroup_position_in_grid]],                            \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
-      uint simd_lid [[thread_index_in_simdgroup]]);                          \
-  template [[host_name("sdpa_vector_2pass_1_" #type "_" #head_dim)]]         \
-  [[kernel]] void sdpa_vector_2pass_1<type, head_dim>(                       \
-      const device type* queries [[buffer(0)]],                              \
-      const device type* keys [[buffer(1)]],                                 \
-      const device type* values [[buffer(2)]],                               \
-      device float* out [[buffer(3)]],                                       \
-      device float* sums [[buffer(4)]],                                      \
-      device float* maxs [[buffer(5)]],                                      \
-      const constant int& gqa_factor,                                        \
-      const constant int& N,                                                 \
-      const constant size_t& k_stride,                                       \
-      const constant size_t& v_stride,                                       \
-      const constant float& scale,                                           \
-      const constant float& softcapping,                                     \
-      const device bool* mask [[function_constant(sdpa_vector_has_mask)]],              \
-      const constant int& mask_seq_stride [[function_constant(sdpa_vector_has_mask)]],   \
-      const constant int& mask_head_stride [[function_constant(sdpa_vector_has_mask)]],  \
-      uint3 tid [[threadgroup_position_in_grid]],                            \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
-      uint simd_lid [[thread_index_in_simdgroup]]);                          \
-  template [[host_name("sdpa_vector_2pass_2_" #type "_" #head_dim)]]         \
-  [[kernel]] void sdpa_vector_2pass_2<type, head_dim>(                       \
-      const device float* partials [[buffer(0)]],                            \
-      const device float* sums [[buffer(1)]],                                \
-      const device float* maxs [[buffer(2)]],                                \
-      device type* out [[buffer(3)]],                                           \
-      uint3 tid [[threadgroup_position_in_grid]],                            \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                      \
-      uint simd_lid [[thread_index_in_simdgroup]]);                          \
+#define instantiate_sdpa_vector(type, head_dim, tk)                                  \
+  instantiate_kernel("sdpa_vector_" #type "_" #head_dim, sdpa_vector, type, head_dim) \
+  instantiate_kernel(                                                                \
+      "sdpa_vector_2pass_1_" #type "_" #head_dim,                                    \
+      sdpa_vector_2pass_1,                                                           \
+      type,                                                                          \
+      head_dim,                                                                      \
+      tk)                                                                            \
+  instantiate_kernel(                                                                \
+      "sdpa_vector_2pass_2_" #type "_" #head_dim,                                    \
+      sdpa_vector_2pass_2,                                                           \
+      type,                                                                          \
+      head_dim)
 
 #define instantiate_sdpa_vector_heads(type) \
-  instantiate_sdpa_vector(type, 32)         \
-  instantiate_sdpa_vector(type, 64)         \
-  instantiate_sdpa_vector(type, 72)         \
-  instantiate_sdpa_vector(type, 80)         \
-  instantiate_sdpa_vector(type, 96)         \
-  instantiate_sdpa_vector(type, 128)         \
-  instantiate_sdpa_vector(type, 256)         \
-  instantiate_sdpa_vector(type, 512)
+  instantiate_sdpa_vector(type, 32, 4)      \
+  instantiate_sdpa_vector(type, 64, 4)      \
+  instantiate_sdpa_vector(type, 96, 4)      \
+  instantiate_sdpa_vector(type, 128, 4)     \
+  instantiate_sdpa_vector(type, 256, 1)     \
+  instantiate_sdpa_vector(type, 512, 1)
 
 instantiate_sdpa_vector_heads(float)
 instantiate_sdpa_vector_heads(bfloat16_t)
 instantiate_sdpa_vector_heads(float16_t)
-    // clang-format on
