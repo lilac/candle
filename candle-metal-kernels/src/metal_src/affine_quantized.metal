@@ -1,0 +1,1175 @@
+// Kernels for MLX-affine quantized matrices: dequantization, embedding gather and matrix products.
+//
+// Format (see `candle_nn::affine`): a row of `K` values is stored as `K * BITS / 32` little-endian
+// `uint` words forming one bit stream (value `i` occupies bits `[i * BITS, (i + 1) * BITS)` counted
+// from the least significant bit of word 0), with one scale and one bias per `GROUP` consecutive
+// values: `w = scale * q + bias`.
+//
+// This source is a template that the host specializes at run time by prepending
+//
+//   #define AFFINE_BITS  1 | 2 | 3 | 4 | 5 | 6 | 8
+//   #define AFFINE_GROUP 32 | 64 | 128
+//   #define AFFINE_T     half | bfloat | float   (activations and results)
+//   #define AFFINE_S     half | bfloat | float   (scales and biases)
+//
+// so that every (bits, group, dtype) combination is compiled on first use only.
+//
+// The matrix-vector kernels (`affine_qmv_fast`, `affine_qmv`, `affine_qmv_wide_*`) and the helpers
+// they use (`load_vector`, `qdot`, ...) follow the MLX Metal quantized kernels
+// (https://github.com/ml-explore/mlx, mlx/backend/metal/kernels/quantized.h).
+//
+// MLX is distributed under the MIT license:
+//
+//   Copyright © 2023-2024 Apple Inc.
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+//   and associated documentation files (the "Software"), to deal in the Software without
+//   restriction, including without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+//   Software is furnished to do so, subject to the following conditions:
+//
+//   The above copyright notice and this permission notice shall be included in all copies or
+//   substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+//   BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+//   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+#include <metal_stdlib>
+
+using namespace metal;
+
+#if !defined(AFFINE_BITS) || !defined(AFFINE_GROUP) || !defined(AFFINE_T) || !defined(AFFINE_S)
+#error "affine_quantized.metal must be specialized with AFFINE_BITS, AFFINE_GROUP, AFFINE_T and AFFINE_S"
+#endif
+
+typedef AFFINE_T T;
+typedef AFFINE_S S;
+
+#define AFFINE_CONST static constant constexpr const
+
+AFFINE_CONST int BITS = AFFINE_BITS;
+AFFINE_CONST int GROUP_SIZE = AFFINE_GROUP;
+AFFINE_CONST int SIMD_SIZE = 32;
+
+static_assert(
+    BITS == 1 || BITS == 2 || BITS == 3 || BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8,
+    "AFFINE_BITS must be one of 1, 2, 3, 4, 5, 6 and 8");
+static_assert(
+    GROUP_SIZE == 32 || GROUP_SIZE == 64 || GROUP_SIZE == 128,
+    "AFFINE_GROUP must be 32, 64 or 128");
+
+///////////////////////////////////////////////////////////////////////////////
+// Packing helpers
+///////////////////////////////////////////////////////////////////////////////
+
+// Number of values in `wsize` bits of packed data.
+template <int bits, int wsize = 8>
+inline constexpr short get_pack_factor() {
+  return (bits == 3 || bits == 5) ? 8 : (bits == 6 ? 4 : wsize / bits);
+}
+
+// Number of bytes that hold `get_pack_factor<bits, wsize>()` values.
+template <int bits, int wsize = 8>
+inline constexpr short get_bytes_per_pack() {
+  constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
+  return power_of_2_bits ? (wsize / 8) : (bits == 5 ? 5 : 3);
+}
+
+// Decodes the 32 values packed in the BITS words at `p` (values are numbered like in the bit stream).
+METAL_FUNC void unpack32(const device uint* p, thread uint* q) {
+  uint wq[BITS];
+  if constexpr (BITS == 4 || BITS == 8) {
+    // 16 byte loads
+#pragma unroll
+    for (int j = 0; j < BITS; j += 4) {
+      const uint4 v = *(const device uint4*)(p + j);
+      wq[j] = v.x;
+      wq[j + 1] = v.y;
+      wq[j + 2] = v.z;
+      wq[j + 3] = v.w;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < BITS; j++) {
+      wq[j] = p[j];
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 32; i++) {
+    const int bit = i * BITS;
+    const int wi = bit / 32;
+    const int sh = bit % 32;
+    uint v = wq[wi] >> sh;
+    if (sh + BITS > 32) {
+      v |= wq[wi + 1] << (32 - sh);
+    }
+    q[i] = v & ((1u << BITS) - 1);
+  }
+}
+
+// `q * scale + bias` with a single rounding in the arithmetic of the scale type, like the MLX
+// dequantize kernel (which the compiler contracts into one fused multiply-add).
+METAL_FUNC T dequantize_value(uint q, S scale, S bias) {
+  if constexpr (is_same<S, bfloat>::value) {
+    // bfloat arithmetic is done in float and rounded to bfloat afterwards.
+    return static_cast<T>(static_cast<S>(fma(float(q), float(scale), float(bias))));
+  } else {
+    return static_cast<T>(fma(static_cast<S>(q), scale, bias));
+  }
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Dequantization and row gather
+///////////////////////////////////////////////////////////////////////////////
+
+// Dequantizes `n_chunks` chunks of 32 consecutive values (the matrix is one contiguous run of
+// values, a row never splits a chunk or a group). Thread `gid` handles chunk `gid`.
+[[kernel]] void affine_dequantize(
+    const device uint* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    constant uint& n_chunks [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+  if (gid >= n_chunks) {
+    return;
+  }
+  uint q[32];
+  unpack32(w + (size_t)gid * BITS, q);
+  const size_t group = ((size_t)gid * 32) / GROUP_SIZE;
+  const S scale = scales[group];
+  const S bias = biases[group];
+  device T* o = out + (size_t)gid * 32;
+#pragma unroll
+  for (int i = 0; i < 32; i += 8) {
+    vec<T, 8> v;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      v[j] = dequantize_value(q[i + j], scale, bias);
+    }
+    *(device vec<T, 8>*)(o + i) = v;
+  }
+}
+
+// Embedding lookup: `out[i, :] = dequantize(row ids[i])`. Rows are numbered like the rows of the
+// matrix; an id that is not smaller than `n_rows` (such as the padding id 0xFFFFFFFF) yields zeros.
+// Thread `gid` handles chunk `gid % chunks_per_row` of id `gid / chunks_per_row`.
+[[kernel]] void affine_gather_dequantize(
+    const device uint* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device uint* ids [[buffer(3)]],
+    device T* out [[buffer(4)]],
+    constant uint& chunks_per_row [[buffer(5)]],
+    constant uint& n_rows [[buffer(6)]],
+    constant uint& n_ids [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]) {
+  const uint id_idx = gid / chunks_per_row;
+  if (id_idx >= n_ids) {
+    return;
+  }
+  const uint chunk = gid % chunks_per_row;
+  const uint row = ids[id_idx];
+  device T* o = out + (size_t)gid * 32;
+  if (row >= n_rows) {
+#pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+      *(device vec<T, 8>*)(o + i) = vec<T, 8>(T(0));
+    }
+    return;
+  }
+  const size_t chunk_idx = (size_t)row * chunks_per_row + chunk;
+  uint q[32];
+  unpack32(w + chunk_idx * BITS, q);
+  const size_t group = (chunk_idx * 32) / GROUP_SIZE;
+  const S scale = scales[group];
+  const S bias = biases[group];
+#pragma unroll
+  for (int i = 0; i < 32; i += 8) {
+    vec<T, 8> v;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      v[j] = dequantize_value(q[i + j], scale, bias);
+    }
+    *(device vec<T, 8>*)(o + i) = v;
+  }
+}
+
+// Copies the packed rows `ids[i]` of `w` to `out_w[i]` (`row_words` words each); ids out of range
+// give zero rows. Thread `gid` copies word `gid % row_words` of id `gid / row_words`.
+[[kernel]] void affine_gather_rows_w(
+    const device uint* w [[buffer(0)]],
+    const device uint* ids [[buffer(1)]],
+    device uint* out_w [[buffer(2)]],
+    constant uint& row_words [[buffer(3)]],
+    constant uint& n_rows [[buffer(4)]],
+    constant uint& n_ids [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]) {
+  const uint id_idx = gid / row_words;
+  if (id_idx >= n_ids) {
+    return;
+  }
+  const uint row = ids[id_idx];
+  out_w[gid] = row < n_rows ? w[(size_t)row * row_words + gid % row_words] : 0u;
+}
+
+// Same for the scales and biases (`groups_per_row` values each).
+[[kernel]] void affine_gather_rows_sb(
+    const device S* scales [[buffer(0)]],
+    const device S* biases [[buffer(1)]],
+    const device uint* ids [[buffer(2)]],
+    device S* out_s [[buffer(3)]],
+    device S* out_b [[buffer(4)]],
+    constant uint& groups_per_row [[buffer(5)]],
+    constant uint& n_rows [[buffer(6)]],
+    constant uint& n_ids [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]) {
+  const uint id_idx = gid / groups_per_row;
+  if (id_idx >= n_ids) {
+    return;
+  }
+  const uint row = ids[id_idx];
+  const bool ok = row < n_rows;
+  const size_t src = (size_t)row * groups_per_row + gid % groups_per_row;
+  out_s[gid] = ok ? scales[src] : S(0);
+  out_b[gid] = ok ? biases[src] : S(0);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Matrix-vector products, after MLX quantized.h
+///////////////////////////////////////////////////////////////////////////////
+
+// Loads `values_per_thread` activations as floats, pre-divided by the powers of two that the
+// masks of `qdot` leave in the quantized values, and returns their sum.
+template <int values_per_thread>
+inline float load_vector(const device T* x, thread float* x_thread) {
+  float sum = 0;
+
+  if (BITS == 1) {
+    for (int i = 0; i < values_per_thread; i += 8) {
+      for (int j = 0; j < 8; j++) {
+        sum += float(x[i + j]);
+        x_thread[i + j] = x[i + j];
+      }
+    }
+  }
+
+  else if (BITS == 2) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 4.0f;
+      x_thread[i + 2] = x[i + 2] / 16.0f;
+      x_thread[i + 3] = x[i + 3] / 64.0f;
+    }
+  }
+
+  else if (BITS == 3) {
+    for (int i = 0; i < values_per_thread; i += 8) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
+          float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 8.0f;
+      x_thread[i + 2] = x[i + 2] / 64.0f;
+      x_thread[i + 3] = x[i + 3] / 2.0f;
+      x_thread[i + 4] = x[i + 4] / 16.0f;
+      x_thread[i + 5] = x[i + 5] / 128.0f;
+      x_thread[i + 6] = x[i + 6] / 4.0f;
+      x_thread[i + 7] = x[i + 7] / 32.0f;
+    }
+  }
+
+  else if (BITS == 4) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 16.0f;
+      x_thread[i + 2] = x[i + 2] / 256.0f;
+      x_thread[i + 3] = x[i + 3] / 4096.0f;
+    }
+  }
+
+  else if (BITS == 5) {
+    for (int i = 0; i < values_per_thread; i += 8) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
+          float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 32.0f;
+      x_thread[i + 2] = x[i + 2] / 4.0f;
+      x_thread[i + 3] = x[i + 3] / 128.0f;
+      x_thread[i + 4] = x[i + 4] / 16.0f;
+      x_thread[i + 5] = x[i + 5] / 2.0f;
+      x_thread[i + 6] = x[i + 6] / 64.0f;
+      x_thread[i + 7] = x[i + 7] / 8.0f;
+    }
+  }
+
+  else if (BITS == 6) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 64.0f;
+      x_thread[i + 2] = x[i + 2] / 16.0f;
+      x_thread[i + 3] = x[i + 3] / 4.0f;
+    }
+  }
+
+  else if (BITS == 8) {
+    for (int i = 0; i < values_per_thread; i++) {
+      sum += float(x[i]);
+      x_thread[i] = x[i];
+    }
+  }
+
+  return sum;
+}
+
+// Like `load_vector` for only the first `n` values; the rest of `x_thread` is zeroed.
+template <int values_per_thread>
+inline float load_vector_safe(const device T* x, thread float* x_thread, int n) {
+  float sum = 0;
+
+  if (BITS == 1) {
+    for (int i = 0; i < n; i += 8) {
+      for (int j = 0; j < 8; j++) {
+        sum += float(x[i + j]);
+        x_thread[i + j] = x[i + j];
+      }
+    }
+  }
+
+  else if (BITS == 2) {
+    for (int i = 0; i < n; i += 4) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 4.0f;
+      x_thread[i + 2] = x[i + 2] / 16.0f;
+      x_thread[i + 3] = x[i + 3] / 64.0f;
+    }
+  }
+
+  else if (BITS == 3) {
+    for (int i = 0; i < n; i += 8) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
+          float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 8.0f;
+      x_thread[i + 2] = x[i + 2] / 64.0f;
+      x_thread[i + 3] = x[i + 3] / 2.0f;
+      x_thread[i + 4] = x[i + 4] / 16.0f;
+      x_thread[i + 5] = x[i + 5] / 128.0f;
+      x_thread[i + 6] = x[i + 6] / 4.0f;
+      x_thread[i + 7] = x[i + 7] / 32.0f;
+    }
+  }
+
+  else if (BITS == 4) {
+    for (int i = 0; i < n; i += 4) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 16.0f;
+      x_thread[i + 2] = x[i + 2] / 256.0f;
+      x_thread[i + 3] = x[i + 3] / 4096.0f;
+    }
+  }
+
+  else if (BITS == 5) {
+    for (int i = 0; i < n; i += 8) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]) +
+          float(x[i + 4]) + float(x[i + 5]) + float(x[i + 6]) + float(x[i + 7]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 32.0f;
+      x_thread[i + 2] = x[i + 2] / 4.0f;
+      x_thread[i + 3] = x[i + 3] / 128.0f;
+      x_thread[i + 4] = x[i + 4] / 16.0f;
+      x_thread[i + 5] = x[i + 5] / 2.0f;
+      x_thread[i + 6] = x[i + 6] / 64.0f;
+      x_thread[i + 7] = x[i + 7] / 8.0f;
+    }
+  }
+
+  else if (BITS == 6) {
+    for (int i = 0; i < n; i += 4) {
+      sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 64.0f;
+      x_thread[i + 2] = x[i + 2] / 16.0f;
+      x_thread[i + 3] = x[i + 3] / 4.0f;
+    }
+  }
+
+  else if (BITS == 8) {
+    for (int i = 0; i < n; i++) {
+      sum += float(x[i]);
+      x_thread[i] = x[i];
+    }
+  }
+
+  for (int i = n; i < values_per_thread; i++) {
+    x_thread[i] = 0;
+  }
+
+  return sum;
+}
+
+// Dot product of `values_per_thread` quantized values (bytes at `w`) with the activations prepared
+// by `load_vector`, applying the scale and bias of the group: `scale * dot(q, x) + bias * sum(x)`.
+template <int values_per_thread>
+inline float qdot(const device uint8_t* w, const thread float* x_thread, float scale, float bias, float sum) {
+  float accum = 0;
+
+  if (BITS == 1) {
+    for (int i = 0; i < (values_per_thread / 8); i++) {
+      const uint8_t wb = w[i];
+      for (int j = 0; j < 8; j++) {
+        accum += select(0.0f, x_thread[8 * i + j], bool(wb & (1 << j)));
+      }
+    }
+  }
+
+  else if (BITS == 2) {
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (w[i] & 0x03) +
+           x_thread[4 * i + 1] * (w[i] & 0x0c) +
+           x_thread[4 * i + 2] * (w[i] & 0x30) +
+           x_thread[4 * i + 3] * (w[i] & 0xc0));
+    }
+  }
+
+  else if (BITS == 3) {
+    for (int i = 0; i < (values_per_thread / 8); i++) {
+      x_thread += 8 * i;
+      w += 3 * i;
+
+      accum += (w[0] & 0x07) * x_thread[0];
+      accum += (w[0] & 0x38) * x_thread[1];
+      accum += (w[0] & 0xc0) * x_thread[2];
+      accum += (w[1] & 0x01) * (x_thread[2] * 256.0f);
+
+      accum += (w[1] & 0x0e) * x_thread[3];
+      accum += (w[1] & 0x70) * x_thread[4];
+      accum += (w[1] & 0x80) * x_thread[5];
+      accum += (w[2] & 0x03) * (x_thread[5] * 256.0f);
+
+      accum += (w[2] & 0x1c) * x_thread[6];
+      accum += (w[2] & 0xe0) * x_thread[7];
+    }
+  }
+
+  else if (BITS == 4) {
+    const device uint16_t* ws = (const device uint16_t*)w;
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (ws[i] & 0x000f) +
+           x_thread[4 * i + 1] * (ws[i] & 0x00f0) +
+           x_thread[4 * i + 2] * (ws[i] & 0x0f00) +
+           x_thread[4 * i + 3] * (ws[i] & 0xf000));
+    }
+  }
+
+  else if (BITS == 5) {
+    for (int i = 0; i < (values_per_thread / 8); i++) {
+      x_thread += 8 * i;
+      w += 5 * i;
+
+      accum += (w[0] & 0x1f) * x_thread[0];
+      accum += (w[0] & 0xe0) * x_thread[1];
+      accum += (w[1] & 0x3) * (x_thread[1] * 256.0f);
+      accum += (w[1] & 0x7c) * x_thread[2];
+      accum += (w[1] & 0x80) * x_thread[3];
+      accum += (w[2] & 0xf) * (x_thread[3] * 256.0f);
+      accum += (w[2] & 0xf0) * x_thread[4];
+      accum += (w[3] & 0x1) * (x_thread[4] * 256.0f);
+      accum += (w[3] & 0x3e) * x_thread[5];
+      accum += (w[3] & 0xc0) * x_thread[6];
+      accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
+      accum += (w[4] & 0xf8) * x_thread[7];
+    }
+  }
+
+  else if (BITS == 6) {
+    for (int i = 0; i < (values_per_thread / 4); i++) {
+      x_thread += 4 * i;
+      w += 3 * i;
+
+      accum += (w[0] & 0x3f) * x_thread[0];
+
+      accum += (w[0] & 0xc0) * x_thread[1];
+      accum += (w[1] & 0x0f) * (x_thread[1] * 256.0f);
+
+      accum += (w[1] & 0xf0) * x_thread[2];
+      accum += (w[2] & 0x03) * (x_thread[2] * 256.0f);
+
+      accum += (w[2] & 0xfc) * x_thread[3];
+    }
+  }
+
+  else if (BITS == 8) {
+    for (int i = 0; i < values_per_thread; i++) {
+      accum += x_thread[i] * w[i];
+    }
+  }
+
+  return scale * accum + sum * bias;
+}
+
+// Like `qdot` for only the first `n` values.
+template <int values_per_thread>
+inline float qdot_safe(
+    const device uint8_t* w,
+    const thread float* x_thread,
+    float scale,
+    float bias,
+    float sum,
+    int n) {
+  float accum = 0;
+
+  if (BITS == 1) {
+    for (int i = 0; i < (n / 8); i++) {
+      const uint8_t wb = w[i];
+      for (int j = 0; j < 8; j++) {
+        accum += select(0.0f, x_thread[8 * i + j], bool(wb & (1 << j)));
+      }
+    }
+  }
+
+  else if (BITS == 2) {
+    for (int i = 0; i < (n / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (w[i] & 0x03) +
+           x_thread[4 * i + 1] * (w[i] & 0x0c) +
+           x_thread[4 * i + 2] * (w[i] & 0x30) +
+           x_thread[4 * i + 3] * (w[i] & 0xc0));
+    }
+  }
+
+  else if (BITS == 3) {
+    for (int i = 0; i < (n / 8); i++) {
+      x_thread += 8 * i;
+      w += 3 * i;
+
+      accum += (w[0] & 0x07) * x_thread[0];
+      accum += (w[0] & 0x38) * x_thread[1];
+      accum += (w[0] & 0xc0) * x_thread[2];
+      accum += (w[1] & 0x01) * (x_thread[2] * 256.0f);
+
+      accum += (w[1] & 0x0e) * x_thread[3];
+      accum += (w[1] & 0x70) * x_thread[4];
+      accum += (w[1] & 0x80) * x_thread[5];
+      accum += (w[2] & 0x03) * (x_thread[5] * 256.0f);
+
+      accum += (w[2] & 0x1c) * x_thread[6];
+      accum += (w[2] & 0xe0) * x_thread[7];
+    }
+  }
+
+  else if (BITS == 4) {
+    const device uint16_t* ws = (const device uint16_t*)w;
+    for (int i = 0; i < (n / 4); i++) {
+      accum +=
+          (x_thread[4 * i] * (ws[i] & 0x000f) +
+           x_thread[4 * i + 1] * (ws[i] & 0x00f0) +
+           x_thread[4 * i + 2] * (ws[i] & 0x0f00) +
+           x_thread[4 * i + 3] * (ws[i] & 0xf000));
+    }
+  }
+
+  else if (BITS == 5) {
+    for (int i = 0; i < (n / 8); i++) {
+      x_thread += 8 * i;
+      w += 5 * i;
+
+      accum += (w[0] & 0x1f) * x_thread[0];
+      accum += (w[0] & 0xe0) * x_thread[1];
+      accum += (w[1] & 0x3) * (x_thread[1] * 256.0f);
+      accum += (w[1] & 0x7c) * x_thread[2];
+      accum += (w[1] & 0x80) * x_thread[3];
+      accum += (w[2] & 0xf) * (x_thread[3] * 256.0f);
+      accum += (w[2] & 0xf0) * x_thread[4];
+      accum += (w[3] & 0x1) * (x_thread[4] * 256.0f);
+      accum += (w[3] & 0x3e) * x_thread[5];
+      accum += (w[3] & 0xc0) * x_thread[6];
+      accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
+      accum += (w[4] & 0xf8) * x_thread[7];
+    }
+  }
+
+  else if (BITS == 6) {
+    for (int i = 0; i < (n / 4); i++) {
+      x_thread += 4 * i;
+      w += 3 * i;
+
+      accum += (w[0] & 0x3f) * x_thread[0];
+
+      accum += (w[0] & 0xc0) * x_thread[1];
+      accum += (w[1] & 0x0f) * (x_thread[1] * 256.0f);
+
+      accum += (w[1] & 0xf0) * x_thread[2];
+      accum += (w[2] & 0x03) * (x_thread[2] * 256.0f);
+
+      accum += (w[2] & 0xfc) * x_thread[3];
+    }
+  }
+
+  else if (BITS == 8) {
+    for (int i = 0; i < n; i++) {
+      accum += x_thread[i] * w[i];
+    }
+  }
+
+  return scale * accum + sum * bias;
+}
+
+// Decodes `N` quantized values (bytes at `w`) into `w_local` as `scale * q + bias`, N a multiple of
+// the number of values in a pack (8 values take `BITS` bytes).
+template <int N, typename W>
+inline void dequantize_bytes(const device uint8_t* w, float scale, float bias, W w_local) {
+  const float s = scale;
+  const float b = bias;
+
+  if (BITS == 1) {
+    for (int i = 0; i < (N / 8); i++) {
+      for (int j = 0; j < 8; j++) {
+        w_local[8 * i + j] = (s / float(1 << j)) * (w[i] & (1 << j)) + b;
+      }
+    }
+  }
+
+  else if (BITS == 2) {
+    float sc[4] = {s, s / 4.0f, s / 16.0f, s / 64.0f};
+    for (int i = 0; i < (N / 4); i++) {
+      w_local[4 * i] = sc[0] * (w[i] & 0x03) + b;
+      w_local[4 * i + 1] = sc[1] * (w[i] & 0x0c) + b;
+      w_local[4 * i + 2] = sc[2] * (w[i] & 0x30) + b;
+      w_local[4 * i + 3] = sc[3] * (w[i] & 0xc0) + b;
+    }
+  }
+
+  else if (BITS == 3) {
+    for (int i = 0; i < (N / 8); i++) {
+      w_local += 8 * i;
+      w += 3 * i;
+
+      w_local[0] = (w[0] & 0x7) * s + b;
+      w_local[1] = ((w[0] & 0x38) >> 3) * s + b;
+      w_local[2] = (((w[0] & 0xc0) >> 6) + ((w[1] & 0x1) << 2)) * s + b;
+      w_local[3] = ((w[1] & 0xe) >> 1) * s + b;
+      w_local[4] = ((w[1] & 0x70) >> 4) * s + b;
+      w_local[5] = (((w[1] & 0x80) >> 7) + ((w[2] & 0x3) << 1)) * s + b;
+      w_local[6] = ((w[2] & 0x1c) >> 2) * s + b;
+      w_local[7] = ((w[2] & 0xe0) >> 5) * s + b;
+    }
+  }
+
+  else if (BITS == 4) {
+    float sc[2] = {s, s / 16.0f};
+    for (int i = 0; i < (N / 2); i++) {
+      w_local[2 * i] = sc[0] * (w[i] & 0x0f) + b;
+      w_local[2 * i + 1] = sc[1] * (w[i] & 0xf0) + b;
+    }
+  }
+
+  else if (BITS == 5) {
+    for (int i = 0; i < (N / 8); i++) {
+      w_local += 8 * i;
+      w += 5 * i;
+
+      w_local[0] = (w[0] & 0x1f) * s + b;
+      w_local[1] = (((w[0] & 0xe0) >> 5) + ((w[1] & 0x3) << 3)) * s + b;
+      w_local[2] = ((w[1] & 0x7c) >> 2) * s + b;
+      w_local[3] = (((w[1] & 0x80) >> 7) + ((w[2] & 0xf) << 1)) * s + b;
+      w_local[4] = (((w[2] & 0xf0) >> 4) + ((w[3] & 0x1) << 4)) * s + b;
+      w_local[5] = ((w[3] & 0x3e) >> 1) * s + b;
+      w_local[6] = (((w[3] & 0xc0) >> 6) + ((w[4] & 0x7) << 2)) * s + b;
+      w_local[7] = ((w[4] & 0xf8) >> 3) * s + b;
+    }
+  }
+
+  else if (BITS == 6) {
+    for (int i = 0; i < (N / 4); i++) {
+      w_local += 4 * i;
+      w += 3 * i;
+      w_local[0] = (w[0] & 0x3f) * s + b;
+      w_local[1] = (((w[0] >> 6) & 0x03) + ((w[1] & 0x0f) << 2)) * s + b;
+      w_local[2] = (((w[1] >> 4) & 0x0f) + ((w[2] & 0x03) << 4)) * s + b;
+      w_local[3] = ((w[2] >> 2) & 0x3f) * s + b;
+    }
+  }
+
+  else if (BITS == 8) {
+    for (int i = 0; i < N; i++) {
+      w_local[i] = s * w[i] + b;
+    }
+  }
+}
+
+// y[m, row] = x[m, :] . W[row, :] for one vector `x` (threadgroup grid.x indexes the vector) and
+// 8 rows per threadgroup (2 simdgroups of 4 rows each). N a multiple of 8 and K a multiple of
+// `values_per_thread * SIMD_SIZE` (the `fast` condition of the host).
+[[kernel]] void affine_qmv_fast(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& in_vec_size [[buffer(5)]],
+    const constant int& out_vec_size [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int packs_per_thread = BITS <= 2 ? 1 : 2;
+  constexpr int num_simdgroups = 2;
+  constexpr int results_per_simdgroup = 4;
+  constexpr int pack_factor = get_pack_factor<BITS, 32>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<BITS, 32>();
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int scale_step_per_thread = GROUP_SIZE / values_per_thread;
+
+  const device uint8_t* ws = (const device uint8_t*)w;
+
+  thread float x_thread[values_per_thread];
+  thread float result[results_per_simdgroup] = {0};
+
+  // Adjust positions
+  const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
+  const int in_vec_size_g = in_vec_size / GROUP_SIZE;
+  const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
+      simd_gid * results_per_simdgroup;
+
+  ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
+  scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  biases += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  x += tid.x * in_vec_size + simd_lid * values_per_thread;
+  y += tid.x * out_vec_size + out_row;
+
+  for (int k = 0; k < in_vec_size; k += block_size) {
+    float sum = load_vector<values_per_thread>(x, x_thread);
+
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+      const device S* sl = scales + row * in_vec_size_g;
+      const device S* bl = biases + row * in_vec_size_g;
+
+      float s = sl[0];
+      float b = bl[0];
+      result[row] += qdot<values_per_thread>(wl, x_thread, s, b, sum);
+    }
+
+    ws += block_size * bytes_per_pack / pack_factor;
+    scales += block_size / GROUP_SIZE;
+    biases += block_size / GROUP_SIZE;
+    x += block_size;
+  }
+
+  for (int row = 0; row < results_per_simdgroup; row++) {
+    result[row] = simd_sum(result[row]);
+    if (simd_lid == 0) {
+      y[row] = static_cast<T>(result[row]);
+    }
+  }
+}
+
+// General matrix-vector kernel: any N and any K (a multiple of the group size). Same
+// organization as `affine_qmv_fast`; reads are guarded where the matrix ends.
+[[kernel]] void affine_qmv(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& in_vec_size [[buffer(5)]],
+    const constant int& out_vec_size [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int num_simdgroups = 2;
+  constexpr int results_per_simdgroup = 4;
+  constexpr int packs_per_thread = 1;
+  constexpr int pack_factor = get_pack_factor<BITS, 32>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<BITS, 32>();
+
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int scale_step_per_thread = GROUP_SIZE / values_per_thread;
+
+  const device uint8_t* ws = (const device uint8_t*)w;
+
+  thread float x_thread[values_per_thread];
+  thread float result[results_per_simdgroup] = {0};
+
+  // Adjust positions
+  const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
+  const int in_vec_size_g = in_vec_size / GROUP_SIZE;
+  const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
+      simd_gid * results_per_simdgroup;
+  const int used_out_row = min(out_vec_size - results_per_simdgroup, out_row);
+
+  if (out_row >= out_vec_size) {
+    return;
+  }
+
+  // In this case we need to properly guard all our reads because there isn't
+  // even 1 tile in the matrix
+  if (out_vec_size < (num_simdgroups * results_per_simdgroup)) {
+    ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
+    scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+    biases += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+    x += tid.x * in_vec_size + simd_lid * values_per_thread;
+    y += tid.x * out_vec_size + out_row;
+
+    int k = 0;
+    for (; k < in_vec_size - block_size; k += block_size) {
+      float sum = load_vector<values_per_thread>(x, x_thread);
+
+      for (int row = 0; row < results_per_simdgroup && out_row + row < out_vec_size; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        const device S* sl = scales + row * in_vec_size_g;
+        const device S* bl = biases + row * in_vec_size_g;
+
+        float s = sl[0];
+        float b = bl[0];
+        result[row] += qdot<values_per_thread>(wl, x_thread, s, b, sum);
+      }
+
+      ws += block_size * bytes_per_pack / pack_factor;
+      scales += block_size / GROUP_SIZE;
+      biases += block_size / GROUP_SIZE;
+      x += block_size;
+    }
+    const int remaining = clamp(
+        static_cast<int>(in_vec_size - k - simd_lid * values_per_thread),
+        0,
+        values_per_thread);
+    if (remaining > 0) {
+      float sum = load_vector_safe<values_per_thread>(x, x_thread, remaining);
+
+      for (int row = 0; row < results_per_simdgroup && out_row + row < out_vec_size; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        const device S* sl = scales + row * in_vec_size_g;
+        const device S* bl = biases + row * in_vec_size_g;
+
+        float s = sl[0];
+        float b = bl[0];
+        result[row] += qdot_safe<values_per_thread>(wl, x_thread, s, b, sum, remaining);
+      }
+    }
+
+    for (int row = 0; row < results_per_simdgroup && out_row + row < out_vec_size; row++) {
+      result[row] = simd_sum(result[row]);
+      if (simd_lid == 0) {
+        y[row] = static_cast<T>(result[row]);
+      }
+    }
+  }
+
+  // In this case the last tile is moved back to redo some output values
+  else {
+    ws += used_out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
+    scales += used_out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+    biases += used_out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+    x += tid.x * in_vec_size + simd_lid * values_per_thread;
+    y += tid.x * out_vec_size + used_out_row;
+
+    int k = 0;
+    for (; k < in_vec_size - block_size; k += block_size) {
+      float sum = load_vector<values_per_thread>(x, x_thread);
+
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        const device S* sl = scales + row * in_vec_size_g;
+        const device S* bl = biases + row * in_vec_size_g;
+
+        float s = sl[0];
+        float b = bl[0];
+        result[row] += qdot<values_per_thread>(wl, x_thread, s, b, sum);
+      }
+
+      ws += block_size * bytes_per_pack / pack_factor;
+      scales += block_size / GROUP_SIZE;
+      biases += block_size / GROUP_SIZE;
+      x += block_size;
+    }
+    const int remaining = clamp(
+        static_cast<int>(in_vec_size - k - simd_lid * values_per_thread),
+        0,
+        values_per_thread);
+    if (remaining > 0) {
+      float sum = load_vector_safe<values_per_thread>(x, x_thread, remaining);
+
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        const device S* sl = scales + row * in_vec_size_g;
+        const device S* bl = biases + row * in_vec_size_g;
+
+        float s = sl[0];
+        float b = bl[0];
+        result[row] += qdot_safe<values_per_thread>(wl, x_thread, s, b, sum, remaining);
+      }
+    }
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      result[row] = simd_sum(result[row]);
+      if (simd_lid == 0) {
+        y[row] = static_cast<T>(result[row]);
+      }
+    }
+  }
+}
+
+// A few input vectors (`vecs_per_tg`, grid.x indexes tiles of that many) share every decoded
+// weight: each group of 8 values is decoded once and used for all the vectors of the tile.
+// A simdgroup handles 32 / k_lanes rows with k_lanes lanes splitting the groups of each row.
+template <int vecs_per_tg, int k_lanes>
+[[kernel]] void affine_qmv_wide(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& in_vec_size [[buffer(5)]],
+    const constant int& out_vec_size [[buffer(6)]],
+    const constant int& M [[buffer(7)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int num_simdgroups = 2;
+  constexpr int results_per_simdgroup = SIMD_SIZE / k_lanes;
+  constexpr int sub = 8; // values per sub-chunk (== bits bytes, byte-aligned)
+
+  const short k_lane = simd_lid % k_lanes;
+  const short sg_row = simd_lid / k_lanes;
+
+  const int out_row = tid.y * (results_per_simdgroup * num_simdgroups) +
+      results_per_simdgroup * simd_gid + sg_row;
+  const int vec0 = tid.x * vecs_per_tg;
+
+  const int row = min(out_row, out_vec_size - 1);
+
+  const int in_vec_size_w = in_vec_size * BITS / 8; // bytes per weight row
+  const int in_vec_size_g = in_vec_size / GROUP_SIZE;
+  const device uint8_t* wrow = (const device uint8_t*)w + row * in_vec_size_w;
+  const device S* srow = scales + row * in_vec_size_g;
+  const device S* brow = biases + row * in_vec_size_g;
+
+  const device T* xv[vecs_per_tg];
+  for (int v = 0; v < vecs_per_tg; v++) {
+    xv[v] = x + min(vec0 + v, M - 1) * in_vec_size;
+  }
+
+  float result[vecs_per_tg] = {0};
+
+  // Each lane reduces a strided subset of the row's groups: decode the group in
+  // 8-value sub-chunks and reuse each chunk across the streamed vectors.
+  for (int g = k_lane; g < in_vec_size_g; g += k_lanes) {
+    float scale = srow[g];
+    float bias = brow[g];
+#pragma unroll
+    for (int sc = 0; sc < GROUP_SIZE / sub; sc++) {
+      const int k0 = g * GROUP_SIZE + sc * sub;
+      const device uint8_t* wc = wrow + k0 * BITS / 8;
+      float w_dq[sub];
+      dequantize_bytes<sub>(wc, scale, bias, w_dq);
+#pragma unroll
+      for (int v = 0; v < vecs_per_tg; v++) {
+        const device T* xc = xv[v] + k0;
+        float acc = 0;
+#pragma unroll
+        for (int i = 0; i < sub; i++) {
+          acc += static_cast<float>(xc[i]) * w_dq[i];
+        }
+        result[v] += acc;
+      }
+    }
+  }
+
+  // Reduce each vector's partial over its k_lanes with a shuffle ladder:
+  // simd_sum would mix the results_per_simdgroup rows a simdgroup spans.
+  for (int v = 0; v < vecs_per_tg; v++) {
+    if (k_lanes >= 32) {
+      result[v] += simd_shuffle_down(result[v], 16);
+    }
+    if (k_lanes >= 16) {
+      result[v] += simd_shuffle_down(result[v], 8);
+    }
+    if (k_lanes >= 8) {
+      result[v] += simd_shuffle_down(result[v], 4);
+    }
+    if (k_lanes >= 4) {
+      result[v] += simd_shuffle_down(result[v], 2);
+    }
+    if (k_lanes >= 2) {
+      result[v] += simd_shuffle_down(result[v], 1);
+    }
+  }
+
+  if (k_lane == 0 && out_row < out_vec_size) {
+    for (int v = 0; v < vecs_per_tg; v++) {
+      if (vec0 + v < M) {
+        y[(vec0 + v) * out_vec_size + out_row] = static_cast<T>(result[v]);
+      }
+    }
+  }
+}
+
+#define instantiate_qmv_wide(vecs)                                       \
+  template [[host_name("affine_qmv_wide_" #vecs)]] [[kernel]] decltype(  \
+      affine_qmv_wide<vecs, 8>) affine_qmv_wide<vecs, 8>;
+
+instantiate_qmv_wide(2)
+instantiate_qmv_wide(3)
+instantiate_qmv_wide(4)
+instantiate_qmv_wide(5)
+
+///////////////////////////////////////////////////////////////////////////////
+// Matrix-matrix product for larger M (tile kernel with simdgroup matrices)
+///////////////////////////////////////////////////////////////////////////////
+
+// y[M, N] = x[M, K] . W[N, K]^T. A threadgroup of 4 simdgroups computes a 32 x 32 tile of y,
+// stepping through K by 32: the tile of x and the dequantized tile of W (both as float, so the
+// weights are not rounded to the activation type) go through threadgroup memory and every
+// simdgroup accumulates a 16 x 16 quarter with 8 x 8 simdgroup matrices.
+// grid = (ceil(N / 32), ceil(M / 32)), threadgroup = 128 threads. K must be a multiple of 32 and
+// `x` 16-byte aligned.
+template <bool aligned_n>
+[[kernel]] void affine_qmm_t(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& M [[buffer(7)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  constexpr int BM = 32;
+  constexpr int BN = 32;
+  constexpr int BK = 32;
+  constexpr int LD = BK + 4;
+
+  threadgroup float Xs[BM * LD];
+  threadgroup float Ws[BN * LD];
+
+  const int row0 = tid.y * BM;
+  const int col0 = tid.x * BN;
+
+  // Loader roles: thread `lid` loads 8 consecutive values of tile row `lr` at column `lc`.
+  const int lr = lid / 4;
+  const int lc = (lid % 4) * 8;
+
+  const int xrow = row0 + lr;
+  const int wrow = col0 + lr;
+  const bool x_ok = xrow < M;
+  const bool w_ok = aligned_n || wrow < N;
+
+  const int bytes_per_row = K * BITS / 8;
+  const int groups_per_row = K / GROUP_SIZE;
+  const device T* xp = x + (size_t)(x_ok ? xrow : 0) * K + lc;
+  const device uint8_t* wp =
+      (const device uint8_t*)w + (size_t)(w_ok ? wrow : 0) * bytes_per_row + lc * BITS / 8;
+  const device S* sp = scales + (size_t)(w_ok ? wrow : 0) * groups_per_row + lc / GROUP_SIZE;
+  const device S* bp = biases + (size_t)(w_ok ? wrow : 0) * groups_per_row + lc / GROUP_SIZE;
+
+  const int sm = simd_gid / 2; // row half of the 32 x 32 tile
+  const int sn = simd_gid % 2; // column half
+
+  simdgroup_float8x8 acc[2][2];
+  for (int i = 0; i < 2; i++) {
+    for (int j = 0; j < 2; j++) {
+      acc[i][j] = simdgroup_float8x8(0);
+    }
+  }
+
+  for (int k0 = 0; k0 < K; k0 += BK) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float* xd = Xs + lr * LD + lc;
+    threadgroup float* wd = Ws + lr * LD + lc;
+    if (x_ok) {
+      const vec<T, 8> xv = *(const device vec<T, 8>*)(xp + k0);
+      for (int i = 0; i < 8; i++) {
+        xd[i] = float(xv[i]);
+      }
+    } else {
+      for (int i = 0; i < 8; i++) {
+        xd[i] = 0.0f;
+      }
+    }
+    if (w_ok) {
+      dequantize_bytes<8>(
+          wp + k0 * BITS / 8,
+          float(sp[k0 / GROUP_SIZE]),
+          float(bp[k0 / GROUP_SIZE]),
+          wd);
+    } else {
+      for (int i = 0; i < 8; i++) {
+        wd[i] = 0.0f;
+      }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int kk = 0; kk < BK; kk += 8) {
+      simdgroup_float8x8 a[2];
+      simdgroup_float8x8 b[2];
+      simdgroup_load(a[0], Xs + (sm * 16) * LD + kk, LD);
+      simdgroup_load(a[1], Xs + (sm * 16 + 8) * LD + kk, LD);
+      simdgroup_load(b[0], Ws + (sn * 16) * LD + kk, LD, ulong2(0, 0), true);
+      simdgroup_load(b[1], Ws + (sn * 16 + 8) * LD + kk, LD, ulong2(0, 0), true);
+      for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++) {
+          simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+      }
+    }
+  }
+
+  // Stage the result tile in threadgroup memory, then write it with bounds checks.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float* Cs = Xs; // 32 rows of LD floats
+  for (int i = 0; i < 2; i++) {
+    for (int j = 0; j < 2; j++) {
+      simdgroup_store(acc[i][j], Cs + (sm * 16 + 8 * i) * LD + sn * 16 + 8 * j, LD);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (xrow < M) {
+    device T* yp = y + (size_t)xrow * N + col0 + lc;
+    const threadgroup float* cp = Cs + lr * LD + lc;
+    if (aligned_n || col0 + lc + 8 <= N) {
+      vec<T, 8> out;
+      for (int i = 0; i < 8; i++) {
+        out[i] = static_cast<T>(cp[i]);
+      }
+      // Only the alignment of the row start matters: N a multiple of 8 keeps it.
+      if ((N & 7) == 0) {
+        *(device vec<T, 8>*)yp = out;
+      } else {
+        for (int i = 0; i < 8; i++) {
+          yp[i] = out[i];
+        }
+      }
+    } else {
+      for (int i = 0; i < 8; i++) {
+        if (col0 + lc + i < N) {
+          yp[i] = static_cast<T>(cp[i]);
+        }
+      }
+    }
+  }
+}
+
+#define instantiate_qmm_t(name, aligned)                                     \
+  template [[host_name(name)]] [[kernel]] decltype(affine_qmm_t<aligned>)    \
+      affine_qmm_t<aligned>;
+
+instantiate_qmm_t("affine_qmm_t_aligned", true)
+instantiate_qmm_t("affine_qmm_t_unaligned", false)

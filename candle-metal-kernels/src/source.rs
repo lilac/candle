@@ -1,4 +1,5 @@
 pub const AFFINE: &str = include_str!("metal_src/affine.metal");
+pub const AFFINE_QUANTIZED: &str = include_str!("metal_src/affine_quantized.metal");
 pub const BINARY: &str = include_str!("metal_src/binary.metal");
 pub const CAST: &str = include_str!("metal_src/cast.metal");
 pub const CONV: &str = include_str!("metal_src/conv.metal");
@@ -18,6 +19,7 @@ pub const SDPA: &str = include_str!("metal_src/scaled_dot_product_attention.meta
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
     Affine,
+    AffineQuantized,
     Binary,
     Cast,
     Conv,

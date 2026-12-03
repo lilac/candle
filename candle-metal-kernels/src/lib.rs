@@ -8,9 +8,9 @@ pub mod utils;
 pub use err::MetalKernelError;
 pub use kernel::Kernels;
 pub use kernels::{
-    affine::*, call_binary_contiguous, call_binary_strided, call_mlx_gemm, cast::*, convolution::*,
-    fill::*, indexing::*, quantized::*, quantized_moe::*, random::*, reduce::*, sdpa::*, sort::*,
-    ternary::*, unary, unary::*, GemmDType, GgmlDType,
+    affine::*, affine_quantized::*, call_binary_contiguous, call_binary_strided, call_mlx_gemm,
+    cast::*, convolution::*, fill::*, indexing::*, quantized::*, quantized_moe::*, random::*,
+    reduce::*, sdpa::*, sort::*, ternary::*, unary, unary::*, GemmDType, GgmlDType,
 };
 use metal::{
     Buffer, CommandQueue, ComputeCommandEncoder, ComputePipeline, ConstantValues, Device, Function,
@@ -48,5 +48,7 @@ impl DType {
     }
 }
 
+#[cfg(test)]
+mod affine_quantized_tests;
 #[cfg(test)]
 mod tests;
