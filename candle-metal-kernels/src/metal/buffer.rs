@@ -1,5 +1,8 @@
 use super::allocator::{BlockMeta, Shared};
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    rc::{autoreleasepool, Retained},
+    runtime::ProtocolObject,
+};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{MTLBuffer, MTLResource};
 use std::mem::ManuallyDrop;
@@ -81,7 +84,7 @@ impl Buffer {
     }
 
     pub fn set_label(&self, label: &str) {
-        self.raw.setLabel(Some(&NSString::from_str(label)))
+        autoreleasepool(|_| self.raw.setLabel(Some(&NSString::from_str(label))))
     }
 }
 

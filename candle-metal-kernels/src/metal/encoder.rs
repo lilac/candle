@@ -1,6 +1,9 @@
 use crate::metal::{Buffer, ComputePipeline, Fence};
 use block2::RcBlock;
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    rc::{autoreleasepool, Retained},
+    runtime::ProtocolObject,
+};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLBarrierScope, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder,
@@ -191,7 +194,9 @@ impl ComputeCommandEncoder {
     }
 
     pub fn set_label(&self, label: &str) {
-        self.raw.setLabel(Some(&NSString::from_str(label)))
+        // The driver may turn the label into a C string, which is autoreleased: scope a pool,
+        // this is called for every op.
+        autoreleasepool(|_| self.raw.setLabel(Some(&NSString::from_str(label))))
     }
 }
 
@@ -215,7 +220,7 @@ impl ComputeCommandEncoder {
     /// Push a Metal debug group scoped to the returned guard.
     #[must_use = "the debug group is popped when the returned guard is dropped"]
     pub fn debug_group(&self, label: &str) -> DebugGroupGuard<'_> {
-        self.raw.pushDebugGroup(&NSString::from_str(label));
+        autoreleasepool(|_| self.raw.pushDebugGroup(&NSString::from_str(label)));
         DebugGroupGuard { encoder: self }
     }
 }
@@ -310,7 +315,7 @@ impl BlitCommandEncoder {
 
     pub fn set_label(&self, label: &str) {
         use objc2_metal::MTLCommandEncoder as _;
-        self.raw.setLabel(Some(&NSString::from_str(label)))
+        autoreleasepool(|_| self.raw.setLabel(Some(&NSString::from_str(label))))
     }
 
     /// Copy bytes from src to dst. Waits on any fence that wrote to src_buffer to ensure

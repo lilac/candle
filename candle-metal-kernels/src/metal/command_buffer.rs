@@ -83,7 +83,7 @@ impl CommandBuffer {
     }
 
     pub fn set_label(&self, label: &str) {
-        self.as_ref().setLabel(Some(&NSString::from_str(label)))
+        autoreleasepool(|_| self.as_ref().setLabel(Some(&NSString::from_str(label))))
     }
 
     pub fn status(&self) -> MTLCommandBufferStatus {
