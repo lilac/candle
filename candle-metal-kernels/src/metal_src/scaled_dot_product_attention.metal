@@ -1,6 +1,9 @@
 // Updated from MLX commit has f70764a
 // The vector (decode) kernels, sdpa_vector*, are ported from MLX v0.32.5:
 // https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/kernels/sdpa_vector.h
+// The range of key blocks of the causal mask of the tiled kernel (kb_lim, kb_min_causal) follows
+// MLX v0.32.5 too:
+// https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/backend/metal/kernels/steel/attn/kernels/steel_attention.h
 // Copyright © 2024 Apple Inc. (MIT License)
 
 #include <metal_stdlib>
@@ -2359,11 +2362,26 @@ template <
     max_score[i] = Limits<AccumType>::min;
   }
 
+  // Blocks of keys [0, kb_lim) are visited, the causal mask is applied to the ones from
+  // kb_min_causal on.
   int kb_lim = params->NK;
+  int kb_min_causal = params->NK;
 
   if (do_causal) {
-    int q_max = (tid.x + 1) * BQ + params->qL_off;
-    kb_lim = (q_max + BK - 1) / BK;
+    // The causal mask is aligned on the bottom right: the first query is at the position
+    // qL_off = kL - qL of the keys (a negative offset leaves the first queries without a key).
+    // The rows of this block of queries are at the positions [q_min, q_max).
+    const int q_max = (tid.x + 1) * BQ + params->qL_off;
+    const int q_min = max(0, int(tid.x) * BQ + params->qL_off);
+
+    // The blocks of keys from kb_lim on are above the diagonal for every row of the block of
+    // queries. Do not load them, and never the ones past the last key (min with NK): the rows
+    // there belong to something else, and masking their scores does not help since the
+    // probability 0 times a NaN in a V row is NaN.
+    kb_lim = min(params->NK, (q_max + BK - 1) / BK);
+    // The blocks before kb_min_causal are below the diagonal for every row of the block of
+    // queries, the others cross it.
+    kb_min_causal = q_min / BK;
   }
 
   // Loop over KV seq length
@@ -2417,7 +2435,7 @@ template <
     }
 
     // Mask out if causal
-    if (do_causal && kb >= (kb_lim - (BQ + BK - 1) / BK - int(!align_K))) {
+    if (do_causal && kb >= kb_min_causal) {
       using stile_t = decltype(Stile);
       using selem_t = typename stile_t::elem_type;
       constexpr auto neg_inf = -metal::numeric_limits<selem_t>::infinity();

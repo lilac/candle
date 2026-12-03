@@ -1319,9 +1319,10 @@ impl candle::CustomOp3 for Sdpa {
 ///   multiplies a finite entry by log2(e) before adding it, so the smallest `f32` / `bf16`
 ///   values overflow to `-inf` there (a query whose keys all have such an entry gets zeros on the
 ///   tiled kernel, the mean of V on the vector kernels).
-/// - `do_causal`: Apply causal masking, aligned on the bottom right (the last query sees every
-///   key). If this is true, the mask does not need to be provided. When a mask is provided it
-///   already encodes causality and `do_causal` is ignored.
+/// - `do_causal`: Apply causal masking, aligned on the bottom right: the query `i` sees the keys
+///   `j <= i + kv_seq - seq` (the last query sees every key, which is what a prefill with a past
+///   of `kv_seq - seq` keys needs). If this is true, the mask does not need to be provided. When
+///   a mask is provided it already encodes causality and `do_causal` is ignored.
 /// - `scale` is applied before softmax.
 /// - If `softcapping` != 1.0:
 ///      - Computation is: softmax(tanh(qk^T*scale/cap)*cap)v
@@ -1330,7 +1331,8 @@ impl candle::CustomOp3 for Sdpa {
 ///
 /// Note: For Grouped Query Attention and Multi-Query Attention, the k and v inputs should not be pre-tiled to match q.
 /// `k` and `v` can be arbitrarily strided views (for instance `narrow`ed from a preallocated KV
-/// cache) as long as the last (hidden) dimension is contiguous.
+/// cache, which can be longer than `kv_seq`: the kernels never read the rows after the first
+/// `kv_seq` of it, they can hold anything) as long as the last (hidden) dimension is contiguous.
 ///
 /// ## On Metal:
 /// - The vector kernels are used when `hidden` is 32, 64, 96, 128, 256 or 512 and either

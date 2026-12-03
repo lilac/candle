@@ -20,8 +20,12 @@ pub enum SdpaDType {
 /// - the optional additive mask has the dtype of q (`itype`) and is broadcast over the
 ///   dimensions of size 1, see [`SdpaOperand`];
 /// - a query for which every key is masked with `-inf` (or, with `do_causal`, that precedes the
-///   first key) gets a zero output. The K / V rows of masked keys are read, unlike the vector
-///   kernels (see [`call_sdpa_vector`]), so they have to be finite;
+///   first key) gets a zero output. The K / V rows of the keys that are masked, or above the
+///   diagonal of the causal mask, are read, unlike the vector kernels (see
+///   [`call_sdpa_vector`]), so they have to be finite. The rows after the last key are never
+///   read, the buffers can hold anything there;
+/// - `do_causal` (ignored when there is a mask) is aligned on the bottom right: the query `i`
+///   sees the keys `j <= i + kl - ql`;
 /// - softcapping is not supported.
 #[allow(clippy::too_many_arguments)]
 pub fn call_sdpa_full(
