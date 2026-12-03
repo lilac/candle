@@ -19,6 +19,9 @@ pub enum SdpaDType {
 /// - q, k, v have arbitrary batch / head / seq strides and a contiguous head dim;
 /// - the optional additive mask has the dtype of q (`itype`) and is broadcast over the
 ///   dimensions of size 1, see [`SdpaOperand`];
+/// - a query for which every key is masked with `-inf` (or, with `do_causal`, that precedes the
+///   first key) gets a zero output. The K / V rows of masked keys are read, unlike the vector
+///   kernels (see [`call_sdpa_vector`]), so they have to be finite;
 /// - softcapping is not supported.
 #[allow(clippy::too_many_arguments)]
 pub fn call_sdpa_full(
@@ -111,8 +114,8 @@ pub fn call_sdpa_full(
 
     // When an explicit additive mask is supplied it already encodes causality.
     // Also enabling the in-kernel `do_causal` path double-applies causality and,
-    // at periodic sequence lengths, leaves a query row fully masked -> softmax
-    // normalizer sum(exp) == 0 -> final divide computes 0/0 = NaN logits.
+    // at periodic sequence lengths, leaves a query row fully masked (its output
+    // is zero, see above) although the caller's mask lets it see some keys.
     let do_causal = do_causal && !has_mask;
 
     let itype_repr = match itype {
@@ -523,8 +526,9 @@ fn vector_constants(has_mask: bool, do_causal: bool) -> Option<ConstantValues> {
 ///   Their batch / head / seq strides are arbitrary, so `k` and `v` can be views of a
 ///   preallocated cache.
 /// - `mask` is an optional additive mask with the dtype of `q`, broadcastable to
-///   `[batch, head, q_seq, n_keys]` (see [`SdpaOperand`]). Keys whose mask is `-inf` are skipped.
-///   A query for which every key is masked gets a zero output.
+///   `[batch, head, q_seq, n_keys]` (see [`SdpaOperand`]). Keys whose mask is `-inf` are skipped:
+///   their K / V rows are not read, they can hold anything. A query for which every key is
+///   masked gets a zero output.
 /// - `do_causal` applies a causal mask aligned on the bottom right (the last query sees all the
 ///   keys); it is only useful when `q_seq > 1`.
 /// - `output` is a contiguous `[batch, head, q_seq, dim]` buffer.

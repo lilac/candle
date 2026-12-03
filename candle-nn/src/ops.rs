@@ -1310,11 +1310,18 @@ impl candle::CustomOp3 for Sdpa {
 /// - `v`: (bs, kv_head, kv_seq, hidden)
 /// - `mask`: additive mask, broadcastable to (bs, qhead, seq, kv_seq): the batch, head and seq
 ///   dimensions can be 1 (typically (bs, 1, seq, kv_seq)); the kv_seq dimension must match. A
-///   mask that does not have the dtype of `q` is converted to it. A `-inf` entry removes the key
-///   (its K / V rows are not even read by the vector kernels), a finite entry is added to the
-///   scaled score. A query for which every key is masked gets a zero output.
-/// - `do_causal`: Apply causal masking. If this is true, the mask does not need to be provided.
-///   When a mask is provided it already encodes causality and `do_causal` is ignored.
+///   mask that does not have the dtype of `q` is converted to it. A `-inf` entry removes the key,
+///   a finite entry is added to the scaled score. A query for which every key is removed (all its
+///   mask entries are `-inf`, or it precedes the first key of the causal mask) gets a zero
+///   output, not NaN, whichever kernel runs. The vector kernels do not even read the K / V rows
+///   of a removed key; the tiled kernel does, so with it these rows must be finite (a NaN or an
+///   infinity there turns the output into NaN). Use `-inf` to remove a key: the tiled kernel
+///   multiplies a finite entry by log2(e) before adding it, so the smallest `f32` / `bf16`
+///   values overflow to `-inf` there (a query whose keys all have such an entry gets zeros on the
+///   tiled kernel, the mean of V on the vector kernels).
+/// - `do_causal`: Apply causal masking, aligned on the bottom right (the last query sees every
+///   key). If this is true, the mask does not need to be provided. When a mask is provided it
+///   already encodes causality and `do_causal` is ignored.
 /// - `scale` is applied before softmax.
 /// - If `softcapping` != 1.0:
 ///      - Computation is: softmax(tanh(qk^T*scale/cap)*cap)v
@@ -1326,16 +1333,22 @@ impl candle::CustomOp3 for Sdpa {
 /// cache) as long as the last (hidden) dimension is contiguous.
 ///
 /// ## On Metal:
-/// - If `seq` == 1:
+/// - The vector kernels are used when `hidden` is 32, 64, 96, 128, 256 or 512 and either
+///   `seq` == 1, or `seq` <= 8 with `seq` <= `kv_seq` and either `bs * qhead * seq` <= 128 or
+///   softcapping requested:
 ///     - Use a vectorized kernel (a 2 pass kernel when `kv_seq` is large)
 ///     - Supports `seq` != `kv_seq` (cross attn. support)
 ///     - Supports GQA when `qhead` is a multiple of `kv_head`
-///     - Masking is supported
-/// - Otherwise:
-///     - Masking is supported
+///     - Masking and softcapping are supported
+/// - Otherwise the tiled kernel is used:
+///     - Masking is supported (when `seq` <= `kv_seq`)
 ///     - Supports `seq` != `kv_seq` (cross attn. support)
 ///     - Supports GQA when `qhead` is a multiple of `kv_head`
 ///     - Softcapping is not supported.
+///
+/// Apart from rounding and from the cases described for `mask` (the K / V rows of the removed
+/// keys, the smallest `f32` / `bf16` mask values), the two kinds of kernels give the same
+/// results, in particular a zero output for a query without any visible key.
 pub fn sdpa(
     q: &Tensor,
     k: &Tensor,

@@ -2575,6 +2575,14 @@ template <
   }
 
   // Normalize output
+  // A query without any key to attend to (all its keys are masked with -inf, or it precedes the
+  // first key of a causal mask) has sum_score == 0 and an all-zero accumulator: dividing by 1
+  // gives a zero output like the vector kernels, 0 / 0 would give NaN. A query with a visible
+  // key has sum_score >= 1 (the largest score contributes exp2(0)).
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; ++i) {
+    sum_score[i] = sum_score[i] == AccumType(0) ? AccumType(1) : sum_score[i];
+  }
   Otile.template row_bin_op<DivOp>(sum_score);
   threadgroup_barrier(mem_flags::mem_none);
 

@@ -1,6 +1,6 @@
 #[cfg(feature = "metal")]
 mod metal_sdpa_tests {
-    use candle::{DType, Device, Result, Shape, Tensor};
+    use candle::{DType, Device, Result, Shape, Tensor, D};
     use rand::SeedableRng;
     use rand_distr::Distribution;
     use std::ops::{Div, Mul};
@@ -207,6 +207,9 @@ mod metal_sdpa_tests {
         /// `[b, h, q, l]` mask with a different valid length for every head (some heads see far
         /// fewer keys than others): ragged `-inf`.
         PerHeadRagged,
+        /// Like `RaggedInf`, but some queries have every key masked with `-inf` (see
+        /// [`fully_masked`]): their output is zero.
+        SomeFullyMasked,
     }
 
     /// How the `[b, 1, q, l]` mask is shrunk by giving a dimension a size of 1 (broadcast).
@@ -299,6 +302,31 @@ mod metal_sdpa_tests {
         (lo + (b * 37 + 11) % span).max(1)
     }
 
+    /// Whether query `qi` of batch row `bi` has no key to attend to (every key is masked with
+    /// `-inf`): its output is zero.
+    fn fully_masked(case: &Case, bi: usize, qi: usize) -> bool {
+        match case.mask {
+            MaskKind::SomeFullyMasked => {
+                // A mask dimension of size 1 is shared: every index reads the entry 0.
+                let shared_batch = matches!(
+                    case.mask_broadcast,
+                    MaskBroadcast::Batch | MaskBroadcast::Both
+                );
+                let shared_queries = matches!(
+                    case.mask_broadcast,
+                    MaskBroadcast::Queries | MaskBroadcast::Both
+                );
+                let bi = if shared_batch { 0 } else { bi };
+                let qi = if shared_queries { 0 } else { qi };
+                (bi + qi) % 3 == 1
+            }
+            // The causal mask is aligned on the bottom right: the first `q - l` queries
+            // precede the first key.
+            MaskKind::None => case.causal && qi + case.l < case.q,
+            _ => false,
+        }
+    }
+
     /// xorshift64*, uniform in [-sqrt(3), sqrt(3)] (zero mean, unit variance). The inputs of the
     /// big cases are generated in debug builds, `rand_distr` would dominate the test time.
     fn next_uniform(state: &mut u64) -> f32 {
@@ -346,8 +374,8 @@ mod metal_sdpa_tests {
                 for j in 0..l {
                     let v = match case.mask {
                         MaskKind::None => 0.,
-                        MaskKind::RaggedInf => {
-                            if j < valid_len(case, bi) + qi {
+                        MaskKind::RaggedInf | MaskKind::SomeFullyMasked => {
+                            if !fully_masked(case, bi, qi) && j < valid_len(case, bi) + qi {
                                 0.
                             } else {
                                 f32::NEG_INFINITY
@@ -420,8 +448,16 @@ mod metal_sdpa_tests {
             }
             att = att.broadcast_add(&Tensor::from_vec(c, (qn, ln), q.device())?)?;
         }
-        let att = candle_nn::ops::softmax_last_dim(&att)?;
-        att.matmul(&v)
+        // Softmax over the keys. The plain softmax of a row of `-inf` is NaN, the reference (like
+        // the fused kernels) gives a zero output to a query whose keys are all masked.
+        let max = att.max_keepdim(D::Minus1)?;
+        let max = max
+            .ne(f32::NEG_INFINITY)?
+            .where_cond(&max, &max.zeros_like()?)?;
+        let exp = att.broadcast_sub(&max)?.exp()?;
+        let sum = exp.sum_keepdim(D::Minus1)?;
+        let sum = sum.eq(0f32)?.where_cond(&sum.ones_like()?, &sum)?;
+        exp.broadcast_div(&sum)?.matmul(&v)
     }
 
     /// (max abs difference, max abs value of `b`)
@@ -537,6 +573,27 @@ mod metal_sdpa_tests {
             .sum_all()?
             .to_scalar()?;
         assert_eq!(nan_count, 0, "{case:?}: output has NaNs");
+        // The queries without any key to attend to have an exactly zero output (the reference
+        // below only checks them up to the tolerance).
+        let rows = out_f32.flatten_all()?.to_vec1::<f32>()?;
+        let mut zero_rows = 0;
+        for bi in 0..case.b {
+            for qi in (0..case.q).filter(|&qi| fully_masked(&case, bi, qi)) {
+                for hi in 0..case.h {
+                    let at = ((bi * case.h + hi) * case.q + qi) * case.d;
+                    assert!(
+                        rows[at..at + case.d].iter().all(|&x| x == 0.),
+                        "{case:?}: the output of the fully masked query (batch row {bi}, head \
+                         {hi}, query {qi}) is not zero: {:?}",
+                        &rows[at..at + 4]
+                    );
+                    zero_rows += 1;
+                }
+            }
+        }
+        if matches!(case.mask, MaskKind::SomeFullyMasked) || (case.causal && case.q > case.l) {
+            assert!(zero_rows > 0, "{case:?}: no fully masked query to check");
+        }
         let (err, max_ref) = max_abs_diff(&out, &reference)?;
         let tol = tolerance(&case, max_ref);
         if std::env::var("SDPA_TEST_VERBOSE").is_ok() {
@@ -787,6 +844,154 @@ mod metal_sdpa_tests {
                 .to_scalar()?;
             assert_eq!(nans, 0);
             assert!(max_abs(&row1)? > 0.);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_fully_masked_queries_are_zero_on_every_kernel() -> Result<()> {
+        // A query whose keys are all masked with `-inf` has a zero output, not NaN, and does not
+        // disturb the other queries, whichever kernel runs. Which one that is depends on the
+        // number of queries and on `batch * heads * queries`, the result must not.
+        let mut seed = 2000;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            for (b, q, l, d) in [
+                // decode kernel (more than 32 rows of (batch, head))
+                (4, 1, 40, 128),
+                (12, 1, 300, 128),
+                (4, 1, 70, 64),
+                // generic vector kernel: single pass, then 2 pass
+                (2, 1, 90, 128),
+                (2, 1, 1100, 128),
+                (2, 1, 90, 32),
+                (2, 1, 1100, 96),
+                // a few queries on the vector kernels: single pass, then 2 pass
+                (1, 4, 130, 128),
+                (1, 8, 130, 64),
+                (1, 8, 1100, 128),
+                // tiled kernel: a few queries with more than 128 threadgroups, more queries
+                // than a block of the kernel, a remainder block
+                (4, 8, 100, 128),
+                (2, 16, 100, 128),
+                (2, 33, 200, 128),
+                // head sizes that have no vector kernel
+                (2, 12, 100, 72),
+                (4, 1, 50, 80),
+            ] {
+                seed += 1;
+                let mut case = Case::chime(q, l, dtype, MaskKind::SomeFullyMasked);
+                case.b = b;
+                case.d = d;
+                run_case(case, seed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_fully_masked_queries_with_a_shared_mask() -> Result<()> {
+        // The mask is shared by the batch rows (the same queries are fully masked in all of them)
+        // or by the queries (whole batch rows are fully masked).
+        let mut seed = 2100;
+        for (broadcast, shapes) in [
+            (
+                MaskBroadcast::Batch,
+                [(2, 4, 90), (1, 8, 1100), (4, 8, 90), (2, 16, 90)],
+            ),
+            (
+                MaskBroadcast::Queries,
+                [(5, 1, 90), (2, 1, 1200), (2, 4, 90), (2, 16, 90)],
+            ),
+        ] {
+            for (b, q, l) in shapes {
+                seed += 1;
+                let mut case = Case::chime(q, l, DType::F16, MaskKind::SomeFullyMasked);
+                case.b = b;
+                case.mask_broadcast = broadcast;
+                run_case(case, seed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_causal_queries_before_the_first_key_are_zero() -> Result<()> {
+        // With more queries than keys the (bottom right aligned) causal mask leaves the first
+        // `q - l` queries without any key: their output is zero, on the tiled kernel (the
+        // vector kernels are only used for `q <= l`).
+        let mut seed = 2200;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            for (q, l) in [(16, 8), (40, 8), (9, 1), (33, 20), (5, 2)] {
+                seed += 1;
+                let mut case = Case::chime(q, l, dtype, MaskKind::None);
+                case.b = 2;
+                case.causal = true;
+                // The tiled kernel loads whole blocks of keys: keep them inside the cache.
+                case.l_max = 96;
+                run_case(case, seed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_vector_masked_keys_are_not_read() -> Result<()> {
+        // The vector kernels skip a key masked with `-inf` before loading its K and V rows: NaN
+        // or infinities in the rows that no query sees do not change the output at all. (The
+        // tiled kernel does read those rows, there they have to be finite.)
+        let device = Device::new_metal(0)?;
+        let mut rng = 2300u64;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            for (b, q, l) in [
+                (4, 1, 80),   // decode kernel
+                (2, 1, 90),   // generic vector kernel
+                (2, 1, 1100), // 2 pass
+                (1, 4, 130),  // a few queries
+                (1, 8, 1100), // a few queries, 2 pass
+            ] {
+                let mut case = Case::chime(q, l, dtype, MaskKind::RaggedInf);
+                case.b = b;
+                let (h, h_kv, d) = (case.h, case.h_kv, case.d);
+                let queries = fast_rand(&mut rng, (b, h, q, d), &device)?.to_dtype(dtype)?;
+                let mask_vals = mask_values(&case, &mut rng);
+                let mask = Tensor::from_vec(mask_vals, (b, 1, q, l), &device)?.to_dtype(dtype)?;
+                let kv_vals = |rng: &mut u64| -> Vec<f32> {
+                    (0..b * h_kv * l * d).map(|_| next_uniform(rng)).collect()
+                };
+                let (k_vals, v_vals) = (kv_vals(&mut rng), kv_vals(&mut rng));
+                // K / V with `poison` in every row beyond the keys that a query of the batch row
+                // sees (no poison: the values as they are)
+                let kv = |vals: &[f32], poison: Option<f32>| -> Result<Tensor> {
+                    let mut vals = vals.to_vec();
+                    if let Some(poison) = poison {
+                        for bi in 0..b {
+                            let visible = valid_len(&case, bi) + q - 1;
+                            for hi in 0..h_kv {
+                                let head = (bi * h_kv + hi) * l * d;
+                                vals[head + visible * d..head + l * d].fill(poison);
+                            }
+                        }
+                    }
+                    Tensor::from_vec(vals, (b, h_kv, l, d), &device)?.to_dtype(dtype)
+                };
+                let run = |poison: Option<f32>| -> Result<Vec<f32>> {
+                    let (k, v) = (kv(&k_vals, poison)?, kv(&v_vals, poison)?);
+                    let out = candle_nn::ops::sdpa(&queries, &k, &v, Some(&mask), false, 0.1, 1.)?;
+                    to_cpu_f32(&out)?.flatten_all()?.to_vec1::<f32>()
+                };
+                let expected = run(None)?;
+                assert!(expected.iter().all(|x| x.is_finite()));
+                for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let got = run(Some(poison))?;
+                    assert!(
+                        expected
+                            .iter()
+                            .zip(&got)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "{case:?}: {poison} in the masked K / V rows changes the output"
+                    );
+                }
+            }
         }
         Ok(())
     }
