@@ -609,12 +609,36 @@ mod metal_sdpa_tests {
                             case.d = d;
                             case.h = h;
                             case.h_kv = h_kv;
-                            case.b = 2;
+                            // more than 32 (batch, head) rows: the decode kernel
+                            case.b = 5;
                             run_case(case, seed)?;
                         }
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_decode_row_threshold() -> Result<()> {
+        // Around the number of (batch, head) rows from which the decode kernel is used (32 rows
+        // or fewer use the generic vector kernel), batch and heads varying independently.
+        let mut seed = 1750;
+        for (b, h, h_kv) in [
+            (2, 16, 8),
+            (3, 16, 8),
+            (1, 32, 8),
+            (1, 40, 8),
+            (4, 8, 4),
+            (5, 8, 8),
+        ] {
+            seed += 1;
+            let mut case = Case::chime(1, 220, DType::F16, MaskKind::PerHeadRagged);
+            case.b = b;
+            case.h = h;
+            case.h_kv = h_kv;
+            run_case(case, seed)?;
         }
         Ok(())
     }

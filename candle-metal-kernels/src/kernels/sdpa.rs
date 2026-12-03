@@ -337,14 +337,25 @@ fn decode_kernel_name(
     })
 }
 
+/// With at most this many (batch, head) rows the generic vector kernel (a threadgroup of 1024
+/// threads per head) already runs every head in a single wave on a big GPU, and with fewer threads
+/// per head the decode kernel is slower (+25% for one row of 16 heads, measured on an M5 Max, 40
+/// cores); above it the generic kernel needs several waves and the decode kernel is up to 1.5x
+/// faster.
+const SDPA_DECODE_MIN_ROWS: usize = 32;
+
 /// Number of simdgroups of the decode kernel for a single query over `n_keys` keys, `None` when
-/// the decode kernel does not handle these parameters (head size, gqa factor).
+/// the decode kernel does not handle these parameters (head size, gqa factor, too few rows).
 fn decode_simdgroups(
     itype: SdpaDType,
+    rows: usize,
     n_keys: usize,
     head_dim: usize,
     gqa_factor: usize,
 ) -> Option<usize> {
+    if rows <= SDPA_DECODE_MIN_ROWS {
+        return None;
+    }
     // The simdgroups of a threadgroup hold G * nsg partial outputs in the 32KB of threadgroup
     // memory, so the groups of 4 heads only fit 8 simdgroups. With few keys, fewer simdgroups
     // mean a cheaper merge, with many keys more simdgroups hide more memory latency.
@@ -550,7 +561,7 @@ pub fn call_sdpa_vector(
     }
     // A single query is the decode case: one threadgroup per kv head.
     let decode = if p.q_seq == 1 {
-        decode_simdgroups(itype, p.n_keys, p.head_dim, p.gqa_factor)
+        decode_simdgroups(itype, p.batch * p.heads, p.n_keys, p.head_dim, p.gqa_factor)
     } else {
         None
     };
