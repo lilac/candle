@@ -798,6 +798,24 @@ mod metal_sdpa_tests {
     }
 
     #[test]
+    fn sdpa_vector_head_sizes_two_pass() -> Result<()> {
+        // The head sizes of the generic vector kernels (no decode kernel), single and 2 pass.
+        let mut seed = 1800;
+        for dtype in [DType::F16, DType::F32] {
+            for d in [32, 96, 256, 512] {
+                for l in [300, 1100] {
+                    seed += 1;
+                    let mut case = Case::chime(1, l, dtype, MaskKind::RaggedInf);
+                    case.d = d;
+                    case.b = 2;
+                    run_case(case, seed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sdpa_mask_shape_errors() -> Result<()> {
         let device = Device::new_metal(0)?;
         let mut rng = 1100u64;
@@ -911,6 +929,26 @@ mod metal_sdpa_tests {
                 case.b = b;
                 run_case(case, seed)?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_few_queries_long_kv() -> Result<()> {
+        // Up to 4096 keys with a few queries: the 2 pass vector kernel (small batches) and the
+        // tiled kernel (larger ones).
+        let mut seed = 1650;
+        for (b, q, dtype) in [
+            (1, 2, DType::F16),
+            (1, 8, DType::F16),
+            (1, 4, DType::BF16),
+            (4, 8, DType::F16),
+            (12, 2, DType::F16),
+        ] {
+            seed += 1;
+            let mut case = Case::chime(q, 4096, dtype, MaskKind::RaggedInf);
+            case.b = b;
+            run_case(case, seed)?;
         }
         Ok(())
     }
