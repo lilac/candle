@@ -1,8 +1,8 @@
 use crate::linear_split;
 use crate::utils::{BufferOffset, EncoderProvider};
 use crate::{
-    debug_group, set_params, Buffer, ComputeCommandEncoder, Device, Kernels, MetalKernelError,
-    Output, Source,
+    debug_group, set_params, Buffer, ComputeCommandEncoder, Device, EncoderParam, Kernels,
+    MetalKernelError, Output, Source,
 };
 use objc2_metal::MTLSize;
 
@@ -422,6 +422,80 @@ pub fn call_rope(
         )
     );
     let (thread_group_count, thread_group_size) = linear_split(&pipeline, (bh * td) / 2);
+    encoder.dispatch_thread_groups(thread_group_count, thread_group_size);
+    Ok(())
+}
+
+#[derive(Debug)]
+#[repr(C)]
+struct RopeRowsParams {
+    h: u32,
+    t: u32,
+    d: u32,
+    max_pos: u32,
+    n_pairs: u32,
+}
+
+impl EncoderParam for RopeRowsParams {
+    fn set_param(encoder: &ComputeCommandEncoder, position: usize, data: Self) {
+        encoder.set_bytes(position, &data);
+    }
+}
+
+/// Rotary embedding of `src` `[b, h, t, d]` with a start position per batch row (`pos` holds `b`
+/// 32-bit integers, `u32` or `i32`): token `t` of row `i` is rotated with the position
+/// `pos[i] + t` of the `[max_pos, d / 2]` `cos` / `sin` tables, rotate-half layout (the pairs are
+/// `(j, j + d / 2)`). `kernel_name` is `rope_rows_{src dtype}_{table dtype}`, the tables are
+/// either of the dtype of `src` or f32. A position outside the tables gives NaNs.
+#[allow(clippy::too_many_arguments)]
+pub fn call_rope_rows(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    kernel_name: &'static str,
+    (b, h, t, d): (usize, usize, usize, usize),
+    max_pos: usize,
+    src: (&Buffer, usize),
+    pos: (&Buffer, usize),
+    cos: (&Buffer, usize),
+    sin: (&Buffer, usize),
+    output: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let n_pairs = b * h * t * (d / 2);
+    if (d & 1) == 1 {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "rope_rows: the head size must be even, got {d}"
+        )));
+    }
+    if [h, t, d, max_pos, n_pairs, b * h * t * d]
+        .iter()
+        .any(|&v| v > u32::MAX as usize)
+    {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "rope_rows: sizes are too large for 32-bit indexing: b={b} h={h} t={t} d={d} max_pos={max_pos}"
+        )));
+    }
+    if n_pairs == 0 {
+        return Ok(());
+    }
+    let pipeline = kernels.load_pipeline(device, Source::Reduce, kernel_name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(
+        encoder,
+        "rope_rows {kernel_name} b={b} h={h} t={t} d={d} max_pos={max_pos}"
+    );
+
+    let params = RopeRowsParams {
+        h: h as u32,
+        t: t as u32,
+        d: d as u32,
+        max_pos: max_pos as u32,
+        n_pairs: n_pairs as u32,
+    };
+    set_params!(encoder, (params, src, pos, cos, sin, Output::new(output)));
+    let (thread_group_count, thread_group_size) = linear_split(&pipeline, n_pairs);
     encoder.dispatch_thread_groups(thread_group_count, thread_group_size);
     Ok(())
 }

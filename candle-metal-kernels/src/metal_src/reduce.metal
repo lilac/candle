@@ -1487,12 +1487,79 @@ kernel void FN_NAME_THD( \
     rope_thd<TYPENAME>(b, t, h, d, stride_b, src, cos, sin, dst, idx); \
 }\
 
+// Rotary embedding with a start position per batch row (rotate-half layout of Qwen3 / mlx fast::rope with
+// traditional=false: the pair is (i, i + d/2)). Row b, token t uses the position pos[b] + t of the
+// [max_pos, d/2] tables:
+//   y[i]       = x[i] * cos - x[i + d/2] * sin
+//   y[i + d/2] = x[i] * sin + x[i + d/2] * cos
+// The rotation is computed in f32 and rounded once to T, the tables are T or f32 (f32 tables keep the
+// accuracy of the angles with f16 / bf16 activations). A position outside [0, max_pos) (negative
+// positions included) gives NaNs for that token instead of an out of bounds read.
+struct RopeRowsParams {
+    uint h;
+    uint t;
+    uint d;
+    uint max_pos;
+    uint n_pairs;
+};
+
+template<typename T, typename S>
+METAL_FUNC void rope_rows(
+    constant RopeRowsParams &p,
+    device const T *src,
+    device const int *pos,
+    device const S *cos,
+    device const S *sin,
+    device T *dst,
+    uint idx
+) {
+    if (idx >= p.n_pairs) {
+        return;
+    }
+    const uint half_d = p.d / 2;
+    const uint i = idx % half_d;
+    const uint r = idx / half_d; // row over (b, h, t)
+    const uint t = r % p.t;
+    const uint b = r / (p.t * p.h);
+    const int position = pos[b] + int(t);
+    const uint i1 = r * p.d + i;
+    const uint i2 = i1 + half_d;
+    if (position < 0 || uint(position) >= p.max_pos) {
+        dst[i1] = T(NAN);
+        dst[i2] = T(NAN);
+        return;
+    }
+    const uint ic = uint(position) * half_d + i;
+    const float c = float(cos[ic]);
+    const float s = float(sin[ic]);
+    const float x1 = float(src[i1]);
+    const float x2 = float(src[i2]);
+    dst[i1] = T(x1 * c - x2 * s);
+    dst[i2] = T(x1 * s + x2 * c);
+}
+
+#define ROPE_ROWS(FN_NAME, TYPENAME, TABLE_TYPENAME) \
+kernel void FN_NAME( \
+    constant RopeRowsParams &p, \
+    device const TYPENAME *src, \
+    device const int *pos, \
+    device const TABLE_TYPENAME *cos, \
+    device const TABLE_TYPENAME *sin, \
+    device TYPENAME *dst, \
+    uint idx [[ thread_position_in_grid ]] \
+) { \
+    rope_rows<TYPENAME, TABLE_TYPENAME>(p, src, pos, cos, sin, dst, idx); \
+}
+
 impl_rms_norm(rmsnorm_f32, float)
 impl_rms_norm(rmsnorm_f16, half)
 impl_layer_norm(layernorm_f32, float)
 impl_layer_norm(layernorm_f16, half)
 ROPE(rope_f32, rope_i_f32, rope_thd_f32, float)
 ROPE(rope_f16, rope_i_f16, rope_thd_f16, half)
+ROPE_ROWS(rope_rows_f32_f32, float, float)
+ROPE_ROWS(rope_rows_f16_f16, half, half)
+ROPE_ROWS(rope_rows_f16_f32, half, float)
 
 impl_reduce(Sum, fast_sum_f32, float)
 impl_reduce(Sum, fast_sum_u32, uint)
@@ -1551,4 +1618,6 @@ impl_softmax(softmax_bf16, bfloat)
 impl_rms_norm(rmsnorm_bf16, bfloat)
 impl_layer_norm(layernorm_bf16, bfloat)
 ROPE(rope_bf16, rope_i_bf16, rope_thd_bf16, bfloat)
+ROPE_ROWS(rope_rows_bf16_bf16, bfloat, bfloat)
+ROPE_ROWS(rope_rows_bf16_f32, bfloat, float)
 #endif
