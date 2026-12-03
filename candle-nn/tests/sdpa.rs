@@ -209,6 +209,19 @@ mod metal_sdpa_tests {
         PerHeadRagged,
     }
 
+    /// How the `[b, 1, q, l]` mask is shrunk by giving a dimension a size of 1 (broadcast).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum MaskBroadcast {
+        /// `[b, 1, q, l]`
+        No,
+        /// `[1, 1, q, l]`: shared by the batch rows
+        Batch,
+        /// `[b, 1, 1, l]`: shared by the queries
+        Queries,
+        /// `[1, 1, 1, l]`
+        Both,
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum KvLayout {
         /// `narrow` of a preallocated cache along the sequence dim: `[b, h_kv, l_max, d]`.
@@ -239,6 +252,8 @@ mod metal_sdpa_tests {
         mask_per_head: bool,
         /// The mask is a view into a larger tensor (non-zero start offset, padded rows).
         mask_view: bool,
+        /// Dimensions of the mask that are broadcast (size 1) instead of materialized.
+        mask_broadcast: MaskBroadcast,
         kv_layout: KvLayout,
         /// q is `[b, q, h, d]` transposed to `[b, h, q, d]`.
         q_transposed: bool,
@@ -265,6 +280,7 @@ mod metal_sdpa_tests {
                 mask_dtype: None,
                 mask_per_head: false,
                 mask_view: false,
+                mask_broadcast: MaskBroadcast::No,
                 kv_layout: KvLayout::Cache,
                 q_transposed: false,
                 causal: false,
@@ -476,6 +492,12 @@ mod metal_sdpa_tests {
                 let vals = mask_values(&case, &mut rng);
                 let m = Tensor::from_vec(vals, (case.b, 1, case.q, case.l), &device)?
                     .to_dtype(case.mask_dtype.unwrap_or(dt))?;
+                let m = match case.mask_broadcast {
+                    MaskBroadcast::No => m,
+                    MaskBroadcast::Batch => m.narrow(0, 0, 1)?,
+                    MaskBroadcast::Queries => m.narrow(2, 0, 1)?,
+                    MaskBroadcast::Both => m.narrow(0, 0, 1)?.narrow(2, 0, 1)?,
+                };
                 let m = if case.mask_per_head {
                     m.broadcast_as((case.b, case.h, case.q, case.l))?
                         .contiguous()?
@@ -678,6 +700,34 @@ mod metal_sdpa_tests {
                 case.h = h;
                 case.h_kv = h_kv;
                 case.mask_per_head = mask_per_head;
+                run_case(case, seed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_mask_broadcast_over_batch_and_queries() -> Result<()> {
+        // A mask whose batch / query dimension has a size of 1 is shared by the batch rows / the
+        // queries (stride 0): decode kernel, generic vector kernel, 2 pass and tiled kernels.
+        let mut seed = 1900;
+        for broadcast in [
+            MaskBroadcast::Batch,
+            MaskBroadcast::Queries,
+            MaskBroadcast::Both,
+        ] {
+            for (b, q, l) in [
+                (5, 1, 90),
+                (1, 1, 90),
+                (2, 1, 1200),
+                (2, 4, 90),
+                (1, 8, 1100),
+                (2, 16, 90),
+            ] {
+                seed += 1;
+                let mut case = Case::chime(q, l, DType::F16, MaskKind::RaggedInf);
+                case.b = b;
+                case.mask_broadcast = broadcast;
                 run_case(case, seed)?;
             }
         }
