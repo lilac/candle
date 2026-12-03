@@ -416,6 +416,51 @@ pub fn call_affine_gather_dequantize(
     Ok(())
 }
 
+/// Name of the kernel that runs `plan` for a product (the split-K variant of the tile kernel if
+/// `split`; the sums of its partitions run in a second small kernel).
+fn kernel_name(
+    plan: Plan,
+    spec: AffineQuantSpec,
+    (n, k): (usize, usize),
+    split: bool,
+) -> Result<&'static str, MetalKernelError> {
+    Ok(match plan {
+        Plan::Qmv1 { rows_per_group: 4 } => "affine_qmv1_r2_s2",
+        Plan::Qmv1 { .. } => "affine_qmv1_r1_s2",
+        Plan::Qmv if n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0 => "affine_qmv_fast",
+        Plan::Qmv => "affine_qmv",
+        Plan::Wide { vecs } => match vecs {
+            2 => "affine_qmv_wide_2",
+            3 => "affine_qmv_wide_3",
+            4 => "affine_qmv_wide_4",
+            5 => "affine_qmv_wide_5",
+            6 => "affine_qmv_wide_6",
+            7 => "affine_qmv_wide_7",
+            _ => "affine_qmv_wide_8",
+        },
+        Plan::Mma { wk, tm } => mma_kernel_name(wk, tm)?,
+        Plan::Qmm => match (n % 32 == 0, split) {
+            (true, false) => "affine_qmm_t_aligned",
+            (false, false) => "affine_qmm_t_unaligned",
+            (true, true) => "affine_qmm_t_splitk_aligned",
+            (false, true) => "affine_qmm_t_splitk_unaligned",
+        },
+    })
+}
+
+/// Name of the kernel that [`call_affine_matmul_t`] runs for a product of `m` activation rows with
+/// a matrix of `n` rows of `k` values (given the workspace of [`affine_matmul_t_workspace_bytes`]),
+/// for benchmarks and diagnostics.
+pub fn affine_matmul_t_kernel_name(
+    device: &Device,
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+) -> &'static str {
+    let plan = plan(device, spec, (m, n, k));
+    let split = affine_matmul_t_workspace_bytes(device, spec, (m, n, k)) > 0;
+    kernel_name(plan, spec, (n, k), split).unwrap_or("none")
+}
+
 /// Name of the instantiation of the simdgroup-matrix kernel with `wk` simdgroups per threadgroup
 /// and `tm` tiles of 8 vectors (`tm` up to 6 for `wk` = 8, 1 for `wk` = 16).
 fn mma_kernel_name(wk: usize, tm: usize) -> Result<&'static str, MetalKernelError> {
@@ -578,11 +623,7 @@ pub(crate) fn dispatch_matmul(
 
     match plan {
         Plan::Qmv1 { rows_per_group } => {
-            let name = if rows_per_group == 4 {
-                "affine_qmv1_r2_s2"
-            } else {
-                "affine_qmv1_r1_s2"
-            };
+            let name = kernel_name(plan, spec, (n, k), false)?;
             let pipeline = load_selecting(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
@@ -625,12 +666,7 @@ pub(crate) fn dispatch_matmul(
                 ));
             }
             // One vector per threadgroup row, like MLX.
-            let fast = n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0;
-            let name = if fast {
-                "affine_qmv_fast"
-            } else {
-                "affine_qmv"
-            };
+            let name = kernel_name(plan, spec, (n, k), false)?;
             let pipeline = load(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
@@ -665,15 +701,7 @@ pub(crate) fn dispatch_matmul(
             );
         }
         Plan::Wide { vecs } => {
-            let name = match vecs {
-                2 => "affine_qmv_wide_2",
-                3 => "affine_qmv_wide_3",
-                4 => "affine_qmv_wide_4",
-                5 => "affine_qmv_wide_5",
-                6 => "affine_qmv_wide_6",
-                7 => "affine_qmv_wide_7",
-                _ => "affine_qmv_wide_8",
-            };
+            let name = kernel_name(plan, spec, (n, k), false)?;
             let pipeline = load_selecting(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
@@ -710,8 +738,8 @@ pub(crate) fn dispatch_matmul(
                 },
             );
         }
-        Plan::Mma { wk, tm } => {
-            let name = mma_kernel_name(wk, tm)?;
+        Plan::Mma { wk, .. } => {
+            let name = kernel_name(plan, spec, (n, k), false)?;
             let pipeline = load_selecting(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
@@ -749,7 +777,6 @@ pub(crate) fn dispatch_matmul(
         }
         Plan::Qmm => {
             // Tile kernel: 32 x 32 output tiles.
-            let aligned_n = n % 32 == 0;
             let tiles = MTLSize {
                 width: ceil_div(n, 32),
                 height: ceil_div(m, 32),
@@ -763,11 +790,7 @@ pub(crate) fn dispatch_matmul(
             let split = splitk_plan(spec, (m, n, k))
                 .filter(|(split, _)| workspace.is_some_and(|ws| ws.length() >= split * m * n * 4));
             if let (Some((split, k_partition)), Some(workspace)) = (split, workspace) {
-                let name = if aligned_n {
-                    "affine_qmm_t_splitk_aligned"
-                } else {
-                    "affine_qmm_t_splitk_unaligned"
-                };
+                let name = kernel_name(plan, spec, (n, k), true)?;
                 let pipeline = load_selecting(name)?;
                 encoder.set_compute_pipeline_state(&pipeline);
                 debug_group!(
@@ -812,11 +835,7 @@ pub(crate) fn dispatch_matmul(
                 let (grid, group) = crate::linear_split(&pipeline, m * n);
                 encoder.dispatch_thread_groups(grid, group);
             } else {
-                let name = if aligned_n {
-                    "affine_qmm_t_aligned"
-                } else {
-                    "affine_qmm_t_unaligned"
-                };
+                let name = kernel_name(plan, spec, (n, k), false)?;
                 let pipeline = load_selecting(name)?;
                 encoder.set_compute_pipeline_state(&pipeline);
                 debug_group!(
