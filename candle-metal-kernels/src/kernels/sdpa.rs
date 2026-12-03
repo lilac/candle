@@ -305,6 +305,57 @@ fn vector_kernel_name(
     }
 }
 
+/// Name of the decode kernel (a threadgroup of `nsg` simdgroups per kv head, the `gqa_factor`
+/// query heads of the group share the K / V loads), if there is one for these parameters.
+fn decode_kernel_name(
+    itype: SdpaDType,
+    head_dim: usize,
+    gqa_factor: usize,
+    nsg: usize,
+) -> Option<&'static str> {
+    macro_rules! pick {
+        ($ty:literal) => {
+            match (head_dim, gqa_factor, nsg) {
+                (64, 1, 8) => concat!("sdpa_decode_", $ty, "_64_g1_nsg8"),
+                (64, 1, 16) => concat!("sdpa_decode_", $ty, "_64_g1_nsg16"),
+                (64, 2, 8) => concat!("sdpa_decode_", $ty, "_64_g2_nsg8"),
+                (64, 2, 16) => concat!("sdpa_decode_", $ty, "_64_g2_nsg16"),
+                (64, 4, 8) => concat!("sdpa_decode_", $ty, "_64_g4_nsg8"),
+                (128, 1, 8) => concat!("sdpa_decode_", $ty, "_128_g1_nsg8"),
+                (128, 1, 16) => concat!("sdpa_decode_", $ty, "_128_g1_nsg16"),
+                (128, 2, 8) => concat!("sdpa_decode_", $ty, "_128_g2_nsg8"),
+                (128, 2, 16) => concat!("sdpa_decode_", $ty, "_128_g2_nsg16"),
+                (128, 4, 8) => concat!("sdpa_decode_", $ty, "_128_g4_nsg8"),
+                _ => return None,
+            }
+        };
+    }
+    Some(match itype {
+        SdpaDType::F16 => pick!("float16_t"),
+        SdpaDType::BF16 => pick!("bfloat16_t"),
+        SdpaDType::F32 => pick!("float"),
+    })
+}
+
+/// Number of simdgroups of the decode kernel for a single query over `n_keys` keys, `None` when
+/// the decode kernel does not handle these parameters (head size, gqa factor).
+fn decode_simdgroups(
+    itype: SdpaDType,
+    n_keys: usize,
+    head_dim: usize,
+    gqa_factor: usize,
+) -> Option<usize> {
+    // The simdgroups of a threadgroup hold G * nsg partial outputs in the 32KB of threadgroup
+    // memory, so the groups of 4 heads only fit 8 simdgroups. With few keys, fewer simdgroups
+    // mean a cheaper merge, with many keys more simdgroups hide more memory latency.
+    let nsg = if gqa_factor >= 4 || n_keys <= 192 {
+        8
+    } else {
+        16
+    };
+    decode_kernel_name(itype, head_dim, gqa_factor, nsg).map(|_| nsg)
+}
+
 /// A `[batch, head, seq, dim]` operand of the vector sdpa kernels. The last dimension has to be
 /// contiguous, the other strides are arbitrary (in elements). Dimensions of size 1 are
 /// broadcast, this is how masks that are shared by the heads / batch rows / queries are expressed.
@@ -493,21 +544,47 @@ pub fn call_sdpa_vector(
             p.q_seq
         )));
     }
-    let name = vector_kernel_name(&SDPA_VECTOR_NAMES, "vector", p.head_dim, itype)?;
     // With softcapping the scale is applied before the tanh.
     if softcapping != 1. {
         params.scale = scale / softcapping;
     }
+    // A single query is the decode case: one threadgroup per kv head.
+    let decode = if p.q_seq == 1 {
+        decode_simdgroups(itype, p.n_keys, p.head_dim, p.gqa_factor)
+    } else {
+        None
+    };
+    let (name, threads, grid_dims) = match decode {
+        Some(nsg) => (
+            decode_kernel_name(itype, p.head_dim, p.gqa_factor, nsg).unwrap(),
+            32 * nsg,
+            MTLSize {
+                width: p.heads / p.gqa_factor,
+                height: p.batch,
+                depth: 1,
+            },
+        ),
+        None => (
+            vector_kernel_name(&SDPA_VECTOR_NAMES, "vector", p.head_dim, itype)?,
+            1024,
+            MTLSize {
+                width: p.heads,
+                height: p.q_seq,
+                depth: p.batch,
+            },
+        ),
+    };
+    // Causality is irrelevant for a single query.
+    let do_causal = do_causal && p.q_seq > 1;
     let pipeline = kernels.load_pipeline_with_constants(
         device,
         Source::Sdpa,
         name,
         vector_constants(mask.is_some(), do_causal),
     )?;
-    const THREADS: usize = 1024;
-    if pipeline.max_total_threads_per_threadgroup() < THREADS {
+    if pipeline.max_total_threads_per_threadgroup() < threads {
         return Err(MetalKernelError::InvalidInput(format!(
-            "sdpa vector: the kernel supports {} threads per threadgroup, {THREADS} are needed",
+            "sdpa vector: the kernel supports {} threads per threadgroup, {threads} are needed",
             pipeline.max_total_threads_per_threadgroup()
         )));
     }
@@ -542,13 +619,8 @@ pub fn call_sdpa_vector(
         set_params!(encoder, (q_buf, k_buf, v_buf, Output::new(output), params));
     }
 
-    let grid_dims = MTLSize {
-        width: p.heads,
-        height: p.q_seq,
-        depth: p.batch,
-    };
     let group_dims = MTLSize {
-        width: THREADS,
+        width: threads,
         height: 1,
         depth: 1,
     };

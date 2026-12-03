@@ -529,6 +529,169 @@ template <typename T, int D>
   }
 }
 
+// Decode attention (one query per head), small / medium KV: a threadgroup per (batch, kv head)
+// with NSG simdgroups. The G query heads that share the KV head are processed together, so every
+// K / V row is loaded once; the keys are distributed over the simdgroups, which are merged once at
+// the end (one barrier). Compared to sdpa_vector (1024 threads per query head) it launches 8 to 32
+// times fewer threads and has a much shorter merge phase, which matters when the KV is short and
+// the kernel is latency bound.
+template <typename T, int D, int G, int NSG, int TK>
+[[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void sdpa_decode(
+    const device T* queries [[buffer(0)]],
+    const device T* keys [[buffer(1)]],
+    const device T* values [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant SdpaVectorParams& params [[buffer(4)]],
+    const device T* mask [[buffer(5), function_constant(sdpa_vector_has_mask)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 tpg [[threadgroups_per_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int BD = 32;
+  constexpr int EPT = D / BD;
+  typedef float U;
+
+  threadgroup U o_sh[G * NSG * D];
+  threadgroup U m_sh[G * NSG];
+  threadgroup U s_sh[G * NSG];
+
+  const int kv_head_idx = tid.x;
+  const int batch_idx = tid.y;
+  const int N = params.N;
+  const int q_head0 = kv_head_idx * G;
+
+  thread U q[G][EPT];
+  thread U o[G][EPT];
+  thread U max_score[G];
+  thread U sum_exp_score[G];
+  for (int g = 0; g < G; g++) {
+    const device T* qp = queries + batch_idx * params.q_strides[0] +
+        (q_head0 + g) * params.q_strides[1] + simd_lid * EPT;
+    for (int i = 0; i < EPT; i++) {
+      q[g][i] = static_cast<U>(params.scale) * qp[i];
+      o[g][i] = 0;
+    }
+    max_score[g] = Limits<U>::finite_min;
+    sum_exp_score[g] = 0;
+  }
+
+  keys += batch_idx * params.k_strides[0] + kv_head_idx * params.k_strides[1] +
+      simd_gid * params.k_strides[2] + simd_lid * EPT;
+  values += batch_idx * params.v_strides[0] + kv_head_idx * params.v_strides[1] +
+      simd_gid * params.v_strides[2] + simd_lid * EPT;
+  if (sdpa_vector_has_mask) {
+    mask += batch_idx * params.m_strides[0] + q_head0 * params.m_strides[1] + simd_gid;
+  }
+
+  const int64_t k_inner = int64_t(NSG) * params.k_strides[2];
+  const int64_t v_inner = int64_t(NSG) * params.v_strides[2];
+
+  for (int i = simd_gid; i < N; i += NSG * TK) {
+    // Which of the TK keys take part, per query head (masked-out keys are not even read)
+    bool use_key[TK];
+    U madd[TK][G];
+    for (int t = 0; t < TK; t++) {
+      bool any = i + t * NSG < N;
+      for (int g = 0; g < G; g++) {
+        madd[t][g] = 0;
+      }
+      if (sdpa_vector_has_mask && any) {
+        any = false;
+        for (int g = 0; g < G; g++) {
+          T m = mask[g * params.m_strides[1] + t * NSG];
+          madd[t][g] = static_cast<U>(m);
+          any = any || (m >= Limits<T>::finite_min);
+        }
+      }
+      use_key[t] = any;
+    }
+
+    T k_reg[TK][EPT];
+    T v_reg[TK][EPT];
+    for (int t = 0; t < TK; t++) {
+      if (use_key[t]) {
+        for (int j = 0; j < EPT; j++) {
+          k_reg[t][j] = keys[t * k_inner + j];
+        }
+      }
+    }
+    for (int t = 0; t < TK; t++) {
+      if (use_key[t]) {
+        for (int j = 0; j < EPT; j++) {
+          v_reg[t][j] = values[t * v_inner + j];
+        }
+      }
+    }
+
+    for (int t = 0; t < TK; t++) {
+      if (use_key[t]) {
+        U score[G];
+        for (int g = 0; g < G; g++) {
+          U sc = 0;
+          for (int j = 0; j < EPT; j++) {
+            sc += q[g][j] * static_cast<U>(k_reg[t][j]);
+          }
+          score[g] = sc;
+        }
+        for (int g = 0; g < G; g++) {
+          score[g] = simd_sum(score[g]);
+        }
+        for (int g = 0; g < G; g++) {
+          U sc = sdpa_vector_softcap(score[g], params.softcapping) + madd[t][g];
+          // A head whose mask removes this key skips it (-inf is below finite_min)
+          if (!sdpa_vector_has_mask || madd[t][g] >= static_cast<U>(Limits<T>::finite_min)) {
+            U new_max = max(max_score[g], sc);
+            U factor = fast::exp(max_score[g] - new_max);
+            U exp_score = fast::exp(sc - new_max);
+            max_score[g] = new_max;
+            sum_exp_score[g] = sum_exp_score[g] * factor + exp_score;
+            for (int j = 0; j < EPT; j++) {
+              o[g][j] = o[g][j] * factor + exp_score * static_cast<U>(v_reg[t][j]);
+            }
+          }
+        }
+      }
+    }
+
+    keys += TK * k_inner;
+    values += TK * v_inner;
+    if (sdpa_vector_has_mask) {
+      mask += TK * NSG;
+    }
+  }
+
+  // Merge the simdgroups
+  for (int g = 0; g < G; g++) {
+    for (int j = 0; j < EPT; j++) {
+      o_sh[(g * NSG + simd_gid) * D + simd_lid * EPT + j] = o[g][j];
+    }
+    if (simd_lid == 0) {
+      m_sh[g * NSG + simd_gid] = max_score[g];
+      s_sh[g * NSG + simd_gid] = sum_exp_score[g];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int tid_in_tg = simd_gid * 32 + simd_lid;
+  for (int e = tid_in_tg; e < G * D; e += NSG * 32) {
+    const int g = e / D;
+    const int d = e - g * D;
+    U gmax = Limits<U>::finite_min;
+    for (int j = 0; j < NSG; j++) {
+      gmax = max(gmax, m_sh[g * NSG + j]);
+    }
+    U total = 0;
+    U acc = 0;
+    for (int j = 0; j < NSG; j++) {
+      U w = fast::exp(m_sh[g * NSG + j] - gmax);
+      total += s_sh[g * NSG + j] * w;
+      acc += o_sh[(g * NSG + j) * D + d] * w;
+    }
+    out[((int64_t(batch_idx) * tpg.x * G + q_head0 + g)) * D + d] =
+        static_cast<T>(total == 0 ? acc : acc / total);
+  }
+}
+
 // Long KV: the keys are split in `blocks` interleaved blocks, one threadgroup per
 // (kv head, batch, block). The threadgroup has one simdgroup per (query head of the group,
 // query), i.e. threads per threadgroup = (32, gqa_factor, qL), so that the simdgroups sharing a
@@ -2498,3 +2661,29 @@ instantiate_attn(bfloat16, bfloat16_t,  8, 8, 512, 1, 1, bool_,    bool)
 instantiate_sdpa_vector_heads(float)
 instantiate_sdpa_vector_heads(bfloat16_t)
 instantiate_sdpa_vector_heads(float16_t)
+
+// SDPA decode instantiations: (gqa factor, simdgroups) pairs, bounded by the 32KB of threadgroup memory
+#define instantiate_sdpa_decode(type, head_dim, g, nsg)        \
+  instantiate_kernel(                                          \
+      "sdpa_decode_" #type "_" #head_dim "_g" #g "_nsg" #nsg,  \
+      sdpa_decode,                                             \
+      type,                                                    \
+      head_dim,                                                \
+      g,                                                       \
+      nsg,                                                     \
+      4)
+
+#define instantiate_sdpa_decode_heads(type, head_dim) \
+  instantiate_sdpa_decode(type, head_dim, 1, 8)       \
+  instantiate_sdpa_decode(type, head_dim, 1, 16)      \
+  instantiate_sdpa_decode(type, head_dim, 2, 8)       \
+  instantiate_sdpa_decode(type, head_dim, 2, 16)      \
+  instantiate_sdpa_decode(type, head_dim, 4, 8)
+
+#define instantiate_sdpa_decode_types(type)    \
+  instantiate_sdpa_decode_heads(type, 64)      \
+  instantiate_sdpa_decode_heads(type, 128)
+
+instantiate_sdpa_decode_types(float)
+instantiate_sdpa_decode_types(bfloat16_t)
+instantiate_sdpa_decode_types(float16_t)

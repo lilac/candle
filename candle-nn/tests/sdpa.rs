@@ -204,6 +204,9 @@ mod metal_sdpa_tests {
         LeftPadFinite,
         /// Dense additive bias, no key is fully masked.
         Bias,
+        /// `[b, h, q, l]` mask with a different valid length for every head (some heads see far
+        /// fewer keys than others): ragged `-inf`.
+        PerHeadRagged,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,6 +304,24 @@ mod metal_sdpa_tests {
         Tensor::from_vec(vs, &shape, dev)
     }
 
+    fn per_head_mask_values(case: &Case) -> Vec<f32> {
+        let (b, h, q, l) = (case.b, case.h, case.q, case.l);
+        let mut m = vec![0f32; b * h * q * l];
+        for bi in 0..b {
+            for hi in 0..h {
+                let len = valid_len(case, bi).saturating_sub((hi % 5) * 7).max(1);
+                for qi in 0..q {
+                    for j in 0..l {
+                        if j >= len + qi {
+                            m[((bi * h + hi) * q + qi) * l + j] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
+        }
+        m
+    }
+
     fn mask_values(case: &Case, state: &mut u64) -> Vec<f32> {
         let (b, q, l) = (case.b, case.q, case.l);
         let mut m = vec![0f32; b * q * l];
@@ -324,6 +345,7 @@ mod metal_sdpa_tests {
                             }
                         }
                         MaskKind::Bias => 0.5 * next_uniform(state),
+                        MaskKind::PerHeadRagged => unreachable!("built by per_head_mask_values"),
                     };
                     m[(bi * q + qi) * l + j] = v;
                 }
@@ -443,6 +465,13 @@ mod metal_sdpa_tests {
         };
         let mask = match case.mask {
             MaskKind::None => None,
+            MaskKind::PerHeadRagged => {
+                let vals = per_head_mask_values(&case);
+                Some(
+                    Tensor::from_vec(vals, (case.b, case.h, case.q, case.l), &device)?
+                        .to_dtype(case.mask_dtype.unwrap_or(dt))?,
+                )
+            }
             _ => {
                 let vals = mask_values(&case, &mut rng);
                 let m = Tensor::from_vec(vals, (case.b, 1, case.q, case.l), &device)?
@@ -557,6 +586,32 @@ mod metal_sdpa_tests {
                         let mut case = Case::chime(1, l, dtype, mask);
                         case.d = d;
                         run_case(case, seed)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_decode_gqa_and_head_sizes() -> Result<()> {
+        // A single query: GQA factors 1, 2, 4 (decode kernel), 8 and 16 (generic vector kernel),
+        // few keys (fewer than the simdgroups) up to just below the 2 pass threshold, every
+        // dtype and mask kind, including a different valid length per head.
+        let mut seed = 1700;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            for d in [64, 128] {
+                for (h, h_kv) in [(8, 8), (16, 8), (16, 4), (16, 2), (16, 1)] {
+                    for l in [1, 5, 31, 190, 193, 1000] {
+                        for mask in [MaskKind::RaggedInf, MaskKind::PerHeadRagged] {
+                            seed += 1;
+                            let mut case = Case::chime(1, l, dtype, mask);
+                            case.d = d;
+                            case.h = h;
+                            case.h_kv = h_kv;
+                            case.b = 2;
+                            run_case(case, seed)?;
+                        }
                     }
                 }
             }
