@@ -1,5 +1,8 @@
 use super::{BlitCommandEncoder, ComputeCommandEncoder, Device, Fence, PrevCeOutputs};
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    rc::{autoreleasepool, Retained},
+    runtime::ProtocolObject,
+};
 use objc2_foundation::NSString;
 use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLDispatchType};
 use std::borrow::Cow;
@@ -20,10 +23,14 @@ impl CommandBuffer {
 
     /// Create a compute command encoder with the provided per-encoder fence and global output map.
     pub fn compute_command_encoder(&self, fence: &Arc<Fence>) -> ComputeCommandEncoder {
-        self.as_ref()
-            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
-            .map(|raw| ComputeCommandEncoder::new(raw, self.raw.clone(), Arc::clone(fence)))
-            .unwrap()
+        // The encoder is returned autoreleased; callers (e.g. a plain Rust thread) usually have no
+        // pool that is ever drained, so scope one here: the `Retained` we keep outlives it.
+        autoreleasepool(|_| {
+            self.as_ref()
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .map(|raw| ComputeCommandEncoder::new(raw, self.raw.clone(), Arc::clone(fence)))
+                .unwrap()
+        })
     }
 
     /// Create a compute command encoder with freshly allocated fence and a standalone output map.
@@ -31,10 +38,12 @@ impl CommandBuffer {
     pub fn compute_command_encoder_no_fence(&self) -> ComputeCommandEncoder {
         let device = Device::new(self.raw.device());
         let fence = Arc::new(Fence::new(&device));
-        self.as_ref()
-            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
-            .map(|raw| ComputeCommandEncoder::new(raw, self.raw.clone(), fence))
-            .unwrap()
+        autoreleasepool(|_| {
+            self.as_ref()
+                .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+                .map(|raw| ComputeCommandEncoder::new(raw, self.raw.clone(), fence))
+                .unwrap()
+        })
     }
 
     pub fn blit_command_encoder(
@@ -42,21 +51,25 @@ impl CommandBuffer {
         fence: &Arc<Fence>,
         prev_ce_outputs: &PrevCeOutputs,
     ) -> BlitCommandEncoder {
-        self.as_ref()
-            .blitCommandEncoder()
-            .map(|raw| {
-                BlitCommandEncoder::new(raw, Arc::clone(fence), Arc::clone(prev_ce_outputs))
-                    .with_command_buffer(self.raw.clone())
-            })
-            .unwrap()
+        autoreleasepool(|_| {
+            self.as_ref()
+                .blitCommandEncoder()
+                .map(|raw| {
+                    BlitCommandEncoder::new(raw, Arc::clone(fence), Arc::clone(prev_ce_outputs))
+                        .with_command_buffer(self.raw.clone())
+                })
+                .unwrap()
+        })
     }
 
     pub fn commit(&self) {
-        self.raw.commit()
+        // Ending the encoders happens here and leaves autoreleased temporaries (C string
+        // containers of the labels, ...) behind in the current pool.
+        autoreleasepool(|_| self.raw.commit())
     }
 
     pub fn enqueue(&self) {
-        self.raw.enqueue()
+        autoreleasepool(|_| self.raw.enqueue())
     }
 
     pub fn set_label(&self, label: &str) {
@@ -78,7 +91,7 @@ impl CommandBuffer {
     }
 
     pub fn wait_until_completed(&self) {
-        self.raw.waitUntilCompleted();
+        autoreleasepool(|_| self.raw.waitUntilCompleted());
     }
 }
 

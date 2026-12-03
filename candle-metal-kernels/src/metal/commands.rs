@@ -4,7 +4,10 @@ use crate::metal::{
 };
 use crate::MetalKernelError;
 use block2::RcBlock;
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    rc::{autoreleasepool, Retained},
+    runtime::ProtocolObject,
+};
 use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -18,9 +21,13 @@ pub type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
 const DEFAULT_CANDLE_METAL_COMPUTE_PER_BUFFER: usize = 50;
 
 fn create_command_buffer(command_queue: &CommandQueue) -> Result<CommandBuffer, MetalKernelError> {
-    command_queue.commandBuffer().map(CommandBuffer::new).ok_or(
-        MetalKernelError::FailedToCreateResource("CommandBuffer".to_string()),
-    )
+    // `commandBuffer` returns an autoreleased object: do not leave it to a pool that may never
+    // be drained (see the note on `Retained` above).
+    autoreleasepool(|_| {
+        command_queue.commandBuffer().map(CommandBuffer::new).ok_or(
+            MetalKernelError::FailedToCreateResource("CommandBuffer".to_string()),
+        )
+    })
 }
 
 /// RAII guard for compute command encoder operations.
