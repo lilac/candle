@@ -60,14 +60,20 @@ fn steady_state_loop_allocates_nothing_new() -> Result<()> {
         step(&x)?;
     }
     let before = metal.allocator_stats();
-    assert!(before.cache_bytes > 0, "idle buffers must survive the readback");
+    assert!(
+        before.cache_bytes > 0,
+        "idle buffers must survive the readback"
+    );
     for _ in 0..50 {
         let out = step(&x)?;
         assert!(out.iter().all(|&v| v == 2.0));
         device.synchronize()?;
     }
     let after = metal.allocator_stats();
-    assert_eq!(after.misses, before.misses, "no new block should be created");
+    assert_eq!(
+        after.misses, before.misses,
+        "no new block should be created"
+    );
     assert_eq!(after.device_allocations, before.device_allocations);
     assert_eq!(after.heap_allocations, before.heap_allocations);
     assert!(after.hits > before.hits + 100);
@@ -288,7 +294,10 @@ fn readback_while_other_threads_submit_work() -> Result<()> {
         // Let the load run for a moment, then stop everybody.
         std::thread::sleep(std::time::Duration::from_millis(1500));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let chains: usize = producer_handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let chains: usize = producer_handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
         let reads: usize = reader_handles.into_iter().map(|h| h.join().unwrap()).sum();
         assert!(chains >= producers * 20 && reads >= readers * 200);
     });
@@ -296,5 +305,229 @@ fn readback_while_other_threads_submit_work() -> Result<()> {
     let stats = metal.allocator_stats();
     assert_eq!(stats.active_buffers, 0);
     assert!(stats.hits > stats.misses, "{stats:?}");
+    Ok(())
+}
+
+/// A small CPU mirror of a few tensor ops, on integer-valued f32 data so that the GPU and CPU
+/// results are exactly equal.
+#[derive(Clone)]
+struct Mat {
+    rows: usize,
+    cols: usize,
+    data: Vec<f32>,
+}
+
+impl Mat {
+    fn random(rng: &mut Xorshift, rows: usize, cols: usize) -> Self {
+        let data = (0..rows * cols)
+            .map(|_| rng.below(61) as f32 - 30.0)
+            .collect();
+        Self { rows, cols, data }
+    }
+
+    /// Entries in -1..=1: products and sums stay exactly representable.
+    fn random_small(rng: &mut Xorshift, rows: usize, cols: usize) -> Self {
+        let data = (0..rows * cols)
+            .map(|_| rng.below(3) as f32 - 1.0)
+            .collect();
+        Self { rows, cols, data }
+    }
+
+    fn upload(&self, device: &Device) -> Result<Tensor> {
+        Tensor::from_vec(self.data.clone(), (self.rows, self.cols), device)
+    }
+}
+
+enum Op {
+    Affine(f32, f32),
+    AddOther(Mat),
+    Transpose,
+    CatRows(Mat),
+    Narrow(usize, usize),
+    IndexSelect(Vec<u32>),
+    HalfRoundTrip,
+    MatmulOther(Mat),
+    Clamp,
+    Relu,
+}
+
+impl Op {
+    fn random(rng: &mut Xorshift, m: &Mat) -> Op {
+        match rng.below(10) {
+            0 => Op::Affine(
+                [1.0, -1.0, 2.0, 0.0][rng.below(4)],
+                rng.below(7) as f32 - 3.0,
+            ),
+            1 => Op::AddOther(Mat::random(rng, m.rows, m.cols)),
+            2 => Op::Transpose,
+            3 => {
+                let rows = 1 + rng.below(20);
+                Op::CatRows(Mat::random(rng, rows, m.cols))
+            }
+            4 => {
+                let start = rng.below(m.rows);
+                Op::Narrow(start, 1 + rng.below(m.rows - start))
+            }
+            5 => Op::IndexSelect(
+                (0..1 + rng.below(40))
+                    .map(|_| rng.below(m.rows) as u32)
+                    .collect(),
+            ),
+            // f16 holds integers exactly up to 2048.
+            6 if m.data.iter().all(|x| x.abs() <= 2048.0) => Op::HalfRoundTrip,
+            7 => {
+                let cols = 1 + rng.below(8);
+                Op::MatmulOther(Mat::random_small(rng, m.cols, cols))
+            }
+            8 => Op::Clamp,
+            _ => Op::Relu,
+        }
+    }
+
+    fn cpu(&self, m: &Mat) -> Mat {
+        let (r, c) = (m.rows, m.cols);
+        match self {
+            Op::Affine(mul, add) => Mat {
+                data: m.data.iter().map(|x| x * mul + add).collect(),
+                ..m.clone()
+            },
+            Op::AddOther(o) => Mat {
+                data: m.data.iter().zip(&o.data).map(|(a, b)| a + b).collect(),
+                ..m.clone()
+            },
+            Op::Transpose => {
+                let mut data = vec![0f32; r * c];
+                for i in 0..r {
+                    for j in 0..c {
+                        data[j * r + i] = m.data[i * c + j];
+                    }
+                }
+                Mat {
+                    rows: c,
+                    cols: r,
+                    data,
+                }
+            }
+            Op::CatRows(o) => Mat {
+                rows: r + o.rows,
+                cols: c,
+                data: m.data.iter().chain(&o.data).copied().collect(),
+            },
+            Op::Narrow(start, len) => Mat {
+                rows: *len,
+                cols: c,
+                data: m.data[start * c..(start + len) * c].to_vec(),
+            },
+            Op::IndexSelect(ids) => Mat {
+                rows: ids.len(),
+                cols: c,
+                data: ids
+                    .iter()
+                    .flat_map(|&i| m.data[i as usize * c..(i as usize + 1) * c].iter().copied())
+                    .collect(),
+            },
+            Op::HalfRoundTrip => m.clone(),
+            Op::MatmulOther(o) => {
+                let mut data = vec![0f32; r * o.cols];
+                for i in 0..r {
+                    for j in 0..o.cols {
+                        data[i * o.cols + j] = (0..c)
+                            .map(|k| m.data[i * c + k] * o.data[k * o.cols + j])
+                            .sum();
+                    }
+                }
+                Mat {
+                    rows: r,
+                    cols: o.cols,
+                    data,
+                }
+            }
+            Op::Clamp => Mat {
+                data: m.data.iter().map(|x| x.clamp(-100.0, 100.0)).collect(),
+                ..m.clone()
+            },
+            Op::Relu => Mat {
+                data: m.data.iter().map(|x| x.max(0.0)).collect(),
+                ..m.clone()
+            },
+        }
+    }
+
+    fn gpu(&self, t: &Tensor, device: &Device) -> Result<Tensor> {
+        match self {
+            Op::Affine(mul, add) => t.affine(*mul as f64, *add as f64),
+            Op::AddOther(o) => t + o.upload(device)?,
+            Op::Transpose => t.t()?.contiguous(),
+            Op::CatRows(o) => Tensor::cat(&[t, &o.upload(device)?], 0),
+            Op::Narrow(start, len) => t.narrow(0, *start, *len)?.contiguous(),
+            Op::IndexSelect(ids) => t.index_select(&Tensor::new(ids.as_slice(), device)?, 0),
+            Op::HalfRoundTrip => t.to_dtype(DType::F16)?.to_dtype(DType::F32),
+            Op::MatmulOther(o) => t.matmul(&o.upload(device)?),
+            Op::Clamp => t.clamp(-100f32, 100f32),
+            Op::Relu => t.relu(),
+        }
+    }
+}
+
+/// Random chains of different kernels (elementwise, copies, gathers, casts, matmul) on random
+/// sizes, from many threads, with intermediates dropped at random: every chain is compared with
+/// its CPU mirror.
+#[test]
+fn concurrent_mixed_ops_keep_data_intact() -> Result<()> {
+    let (device, metal) = metal()?;
+    metal.set_cache_limit(64 << 20);
+    std::thread::scope(|scope| {
+        for thread in 0..8usize {
+            let device = device.clone();
+            let metal = metal.clone();
+            scope.spawn(move || {
+                let mut rng = Xorshift::new(900 + thread as u64);
+                for iter in 0..60usize {
+                    let max_rows = if rng.below(4) == 0 { 1500 } else { 64 };
+                    let max_cols = if rng.below(4) == 0 { 700 } else { 48 };
+                    let rows = 1 + rng.below(max_rows);
+                    let cols = 1 + rng.below(max_cols);
+                    let mut cpu = Mat::random(&mut rng, rows, cols);
+                    let mut gpu = cpu.upload(&device).unwrap();
+                    let steps = 3 + rng.below(6);
+                    for step in 0..steps {
+                        let mut op = Op::random(&mut rng, &cpu);
+                        // Keep the data small enough to stay exact (and the matrices small).
+                        if cpu.rows * cpu.cols > 400_000 && matches!(op, Op::CatRows(_)) {
+                            op = Op::Clamp;
+                        }
+                        gpu = op.gpu(&gpu, &device).unwrap();
+                        cpu = op.cpu(&cpu);
+                        if step % 2 == 1 {
+                            // Values grow with sums: bring them back into a small range.
+                            gpu = gpu.clamp(-1000f32, 1000f32).unwrap();
+                            cpu.data
+                                .iter_mut()
+                                .for_each(|x| *x = x.clamp(-1000.0, 1000.0));
+                        }
+                        if rng.below(5) == 0 {
+                            // An early readback synchronizes with everything queued so far.
+                            let got = gpu.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                            assert_eq!(got, cpu.data, "thread {thread} iter {iter} step {step}");
+                        }
+                    }
+                    assert_eq!(gpu.dims2().unwrap(), (cpu.rows, cpu.cols));
+                    let got = gpu.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    assert_eq!(got, cpu.data, "thread {thread} iter {iter}");
+                    match (iter + thread) % 20 {
+                        7 => {
+                            metal.trim_cache(0);
+                        }
+                        13 => device.synchronize().unwrap(),
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+    device.synchronize()?;
+    let stats = metal.allocator_stats();
+    assert_eq!(stats.active_buffers, 0);
+    assert!(stats.cache_bytes <= stats.cache_limit);
     Ok(())
 }
