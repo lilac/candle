@@ -41,7 +41,7 @@
 //! kernels compiled in the same process): tiles of 64 x 32, 32 x 64 and 64 x 64 for the tile kernel
 //! (1.7 to 20 times slower), a K step of 64 instead of 32 (not faster), an activation tile in `f32`
 //! (5 to 15 % slower); 32 columns per threadgroup for the simdgroup-matrix kernel (10 to 30 %
-//! slower than 8), and 16 (what MLX 0.32.5 uses) for the matrices of a layer (8 to 15 % slower; 5
+//! slower than 8), and 16 (what MLX 0.32.5 uses) for the matrices of a layer (3 to 16 % slower; 4
 //! to 9 % ahead for a vocabulary, where it is used); register-tiled matrix-vector kernels with
 //! several vectors per pass (not faster than `qmv_wide` below 5 rows, slower than the matrix kernel
 //! above); in `affine_qmv1` 2 or 4 rows per simdgroup (up to 6 % and 9 to 33 % slower) and 4 or 8
@@ -335,7 +335,7 @@ pub(crate) fn plan(
 fn plan_for(gpu: (u32, char), spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> Plan {
     let gen = gpu.0;
     let mma_ok = spec.bits >= 2 && k % 128 == 0 && n % 8 == 0;
-    // 16 columns per threadgroup are 5 to 9 % ahead for a vocabulary, 8 for the other matrices.
+    // 16 columns per threadgroup are 4 to 9 % ahead for a vocabulary, 8 for the other matrices.
     let mma = |m: usize| {
         let bn = if n >= 16384 && n % 16 == 0 && m <= 16 {
             16
