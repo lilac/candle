@@ -19,14 +19,43 @@
 //! ```
 //!
 //! and rounding to the output dtype adds `u_out * |y|` (`u_out` = 2^-11 for F16, 2^-8 for BF16).
-//! `mx.quantized_matmul` accumulates in f32 as well, so it must satisfy the same kind of bound,
-//! which the tests also check. Paths that round the dequantized weights to the activation dtype
-//! first (the generic path of devices without a kernel) add `u_w * B` with `u_w` the unit roundoff
-//! of that dtype.
+//! Paths that round the dequantized weights to the activation dtype first (the generic path of
+//! devices without a kernel) add `2 * u_w * B` with `u_w` the unit roundoff of that dtype.
+//!
+//! # Comparing with MLX
+//!
+//! `mx.quantized_matmul` is *not* as accurate as this bound everywhere. It chooses a kernel from the
+//! number of rows, the shape, the dtype, the GPU generation and the MLX build (`dispatch_qmm_t` in
+//! `mlx/backend/metal/quantized.cpp`), and the kernels differ in accuracy. Measured on an Apple M5
+//! Max (MLX 0.32.2 and 0.32.5, with and without NAX), as `|MLX - exact|` relative to the bound above:
+//!
+//! * The vector kernels (`qmv_fast`, `qmv_wide`, the non-NAX `qmv_mma`) accumulate in f32 and are
+//!   within the bound (at most 0.96 of it, apart from the single-row defect below), like the tiny
+//!   matrices (N = 8) of `matmul.safetensors`.
+//! * The matrix kernels (`qmm`, split-K `qmm`, and with NAX units also `qmv_nax`, which replaces `qmv`
+//!   from 4 rows, 6 rows for 8 bits, when K is a multiple of 128, N >= 512 and K >= 1024) round the
+//!   dequantized weights to the activation dtype first, which costs up to `2 * u_w * B`. At the
+//!   production sizes of `matmul_prod.safetensors` MLX 0.32.5 is 2 to 4 times beyond the bound for F16
+//!   (3% of the elements) and 12 to 20 times for BF16 (22%). Without NAX this starts at 17 to 33 rows
+//!   (13 to 33 for MLX 0.32.2), depending on N; with NAX at 4 to 6 rows.
+//! * F32 activations run in reduced precision (TF32) in the NAX kernels unless `MLX_ENABLE_TF32=0`:
+//!   12 to 17 times the bound, only when N is a multiple of 64, from 8 to 33 rows on.
+//! * MLX up to 0.32.2 sums `x` in the activation dtype in its single-row kernel for 2 to 6 bits (MLX's
+//!   own `test_qmv_affine_bias_sum_precision` fails): for one row it is 2 to 14 times beyond the bound
+//!   for F16 and up to 85 times for BF16. MLX 0.32.5 still does the same for 1 bit.
+//! * The row of an MLX result can depend on the number of rows of the call (the kernel changes with M;
+//!   for N, K >= 1024 row 0 of M >= 2 rows differs from the one-row result); `matmul_t` is batch invariant.
+//!
+//! A comparison with MLX therefore needs `allowed_ours + allowed_mlx`, with `allowed_mlx` the bound
+//! for rounded weights (`weight_dtype = Some(dtype)` of `allowed_error`): in all the measurements
+//! (1 to 8 bits, 1 to 40 rows, F16 and BF16, random and real weights) MLX stayed below 5% of it.
+//! `matmul_matches_mlx_production_shapes` is the executable form of this.
 
 use candle::{test_device, DType, Device, IndexOp, Result, Tensor};
 use candle_nn::affine::AffineQTensor;
+use half::{bf16, f16};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 const BITS: [usize; 7] = [1, 2, 3, 4, 5, 6, 8];
 const GROUPS: [usize; 3] = [32, 64, 128];
@@ -535,7 +564,9 @@ fn matmul_matches_mlx_k896(device: &Device) -> Result<()> {
                 let rows: Vec<usize> = (0..host.n).collect();
                 let (exact, budget) = host.matmul(&x_exact, 17, &rows);
                 let shape = (host.k, host.group);
-                // MLX itself must satisfy the bound, which validates the bound.
+                // MLX itself must satisfy the bound, which validates the bound. It does at this size:
+                // N = 8 is far below the 512 at which its matrix kernels start, so these are all
+                // f32 vector kernels (see `matmul_matches_mlx_production_shapes` for larger N).
                 check_close(
                     &format!("{key} mlx vs exact"),
                     &mlx,
@@ -694,6 +725,183 @@ test_device!(
     matmul_mixed_dtypes_match_mlx_cpu,
     matmul_mixed_dtypes_match_mlx_cuda,
     matmul_mixed_dtypes_match_mlx_metal
+);
+
+// ---------------------------------------------------------------------------------------------
+// Goldens: matmul at production sizes
+// ---------------------------------------------------------------------------------------------
+
+// `matmul_prod.safetensors`, mirrored by `PROD_*` in gen_goldens.py.
+const PROD_N: usize = 1024;
+const PROD_K: usize = 1024;
+const PROD_ROWS: usize = 12;
+/// The numbers of rows `mx.quantized_matmul` was called with.
+const PROD_MS: [usize; 5] = [1, 3, 4, 6, 12];
+/// `(dtype name, dtype, bits, group size)`.
+const PROD_CONFIGS: [(&str, DType, usize, usize); 3] = [
+    ("f16", DType::F16, 4, 64),
+    ("bf16", DType::BF16, 4, 64),
+    ("f16", DType::F16, 8, 64),
+];
+const PROD_WEIGHT_SEED: u64 = 0x5EED_0001;
+
+/// The f32 weights MLX was given: `splitmix_normals` / `prod_weights` of gen_goldens.py.
+fn prod_weights() -> &'static [f32] {
+    static WEIGHTS: OnceLock<Vec<f32>> = OnceLock::new();
+    WEIGHTS.get_or_init(|| {
+        let mut rng = Rng(PROD_WEIGHT_SEED);
+        let mut w = Vec::with_capacity(PROD_N * PROD_K);
+        for r in 0..PROD_N {
+            let sigma = 0.02 * (1 + r % 5) as f64;
+            w.extend((0..PROD_K).map(|_| (rng.normal() * sigma) as f32));
+        }
+        w
+    })
+}
+
+/// `sum_i (i + 1) * byte_i`, the checksum of gen_goldens.py (`position_checksum`).
+fn position_checksum(bytes: impl Iterator<Item = u8>) -> i64 {
+    bytes.zip(1u64..).map(|(b, i)| b as u64 * i).sum::<u64>() as i64
+}
+
+/// Checksums of the packed values, scales and biases of `q`.
+fn quantized_checksums(q: &AffineQTensor) -> Result<[i64; 3]> {
+    let bits16 = |t: &Tensor| -> Result<Vec<u8>> {
+        let t = t.to_device(&Device::Cpu)?.flatten_all()?;
+        let words: Vec<u16> = match t.dtype() {
+            DType::F16 => t.to_vec1::<f16>()?.iter().map(|v| v.to_bits()).collect(),
+            DType::BF16 => t.to_vec1::<bf16>()?.iter().map(|v| v.to_bits()).collect(),
+            dtype => panic!("unexpected scale dtype {dtype:?}"),
+        };
+        Ok(words.iter().flat_map(|v| v.to_le_bytes()).collect())
+    };
+    let words = to_u32(&q.weight().to_device(&Device::Cpu)?)?;
+    Ok([
+        position_checksum(words.iter().flat_map(|v| v.to_le_bytes())),
+        position_checksum(bits16(q.scales())?.into_iter()),
+        position_checksum(bits16(q.biases())?.into_iter()),
+    ])
+}
+
+/// `(largest |got - want| / allowed, fraction of the elements beyond `allowed`)`, `allowed` being
+/// [`allowed_error`].
+fn error_profile(
+    got: &[f64],
+    want: &[f64],
+    budget: &[f64],
+    shape: (usize, usize),
+    out_dtype: DType,
+    weight_dtype: Option<DType>,
+) -> (f64, f64) {
+    let (mut worst, mut outside) = (0f64, 0usize);
+    for i in 0..got.len() {
+        let allowed = allowed_error(want[i], budget[i], shape, out_dtype, weight_dtype);
+        let ratio = (got[i] - want[i]).abs() / allowed;
+        worst = worst.max(ratio);
+        outside += (ratio > 1.0) as usize;
+    }
+    (worst, outside as f64 / got.len() as f64)
+}
+
+/// The matrices of the tests above are tiny (N = 8), where MLX runs its vector kernels, which
+/// accumulate in f32 and satisfy the bound of the module documentation. At production sizes (N = K
+/// = 1024, 4 to 12 rows) MLX switches to matrix-multiply kernels that round the dequantized
+/// weights to the activation dtype first, and then its own error is several times that bound
+/// (and for bf16 more than ten times, see "Comparing with MLX" at the top of this file). Hence:
+///
+/// * `matmul_t` must be within the bound of the exact product (this is the guarantee of the module),
+/// * a single row, which MLX computes with its vector kernel, must also be within the bound for
+///   MLX (this validates the bound at this size; the fixture must come from an MLX that sums `x` in
+///   f32 in that kernel, i.e. not 0.32.2 or older),
+/// * MLX must be within the bound for weights rounded to the activation dtype for every number of
+///   rows (this is the allowance that comparisons with MLX have to use), and
+/// * the two results must agree to within the sum of their allowances.
+///
+/// The weights are rebuilt here, not stored: the checksum proves they are the ones MLX received.
+fn matmul_matches_mlx_production_shapes(device: &Device) -> Result<()> {
+    let fx = fixture("matmul_prod")?;
+    for (dname, dtype, bits, group) in PROD_CONFIGS {
+        let key = format!("{dname}.b{bits}.g{group}");
+        let w = Tensor::from_slice(prod_weights(), (PROD_N, PROD_K), &Device::Cpu)?
+            .to_dtype(dtype)?
+            .to_device(device)?;
+        let q = AffineQTensor::quantize(&w, bits, group)?;
+        let want_sums: Vec<i64> = get(&fx, &format!("{key}.chk")).to_vec1()?;
+        assert_eq!(
+            quantized_checksums(&q)?[..],
+            want_sums[..],
+            "{key}: the quantized weights are not the ones the fixture was generated from \
+             (the weight generator of gen_goldens.py and of this file must be identical)"
+        );
+        let x = get(&fx, &format!("x.{dname}"));
+        assert_eq!(x.dims(), &[PROD_ROWS, PROD_K]);
+        let host = HostQ::from_q(&q)?;
+        let all_rows: Vec<usize> = (0..PROD_N).collect();
+        let (exact, budget) = host.matmul(&to_f64(&x)?, PROD_ROWS, &all_rows);
+        let shape = (PROD_K, group);
+        let wr = weight_rounding(device, dtype);
+        let mut worst_ours = Worst::default();
+        let mut summary = Vec::new();
+        for m in PROD_MS {
+            let what = format!("{key} m={m}");
+            let n = m * PROD_N;
+            let (exact, budget) = (&exact[..n], &budget[..n]);
+            let mlx = to_f64(&get(&fx, &format!("{key}.m{m}.y")))?;
+            assert_eq!(mlx.len(), n);
+            let y = q.matmul_t(&on(&x.narrow(0, 0, m)?, device)?)?;
+            assert_eq!((y.dims(), y.dtype()), (&[m, PROD_N][..], dtype), "{what}");
+            let ours = to_f64(&y.to_device(&Device::Cpu)?)?;
+            check_close(
+                &format!("{what} ours vs exact"),
+                &ours,
+                exact,
+                budget,
+                shape,
+                dtype,
+                wr,
+                &mut worst_ours,
+            );
+            // MLX against the exact product: with the f32 bound and with the rounded weights.
+            let (mlx_tight, mlx_outside) = error_profile(&mlx, exact, budget, shape, dtype, None);
+            let (mlx_wr, _) = error_profile(&mlx, exact, budget, shape, dtype, Some(dtype));
+            assert!(
+                mlx_wr <= 1.0,
+                "{what}: MLX is {mlx_wr:.3}x beyond the bound for weights rounded to {dtype:?}"
+            );
+            assert!(
+                m > 1 || mlx_tight <= 1.0,
+                "{what}: the single-row MLX kernel is {mlx_tight:.2}x beyond the f32 bound; this MLX build \
+                 is not an f32-accurate oracle for one row (MLX <= 0.32.2 sums x in the activation dtype)"
+            );
+            for i in 0..n {
+                let tol = allowed_error(exact[i], budget[i], shape, dtype, wr)
+                    + allowed_error(exact[i], budget[i], shape, dtype, Some(dtype));
+                assert!(
+                    (ours[i] - mlx[i]).abs() <= tol,
+                    "{what}: element {i}: ours {:e} vs mlx {:e} (tolerance {tol:e})",
+                    ours[i],
+                    mlx[i]
+                );
+            }
+            summary.push(format!(
+                "m={m}: {mlx_tight:.2} ({:.1}% out, {mlx_wr:.3} of rounded-weights bound)",
+                100.0 * mlx_outside
+            ));
+        }
+        eprintln!(
+            "[affine] production goldens {key} on {:?}: ours / allowed <= {:.2}; mlx / f32 bound: {}",
+            device.location(),
+            worst_ours.0,
+            summary.join(", ")
+        );
+    }
+    Ok(())
+}
+test_device!(
+    matmul_matches_mlx_production_shapes,
+    matmul_matches_mlx_production_shapes_cpu,
+    matmul_matches_mlx_production_shapes_cuda,
+    matmul_matches_mlx_production_shapes_metal
 );
 
 // ---------------------------------------------------------------------------------------------

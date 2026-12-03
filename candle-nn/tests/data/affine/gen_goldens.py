@@ -8,6 +8,11 @@ The fixtures are the ground truth for the MLX-affine quantization module (`candl
 * ``dequant.safetensors`` - ``mx.dequantize`` outputs for every (scale dtype, output dtype) pair.
 * ``matmul.safetensors``  - ``mx.quantized_matmul(transpose=True)`` outputs, plus the tensors needed
   to recompute an f64 reference.
+* ``matmul_prod.safetensors`` - ``mx.quantized_matmul`` at production sizes (N = K = 1024, up to 12
+  rows). Which MLX kernel runs depends on the shape, the number of rows, the GPU generation and the MLX
+  build, and the matrix kernels are less accurate than the vector kernels, so the tiny matrices of
+  ``matmul.safetensors`` do not show what MLX does in a real model. The weights are not stored: both this
+  script and the Rust tests derive them from the same SplitMix64 stream (see ``splitmix_normals``).
 
 All values are produced by the default MLX device, the Apple GPU: the CPU backend of MLX rounds
 quantization ties to even and dequantizes with an unfused multiply-add, i.e. it is a *different*
@@ -27,6 +32,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DTYPES = {"f16": mx.float16, "bf16": mx.bfloat16, "f32": mx.float32}
 BITS = [1, 2, 3, 4, 5, 6, 8]
 GROUPS = [32, 64, 128]
+
+# Production-size fixture (matmul_prod.safetensors), mirrored by PROD_* in tests/affine_tests.rs.
+PROD_N, PROD_K, PROD_ROWS = 1024, 1024, 12
+PROD_MS = [1, 3, 4, 6, 12]  # numbers of rows MLX is called with
+PROD_CONFIGS = [("f16", 4, 64), ("bf16", 4, 64), ("f16", 8, 64)]  # (dtype, bits, group)
+PROD_WEIGHT_SEED, PROD_X_SEED = 0x5EED0001, 0x5EED0002
 
 if mx.default_device() != mx.gpu:
     sys.exit("these fixtures must be generated on the MLX GPU backend (see the module docstring)")
@@ -96,6 +107,47 @@ def save(name, tensors, metadata):
     return size
 
 
+# ---- deterministic data shared with the Rust tests ----------------------------------------------
+# `Rng` of tests/affine_tests.rs is SplitMix64, and `Rng::normal` sums 12 uniforms of 53 bits and
+# subtracts 6. This is the same stream, vectorized: draw number `i` (1-based) of `Rng(seed)` is the
+# SplitMix64 finalizer applied to `seed + i * GAMMA` (modulo 2^64).
+GAMMA, MIX1, MIX2 = 0x9E3779B97F4A7C15, 0xBF58476D1CE4E5B9, 0x94D049BB133111EB
+
+
+def splitmix_normals(seed, count, first=0):
+    """Values `first .. first + count` of the sequence of `Rng(seed).normal()` (float64)."""
+    u64 = np.uint64
+    i = np.arange(12 * first + 1, 12 * (first + count) + 1, dtype=np.uint64)
+    z = u64(seed) + i * u64(GAMMA)  # arrays wrap modulo 2^64
+    z = (z ^ (z >> u64(30))) * u64(MIX1)
+    z = (z ^ (z >> u64(27))) * u64(MIX2)
+    z = z ^ (z >> u64(31))
+    u = ((z >> u64(11)).astype(np.float64) / float(1 << 53)).reshape(count, 12)
+    acc = u[:, 0].copy()
+    for j in range(1, 12):  # the order of the additions matters for the last bit
+        acc = acc + u[:, j]
+    return acc - 6.0
+
+
+def prod_weights(n, k, seed):
+    """The `[n, k]` f32 weights of the production fixtures: Gaussian rows of five different scales."""
+    rows = []
+    for r0 in range(0, n, 128):  # in chunks, to keep the temporary arrays small
+        r1 = min(r0 + 128, n)
+        normals = splitmix_normals(seed, (r1 - r0) * k, first=r0 * k).reshape(r1 - r0, k)
+        sigma = 0.02 * (1 + np.arange(r0, r1) % 5)
+        rows.append((normals * sigma[:, None]).astype(np.float32))
+    return np.concatenate(rows)
+
+
+def position_checksum(a):
+    """`sum_i (i + 1) * byte_i` over the raw little-endian bytes of `a` (a stored array of any dtype)."""
+    if a.dtype != mx.uint32:
+        a = mx.view(a, mx.uint16)  # f16 / bf16 scales and biases: compare bit patterns
+    raw = np.frombuffer(np.array(a).tobytes(), dtype=np.uint8).astype(np.uint64)
+    return int((raw * np.arange(1, raw.size + 1, dtype=np.uint64)).sum(dtype=np.uint64))
+
+
 def main():
     meta = {"generator": "gen_goldens.py", "mlx": mx.__version__, "device": "gpu"}
     total = 0
@@ -163,6 +215,9 @@ def main():
         for dtype, bits, group in combos:
             _, q, s, b = quantize(w, dtype, bits, group)
             xm = mx.array(x).astype(DTYPES[dtype])
+            # All the rows of x in one call (17 rows for k896, 3 otherwise), so MLX never runs its
+            # single-row kernel here: that one sums x in the activation dtype for 1 bit (and for 2 to 6
+            # bits up to MLX 0.32.2) and is not an f32-accurate oracle. Single rows: matmul_prod.
             y = mx.quantized_matmul(xm, q, s, b, transpose=True, group_size=group, bits=bits)
             mx.eval(y)
             assert y.dtype == DTYPES[dtype]
@@ -178,6 +233,33 @@ def main():
                 key = f"{name}.mixed.f32x_f16s.b{bits}.g64"
                 tensors[key + ".w"], tensors[key + ".s"], tensors[key + ".b"], tensors[key + ".y"] = q, s, b, y
     total += save("matmul.safetensors", tensors, meta)
+
+    # ---- quantized matmul at production sizes -----------------------------------------------
+    # N = K = 1024 is the shape of the key / value projections of a 1024-wide Qwen3 layer and big
+    # enough for MLX's matrix-multiply kernels (N, K >= 512 and N * K >= 2^20, K a multiple of 128;
+    # NAX kernels from K >= 1024) to take over from its vector kernels as soon as there are 4 to 6
+    # rows. 12 rows is a typical beam width. Stored: the activations, MLX's outputs
+    # for the first M rows (separate calls: MLX does not give the same row for every M) and a checksum
+    # of the quantized tensors, which proves that the Rust tests rebuild the very same weights.
+    n, k, rows = PROD_N, PROD_K, PROD_ROWS
+    w = prod_weights(n, k, PROD_WEIGHT_SEED)
+    x = (splitmix_normals(PROD_X_SEED, rows * k).reshape(rows, k) * (0.5 + 0.25 * (np.arange(rows) % 4))[:, None]).astype(np.float32)
+    tensors = {}
+    for dtype in ("f16", "bf16"):
+        tensors[f"x.{dtype}"] = mx.array(x).astype(DTYPES[dtype])
+    for dtype, bits, group in PROD_CONFIGS:
+        _, q, s, b = quantize(w, dtype, bits, group)
+        key = cfg(dtype, bits, group)
+        tensors[key + ".chk"] = mx.array([position_checksum(t) for t in (q, s, b)], dtype=mx.int64)
+        for m in PROD_MS:
+            y = mx.quantized_matmul(tensors[f"x.{dtype}"][:m], q, s, b, transpose=True, group_size=group, bits=bits)
+            mx.eval(y)
+            assert y.dtype == DTYPES[dtype] and y.shape == (m, n)
+            tensors[f"{key}.m{m}.y"] = y
+    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    prod_meta = dict(meta, gpu_arch=str(info.get("architecture", "unknown")),
+                     nax=str(getattr(mx.metal, "is_nax_available", lambda: "unknown")()))
+    total += save("matmul_prod.safetensors", tensors, prod_meta)
     print(f"total: {total / 1024:.0f} KiB")
     assert total < 2 * 1024 * 1024, "fixtures must stay below 2 MB"
 
