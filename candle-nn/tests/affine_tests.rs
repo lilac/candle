@@ -1225,6 +1225,53 @@ fn large_shapes_match_the_reference() -> Result<()> {
     Ok(())
 }
 
+/// Thousands of activation rows (prefill of a long prompt, audio frames) in one call.
+#[test]
+fn thousands_of_rows_match_the_reference() -> Result<()> {
+    let device = Device::Cpu;
+    let mut rng = Rng(78);
+    let mut worst = Worst::default();
+    for (bits, group, n, k, m) in [
+        (4usize, 64usize, 96usize, 512usize, 2049usize),
+        (3, 32, 40, 384, 3000),
+        (8, 128, 7, 896, 4100),
+    ] {
+        let w = Tensor::from_vec(random_matrix(&mut rng, n, k), (n, k), &device)?
+            .to_dtype(DType::F16)?;
+        let q = AffineQTensor::quantize(&w, bits, group)?;
+        let host = HostQ::from_q(&q)?;
+        let rows = sampled_rows(&mut rng, n, 4);
+        for xdtype in [DType::F16, DType::F32] {
+            let x = random_tensor(&mut rng, &[m, k], xdtype, &device)?;
+            let y = q.matmul_t(&x)?;
+            assert_eq!(y.dims(), &[m, n]);
+            let (exact, budget) = host.matmul(&to_f64(&x)?, m, &rows);
+            let all = to_f64(&y)?;
+            let got: Vec<f64> = (0..m)
+                .flat_map(|mi| rows.iter().map(move |&r| (mi, r)))
+                .map(|(mi, r)| all[mi * n + r])
+                .collect();
+            check_close(
+                &format!("{bits}b g{group} n={n} k={k} m={m} {xdtype:?}"),
+                &got,
+                &exact,
+                &budget,
+                (k, group),
+                xdtype,
+                None,
+                &mut worst,
+            );
+            // The same product in a rank-3 shape.
+            let y3 = q.matmul_t(
+                &x.narrow(0, 0, m - m % 3)?
+                    .reshape((3, (m - m % 3) / 3, k))?,
+            )?;
+            assert_eq!(to_bits_f32(&y3)?[..], to_bits_f32(&y)?[..y3.elem_count()]);
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Quantization quality and robustness
 // ---------------------------------------------------------------------------------------------
@@ -1656,6 +1703,13 @@ fn clones_and_debug() -> Result<()> {
     );
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<AffineQTensor>();
+    // It is a bias-free linear layer.
+    let x = random_tensor(&mut rng, &[3, 128], DType::F32, &dev)?;
+    assert_bits_eq(
+        "Module::forward",
+        &candle::Module::forward(&q, &x)?,
+        &q.matmul_t(&x)?,
+    )?;
     Ok(())
 }
 

@@ -7,6 +7,9 @@
 //! with a fixed summation order, so results do not depend on the number of threads and an output
 //! row is bit-identical whatever the batch size `m` it was computed with.
 //!
+//! This file holds the portable kernel, which is the reference implementation, the tiling over the
+//! output and the dispatch to the SIMD kernels of `qmm_neon.rs` and `qmm_avx2.rs`.
+//!
 //! Parts of the design (factored dot product, group-wise processing) follow the MLX CPU and Metal
 //! quantized kernels (MIT License, Copyright (c) 2023-2026 Apple Inc.).
 
@@ -21,7 +24,7 @@ use std::sync::OnceLock;
 pub(crate) enum Kernel {
     /// Portable Rust, vectorized by the compiler where it can. The reference implementation.
     Portable,
-    /// Hand-written SIMD (NEON on aarch64).
+    /// Hand-written SIMD: NEON on aarch64 (`qmm_neon.rs`), AVX2 + FMA on x86_64 (`qmm_avx2.rs`).
     Simd,
 }
 

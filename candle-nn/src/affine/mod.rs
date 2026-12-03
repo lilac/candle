@@ -122,6 +122,14 @@ pub struct AffineQTensor {
     dense: Arc<generic::DenseCache>,
 }
 
+/// A quantized matrix is a bias-free linear layer: `forward(x)` is `x @ W^T`, see
+/// [`AffineQTensor::matmul_t`].
+impl candle::Module for AffineQTensor {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.matmul_t(x)
+    }
+}
+
 impl std::fmt::Debug for AffineQTensor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AffineQTensor")
