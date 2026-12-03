@@ -1124,11 +1124,18 @@ fn rope_rows_check(xs: &Tensor, pos: &Tensor, cos: &Tensor, sin: &Tensor) -> Res
 /// This is `rope(xs, cos.index_select(pos[:, None] + arange(seq)), ...)` in a single dispatch: no
 /// per row gather of the tables, and `pos` can stay on the device (e.g. ragged beams, whose
 /// lengths differ). A token whose position is outside `[0, max_pos)` is filled with NaNs (the
-/// positions are not read back to the host to check them).
+/// positions are not read back to the host to check them). An empty `xs` (no tokens, heads or
+/// batch rows) is returned as it is.
 ///
 /// On devices that have no fused kernel this falls back to [`rope_rows_slow`].
 pub fn rope_rows(xs: &Tensor, pos: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     rope_rows_check(xs, pos, cos, sin)?;
+    if xs.elem_count() == 0 {
+        // Nothing to rotate (no tokens, heads or batch rows). The implementations do not have to
+        // handle it: the CPU one splits the tensor in chunks of `seq * head_dim` elements, which
+        // panics for 0.
+        return Ok(xs.clone());
+    }
     match xs.device() {
         candle::Device::Cpu | candle::Device::Metal(_) => {}
         _ => return rope_rows_slow(xs, pos, cos, sin),

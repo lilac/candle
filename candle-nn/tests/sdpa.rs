@@ -266,6 +266,14 @@ mod metal_sdpa_tests {
         /// rounds the scaled q (and the probabilities) to the input dtype, the vector kernels
         /// accumulate in f32 and only round the result.
         tol_scale: f32,
+        /// What fills every element of the K / V buffers that is not a key of the case (see
+        /// [`make_kv`]). NaN by default: no kernel may read it.
+        poison: f32,
+        /// q is `[b, h, d, q]` transposed to `[b, h, q, d]` (the last dimension has the stride
+        /// `q`, not 1).
+        q_strided: bool,
+        /// Run the reference on the CPU instead of the device of the inputs.
+        cpu_reference: bool,
     }
 
     impl Case {
@@ -289,6 +297,9 @@ mod metal_sdpa_tests {
                 causal: false,
                 softcap: 1.0,
                 tol_scale: if q > 1 { 2.5 } else { 1.0 },
+                poison: f32::NAN,
+                q_strided: false,
+                cpu_reference: false,
             }
         }
     }
@@ -405,8 +416,8 @@ mod metal_sdpa_tests {
     }
 
     /// `softmax(q k^T * scale (+ softcap) + mask) v` with plain tensor ops in F32 on the device
-    /// of the inputs (no fused kernel involved): the KV heads are expanded for GQA, the
-    /// (broadcast) additive mask is added to the scores.
+    /// of the inputs (no fused kernel involved): the `h / h_kv` query heads of a kv head are
+    /// stacked along the queries for GQA, the (broadcast) additive mask is added to the scores.
     fn reference_sdpa(
         case: &Case,
         q: &Tensor,
@@ -417,22 +428,18 @@ mod metal_sdpa_tests {
     ) -> Result<Tensor> {
         let (b, h, h_kv) = (case.b, case.h, case.h_kv);
         let rep = h / h_kv;
-        let expand = |t: &Tensor| -> Result<Tensor> {
-            let (_, _, l, d) = t.dims4()?;
-            t.to_dtype(DType::F32)?
-                .unsqueeze(2)?
-                .expand((b, h_kv, rep, l, d))?
-                .contiguous()?
-                .reshape((b, h, l, d))
-        };
-        let q = q.to_dtype(DType::F32)?;
-        let (k, v) = (expand(k)?, expand(v)?);
-        let mut att = (q.matmul(&k.t()?.contiguous()?)? * scale)?;
+        let (qn, d) = (q.dim(2)?, q.dim(3)?);
+        let ln = k.dim(2)?;
+        let q = q.to_dtype(DType::F32)?.reshape((b, h_kv, rep * qn, d))?;
+        let (k, v) = (
+            k.to_dtype(DType::F32)?,
+            v.to_dtype(DType::F32)?.contiguous()?,
+        );
+        let mut att = (q.matmul(&k.t()?.contiguous()?)? * scale)?.reshape((b, h, qn, ln))?;
         if case.softcap != 1.0 {
             let cap = case.softcap as f64;
             att = (att.affine(1.0 / cap, 0.0)?.tanh()? * cap)?;
         }
-        let (_, _, qn, ln) = att.dims4()?;
         if let Some(m) = mask {
             att = att.broadcast_add(&m.to_dtype(DType::F32)?)?;
         }
@@ -446,7 +453,7 @@ mod metal_sdpa_tests {
                     }
                 }
             }
-            att = att.broadcast_add(&Tensor::from_vec(c, (qn, ln), q.device())?)?;
+            att = att.broadcast_add(&Tensor::from_vec(c, (qn, ln), att.device())?)?;
         }
         // Softmax over the keys. The plain softmax of a row of `-inf` is NaN, the reference (like
         // the fused kernels) gives a zero output to a query whose keys are all masked.
@@ -457,7 +464,10 @@ mod metal_sdpa_tests {
         let exp = att.broadcast_sub(&max)?.exp()?;
         let sum = exp.sum_keepdim(D::Minus1)?;
         let sum = sum.eq(0f32)?.where_cond(&sum.ones_like()?, &sum)?;
-        exp.broadcast_div(&sum)?.matmul(&v)
+        exp.broadcast_div(&sum)?
+            .reshape((b, h_kv, rep * qn, ln))?
+            .matmul(&v)?
+            .reshape((b, h, qn, d))
     }
 
     /// (max abs difference, max abs value of `b`)
@@ -480,53 +490,107 @@ mod metal_sdpa_tests {
         1e-6 + case.tol_scale * rel * max_ref
     }
 
+    /// Rows after the end of the K / V buffers that hold the poison too. The tiled kernel used to
+    /// read up to 32 rows (two blocks of 16 or one of 32) past the last key.
+    const KV_TAIL_ROWS: usize = 64;
+
+    /// K or V of `case`: a `[b, h_kv, l, d]` view of a buffer in which everything that is not
+    /// one of its `l` keys holds `case.poison`: the spare rows of the cache after the keys, the
+    /// kv heads that `CacheHeadSlice` slices away and [`KV_TAIL_ROWS`] rows after the end of the
+    /// buffer. No kernel may read these. A kernel gives the keys it does not want a probability
+    /// of 0, but `0 * NaN` is NaN: a read of such a V row shows in the output, whatever the
+    /// allocator hands out. (What the memory after a buffer holds depends on the allocator and
+    /// on what ran before, so without the poison such a read gave NaN only sometimes.)
+    fn make_kv(case: &Case, rng: &mut u64, device: &Device) -> Result<Tensor> {
+        let (b, h_kv, l, d) = (case.b, case.h_kv, case.l, case.d);
+        let (heads, first_head, rows) = match case.kv_layout {
+            KvLayout::Cache => (h_kv, 0, case.l_max.max(l)),
+            KvLayout::CacheHeadSlice => (h_kv + 3, 1, case.l_max.max(l)),
+            KvLayout::Transposed => (h_kv, 0, l),
+        };
+        let total = b * heads * rows * d;
+        let mut vals = vec![case.poison; total + KV_TAIL_ROWS * d];
+        for bi in 0..b {
+            for hi in 0..h_kv {
+                for j in 0..l {
+                    let at = match case.kv_layout {
+                        KvLayout::Cache | KvLayout::CacheHeadSlice => {
+                            ((bi * heads + first_head + hi) * rows + j) * d
+                        }
+                        KvLayout::Transposed => ((bi * l + j) * h_kv + hi) * d,
+                    };
+                    for x in &mut vals[at..at + d] {
+                        *x = next_uniform(rng);
+                    }
+                }
+            }
+        }
+        let t = Tensor::from_vec(vals, total + KV_TAIL_ROWS * d, device)?
+            .to_dtype(case.dtype)?
+            .narrow(0, 0, total)?;
+        match case.kv_layout {
+            KvLayout::Cache => t.reshape((b, heads, rows, d))?.narrow(2, 0, l),
+            KvLayout::CacheHeadSlice => t
+                .reshape((b, heads, rows, d))?
+                .narrow(1, first_head, h_kv)?
+                .narrow(2, 0, l),
+            KvLayout::Transposed => t.reshape((b, l, h_kv, d))?.transpose(1, 2),
+        }
+    }
+
     fn run_case(case: Case, seed: u64) -> Result<()> {
-        let device = Device::new_metal(0)?;
+        run_case_on(&Device::new_metal(0)?, case, seed)
+    }
+
+    /// [`run_case`] on a given device: a device compiles every kernel (library) it uses again,
+    /// the grids of many cases share one.
+    fn run_case_on(device: &Device, case: Case, seed: u64) -> Result<()> {
+        run_case_variants_on(device, case, seed, &[case.l_max])
+    }
+
+    /// [`run_case_on`] for several capacities `l_max` of the K / V cache: the keys and the
+    /// reference are the same, only the spare rows after them differ.
+    fn run_case_variants_on(
+        device: &Device,
+        case: Case,
+        seed: u64,
+        l_max_variants: &[usize],
+    ) -> Result<()> {
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let scale = (case.d as f64).sqrt().recip();
         let dt = case.dtype;
         let q = if case.q_transposed {
-            fast_rand(&mut rng, (case.b, case.q, case.h, case.d), &device)?
+            fast_rand(&mut rng, (case.b, case.q, case.h, case.d), device)?
                 .to_dtype(dt)?
                 .transpose(1, 2)?
+        } else if case.q_strided {
+            fast_rand(&mut rng, (case.b, case.h, case.d, case.q), device)?
+                .to_dtype(dt)?
+                .transpose(2, 3)?
         } else {
-            fast_rand(&mut rng, (case.b, case.h, case.q, case.d), &device)?.to_dtype(dt)?
+            fast_rand(&mut rng, (case.b, case.h, case.q, case.d), device)?.to_dtype(dt)?
         };
-        let (k, v) = match case.kv_layout {
-            KvLayout::Cache => {
-                let shape = (case.b, case.h_kv, case.l_max, case.d);
-                let k = fast_rand(&mut rng, shape, &device)?.to_dtype(dt)?;
-                let v = fast_rand(&mut rng, shape, &device)?.to_dtype(dt)?;
-                (k.narrow(2, 0, case.l)?, v.narrow(2, 0, case.l)?)
-            }
-            KvLayout::CacheHeadSlice => {
-                let shape = (case.b, case.h_kv + 3, case.l_max, case.d);
-                let k = fast_rand(&mut rng, shape, &device)?.to_dtype(dt)?;
-                let v = fast_rand(&mut rng, shape, &device)?.to_dtype(dt)?;
-                (
-                    k.narrow(1, 1, case.h_kv)?.narrow(2, 0, case.l)?,
-                    v.narrow(1, 1, case.h_kv)?.narrow(2, 0, case.l)?,
-                )
-            }
-            KvLayout::Transposed => {
-                let shape = (case.b, case.l, case.h_kv, case.d);
-                let k = fast_rand(&mut rng, shape, &device)?.to_dtype(dt)?;
-                let v = fast_rand(&mut rng, shape, &device)?.to_dtype(dt)?;
-                (k.transpose(1, 2)?, v.transpose(1, 2)?)
-            }
-        };
+        let kv_rng = rng;
+        let mut variants = vec![];
+        for &l_max in l_max_variants {
+            let case = Case { l_max, ..case };
+            rng = kv_rng;
+            let k = make_kv(&case, &mut rng, device)?;
+            let v = make_kv(&case, &mut rng, device)?;
+            variants.push((case, k, v));
+        }
         let mask = match case.mask {
             MaskKind::None => None,
             MaskKind::PerHeadRagged => {
                 let vals = per_head_mask_values(&case);
                 Some(
-                    Tensor::from_vec(vals, (case.b, case.h, case.q, case.l), &device)?
+                    Tensor::from_vec(vals, (case.b, case.h, case.q, case.l), device)?
                         .to_dtype(case.mask_dtype.unwrap_or(dt))?,
                 )
             }
             _ => {
                 let vals = mask_values(&case, &mut rng);
-                let m = Tensor::from_vec(vals, (case.b, 1, case.q, case.l), &device)?
+                let m = Tensor::from_vec(vals, (case.b, 1, case.q, case.l), device)?
                     .to_dtype(case.mask_dtype.unwrap_or(dt))?;
                 let m = match case.mask_broadcast {
                     MaskBroadcast::No => m,
@@ -541,10 +605,10 @@ mod metal_sdpa_tests {
                     m
                 };
                 Some(if case.mask_view {
-                    // Embed the mask in a bigger tensor filled with garbage (finite values that
-                    // would change the result if they were read).
+                    // Embed the mask in a bigger tensor filled with garbage (NaN: it would show
+                    // in the output if it were read).
                     let (mb, mh) = (m.dim(0)?, m.dim(1)?);
-                    let big = Tensor::full(7f32, (mb + 2, mh, case.q, case.l + 8), &device)?
+                    let big = Tensor::full(case.poison, (mb + 2, mh, case.q, case.l + 8), device)?
                         .to_dtype(m.dtype())?;
                     let big =
                         big.slice_assign(&[1..1 + mb, 0..mh, 0..case.q, 3..3 + case.l], &m)?;
@@ -554,19 +618,39 @@ mod metal_sdpa_tests {
                 })
             }
         };
-        let out = candle_nn::ops::sdpa(
-            &q,
-            &k,
-            &v,
-            mask.as_ref(),
-            case.causal,
-            scale as f32,
-            case.softcap,
-        )?;
-        assert_eq!(out.dims4()?, (case.b, case.h, case.q, case.d));
-        assert_eq!(out.dtype(), dt);
-        let reference = reference_sdpa(&case, &q, &k, &v, mask.as_ref(), scale)?;
-        let out_f32 = to_cpu_f32(&out)?;
+        let mut reference = None;
+        for (case, k, v) in &variants {
+            let out = candle_nn::ops::sdpa(
+                &q,
+                k,
+                v,
+                mask.as_ref(),
+                case.causal,
+                scale as f32,
+                case.softcap,
+            )?;
+            assert_eq!(out.dims4()?, (case.b, case.h, case.q, case.d));
+            assert_eq!(out.dtype(), dt);
+            if reference.is_none() {
+                reference = Some(if case.cpu_reference {
+                    // composed F32 ops on the CPU: the tensors are copied (as F32, only the
+                    // elements of the views) to the host
+                    let mask = mask.as_ref().map(to_cpu_f32).transpose()?;
+                    let (q, k, v) = (to_cpu_f32(&q)?, to_cpu_f32(k)?, to_cpu_f32(v)?);
+                    reference_sdpa(case, &q, &k, &v, mask.as_ref(), scale)?
+                } else {
+                    reference_sdpa(case, &q, k, v, mask.as_ref(), scale)?
+                });
+            }
+            check_output(case, &out, reference.as_ref().unwrap())?;
+        }
+        Ok(())
+    }
+
+    /// The output of a case: no NaN, an exactly zero output for the queries that see no key and
+    /// the maximum error against the reference.
+    fn check_output(case: &Case, out: &Tensor, reference: &Tensor) -> Result<()> {
+        let out_f32 = to_cpu_f32(out)?;
         let nan_count: u32 = out_f32
             .ne(&out_f32)?
             .to_dtype(DType::U32)?
@@ -578,7 +662,7 @@ mod metal_sdpa_tests {
         let rows = out_f32.flatten_all()?.to_vec1::<f32>()?;
         let mut zero_rows = 0;
         for bi in 0..case.b {
-            for qi in (0..case.q).filter(|&qi| fully_masked(&case, bi, qi)) {
+            for qi in (0..case.q).filter(|&qi| fully_masked(case, bi, qi)) {
                 for hi in 0..case.h {
                     let at = ((bi * case.h + hi) * case.q + qi) * case.d;
                     assert!(
@@ -594,8 +678,8 @@ mod metal_sdpa_tests {
         if matches!(case.mask, MaskKind::SomeFullyMasked) || (case.causal && case.q > case.l) {
             assert!(zero_rows > 0, "{case:?}: no fully masked query to check");
         }
-        let (err, max_ref) = max_abs_diff(&out, &reference)?;
-        let tol = tolerance(&case, max_ref);
+        let (err, max_ref) = max_abs_diff(out, reference)?;
+        let tol = tolerance(case, max_ref);
         if std::env::var("SDPA_TEST_VERBOSE").is_ok() {
             eprintln!("{case:?}: max abs error {err} (tol {tol})");
         }
@@ -926,8 +1010,6 @@ mod metal_sdpa_tests {
                 let mut case = Case::chime(q, l, dtype, MaskKind::None);
                 case.b = 2;
                 case.causal = true;
-                // The tiled kernel loads whole blocks of keys: keep them inside the cache.
-                case.l_max = 96;
                 run_case(case, seed)?;
             }
         }
@@ -1043,6 +1125,78 @@ mod metal_sdpa_tests {
     }
 
     #[test]
+    fn sdpa_q_with_a_non_unit_last_stride() -> Result<()> {
+        // q = `[b, h, d, q]` transposed to `[b, h, q, d]`: its last dimension is not contiguous.
+        // The tiled kernel (which assumes a unit stride) used to read garbage, the vector
+        // kernels returned an error; now q is made contiguous like k, v and the mask.
+        let mut seed = 950;
+        for dtype in [DType::F16, DType::F32] {
+            // decode kernel, generic vector kernel, a few queries, tiled kernel (a few queries
+            // of a big batch, then more than a block of queries)
+            for (b, q, l) in [
+                (5, 1, 40),
+                (2, 1, 90),
+                (1, 4, 70),
+                (4, 8, 60),
+                (2, 16, 40),
+                (1, 33, 90),
+            ] {
+                for (mask, causal) in [(MaskKind::RaggedInf, false), (MaskKind::None, true)] {
+                    seed += 1;
+                    let mut case = Case::chime(q, l, dtype, mask);
+                    case.b = b;
+                    case.causal = causal;
+                    case.q_strided = true;
+                    run_case(case, seed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_f32_large_head_sizes_run_on_the_vector_kernels() -> Result<()> {
+        // The tiles of the f32 tiled kernel need 53760 (head size 256) and 41088 (512) bytes of
+        // threadgroup memory, a threadgroup has 32768: f32 with these head sizes only runs on the
+        // vector kernels, whatever the batch (the tiled kernel was picked for more than 128
+        // threadgroups, and failed to create its pipeline).
+        let device = Device::new_metal(0)?;
+        let mut seed = 960;
+        for d in [256, 512] {
+            for (b, q, l) in [
+                (1, 1, 50),
+                (12, 1, 50),
+                (12, 4, 100),
+                (12, 8, 100),
+                (2, 3, 1100),
+            ] {
+                seed += 1;
+                let mut case = Case::chime(q, l, DType::F32, MaskKind::RaggedInf);
+                case.b = b;
+                case.d = d;
+                run_case_on(&device, case, seed)?;
+            }
+            // more queries than the vector kernels have (8), or more queries than keys:
+            // an error that tells why
+            for (q, l) in [(9, 100), (16, 100), (4, 3)] {
+                let mut rng = 4u64;
+                let qt = fast_rand(&mut rng, (2, 16, q, d), &device)?;
+                let kt = fast_rand(&mut rng, (2, 8, l, d), &device)?;
+                let err = candle_nn::ops::sdpa(&qt, &kt, &kt, None, q <= l, 0.1, 1.).unwrap_err();
+                assert!(
+                    err.to_string().contains("threadgroup memory"),
+                    "head size {d}, {q} queries, {l} keys: {err}"
+                );
+                // f16 has the tiled kernel
+                let (qt, kt) = (qt.to_dtype(DType::F16)?, kt.to_dtype(DType::F16)?);
+                let out = candle_nn::ops::sdpa(&qt, &kt, &kt, None, q <= l, 0.1, 1.)?;
+                assert_eq!(out.dims(), [2, 16, q, d]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sdpa_mask_dtype_is_converted() -> Result<()> {
         // A mask whose dtype differs from q is converted.
         let mut seed = 900;
@@ -1134,6 +1288,205 @@ mod metal_sdpa_tests {
                 case.causal = true;
                 case.b = 2;
                 run_case(case, seed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_causal_does_not_read_past_the_keys() -> Result<()> {
+        // The tiled kernel walks over the blocks of keys up to the diagonal of the last row of
+        // its block of 32 queries. When the last block of queries is partial (the queries are the
+        // end of the sequence, with or without a past) that is past the end of the keys, and
+        // those blocks must not be loaded: the spare rows of the cache and the memory after it
+        // are NaN here (or infinite, or huge). Reading a V row of them turns the output into NaN
+        // even though the probability of the key is 0, and it did, or not, depending on what the
+        // allocator had left in the memory after the cache.
+        let device = Device::new_metal(0)?;
+        let mut seed = 2400;
+        for (dtype, poisons) in [
+            (
+                DType::F16,
+                vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e4],
+            ),
+            (DType::BF16, vec![f32::NAN]),
+            (DType::F32, vec![f32::NAN]),
+        ] {
+            for d in [64, 128] {
+                for (q, l) in [
+                    (8, 8),
+                    (9, 9),
+                    (20, 20),
+                    (33, 33),
+                    (40, 40),
+                    (48, 48),
+                    (100, 100),
+                    (16, 24),
+                    (40, 72),
+                ] {
+                    for spare in [0, 16, 100] {
+                        for poison in poisons.iter().copied() {
+                            seed += 1;
+                            let mut case = Case::chime(q, l, dtype, MaskKind::None);
+                            // 2 * 16 * q > 128 threadgroups for q >= 5: the tiled kernel
+                            case.b = 2;
+                            case.d = d;
+                            case.l_max = l + spare;
+                            case.causal = true;
+                            case.poison = poison;
+                            run_case_on(&device, case, seed)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_causal_diagonal_inside_a_block_of_keys() -> Result<()> {
+        // The diagonal of a block of queries (the causal mask) crosses `BQ / BK` blocks of keys
+        // (BQ = 32, BK = 16 for head size 128, 32 for 64), one more when the offset `l - q` of the
+        // first query is not a multiple of BK. The tiled kernel used to mask the last `BQ / BK`
+        // blocks it visited (one more when `l` is no multiple of BK), so with `l` a multiple of BK
+        // and `l - q` not, a block of keys of the diagonal was not masked and some queries saw
+        // keys of the future (a maximum error of 0.87 for q = 31, l = 64, F16, head size 64).
+        let device = Device::new_metal(0)?;
+        let mut seed = 2500;
+        for (dtype, d) in [
+            (DType::F16, 64),
+            (DType::F16, 128),
+            (DType::F32, 64),
+            (DType::F32, 128),
+        ] {
+            // Every residue of l - q modulo BK, with q < 32 (one block of queries) or q >= 32 (a
+            // second block, whose diagonal starts inside the key sequence).
+            for q in (9..=40).chain([48, 63, 64, 65, 100]) {
+                for l in [128, 256] {
+                    seed += 1;
+                    let mut case = Case::chime(q, l, dtype, MaskKind::None);
+                    case.b = 1;
+                    case.d = d;
+                    case.causal = true;
+                    run_case_on(&device, case, seed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The sequence lengths of the causal grid for `q` queries: no past (`l == q`), multiples of
+    /// the blocks of keys (16 for head size 128, 32 for 64) whose offset `l - q` covers every
+    /// residue as `q` goes from 1 to 32, lengths that are not a multiple, and a few long ones.
+    fn causal_grid_lengths(q: usize) -> Vec<usize> {
+        let mut lengths = vec![q, 32, 33, 64, 100, 128];
+        if matches!(q, 1 | 8 | 9 | 17 | 32) {
+            lengths.extend([256, 512]);
+        }
+        lengths.retain(|&l| l >= q);
+        lengths.sort_unstable();
+        lengths.dedup();
+        lengths
+    }
+
+    /// The queries `queries` (the last ones of a sequence of `l` keys, so with a past of `l - q`
+    /// keys) against up to `max_len` keys, GQA 16:8 and a causal mask, for a cache that ends with
+    /// the keys and for one with spare rows, compared with the composed F32 reference on the
+    /// CPU. The K / V buffers are poisoned (see [`make_kv`]).
+    fn causal_grid(
+        dtype: DType,
+        d: usize,
+        b: usize,
+        queries: std::ops::RangeInclusive<usize>,
+        max_len: usize,
+    ) {
+        let device = Device::new_metal(0).unwrap();
+        let mut seed = 3000 + d as u64 + 7 * b as u64 + 1000 * dtype as u64;
+        for q in queries {
+            for l in causal_grid_lengths(q).into_iter().filter(|&l| l <= max_len) {
+                seed += 1;
+                let mut case = Case::chime(q, l, dtype, MaskKind::None);
+                case.b = b;
+                case.d = d;
+                case.causal = true;
+                case.cpu_reference = true;
+                // a cache that ends with the keys, one with spare rows
+                if let Err(e) = run_case_variants_on(&device, case, seed, &[l, l + 37]) {
+                    panic!("{case:?}: {e}");
+                }
+            }
+        }
+    }
+
+    // With a single batch row 1 to 8 queries run on the vector kernels, 9 to 32 on the tiled one.
+    #[test]
+    fn sdpa_causal_grid_f16_d128() {
+        causal_grid(DType::F16, 128, 1, 1..=32, 512)
+    }
+
+    #[test]
+    fn sdpa_causal_grid_bf16_d128() {
+        causal_grid(DType::BF16, 128, 1, 1..=32, 512)
+    }
+
+    #[test]
+    fn sdpa_causal_grid_f32_d128() {
+        causal_grid(DType::F32, 128, 1, 1..=32, 512)
+    }
+
+    #[test]
+    fn sdpa_causal_grid_f16_d64() {
+        causal_grid(DType::F16, 64, 1, 1..=32, 512)
+    }
+
+    #[test]
+    fn sdpa_causal_grid_bf16_d64() {
+        causal_grid(DType::BF16, 64, 1, 1..=32, 512)
+    }
+
+    #[test]
+    fn sdpa_causal_grid_f32_d64() {
+        causal_grid(DType::F32, 64, 1, 1..=32, 512)
+    }
+
+    // With 5 batch rows 2 to 8 queries (more than 128 threadgroups) run on the tiled kernel too.
+    #[test]
+    fn sdpa_causal_grid_tiled_few_queries() {
+        for (dtype, d) in [(DType::F16, 128), (DType::F32, 64), (DType::BF16, 128)] {
+            causal_grid(dtype, d, 5, 2..=8, 100)
+        }
+    }
+
+    #[test]
+    fn sdpa_causal_head_sizes() -> Result<()> {
+        // Every head size of the tiled kernel (different blocks of queries and keys: 32 x 16 for
+        // 128 and 256, 32 x 32 up to 96, 8 x 8 for 512), also the ones without a vector kernel.
+        let device = Device::new_metal(0)?;
+        let mut seed = 2600;
+        for d in [32, 64, 72, 80, 96, 128, 256, 512] {
+            for dtype in [DType::F16, DType::BF16, DType::F32] {
+                // F32 does not fit the threadgroup memory of the tiled kernel from 256 on
+                if dtype == DType::F32 && d >= 256 {
+                    continue;
+                }
+                for (q, l) in [
+                    (9, 9),
+                    (9, 64),
+                    (24, 96),
+                    (33, 96),
+                    (40, 128),
+                    (64, 64),
+                    (70, 200),
+                ] {
+                    seed += 1;
+                    let mut case = Case::chime(q, l, dtype, MaskKind::None);
+                    case.b = 1;
+                    case.d = d;
+                    case.l_max = l + 19;
+                    case.causal = true;
+                    case.cpu_reference = true;
+                    run_case_on(&device, case, seed)?;
+                }
             }
         }
         Ok(())
