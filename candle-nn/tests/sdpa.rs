@@ -269,6 +269,9 @@ mod metal_sdpa_tests {
         /// What fills every element of the K / V buffers that is not a key of the case (see
         /// [`make_kv`]). NaN by default: no kernel may read it.
         poison: f32,
+        /// q is `[b, h, d, q]` transposed to `[b, h, q, d]` (the last dimension has the stride
+        /// `q`, not 1).
+        q_strided: bool,
         /// Run the reference on the CPU instead of the device of the inputs.
         cpu_reference: bool,
     }
@@ -295,6 +298,7 @@ mod metal_sdpa_tests {
                 softcap: 1.0,
                 tol_scale: if q > 1 { 2.5 } else { 1.0 },
                 poison: f32::NAN,
+                q_strided: false,
                 cpu_reference: false,
             }
         }
@@ -559,6 +563,10 @@ mod metal_sdpa_tests {
             fast_rand(&mut rng, (case.b, case.q, case.h, case.d), device)?
                 .to_dtype(dt)?
                 .transpose(1, 2)?
+        } else if case.q_strided {
+            fast_rand(&mut rng, (case.b, case.h, case.d, case.q), device)?
+                .to_dtype(dt)?
+                .transpose(2, 3)?
         } else {
             fast_rand(&mut rng, (case.b, case.h, case.q, case.d), device)?.to_dtype(dt)?
         };
@@ -1109,6 +1117,36 @@ mod metal_sdpa_tests {
                     case.kv_layout = kv_layout;
                     case.q_transposed = q_transposed;
                     case.mask_view = mask_view;
+                    run_case(case, seed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sdpa_q_with_a_non_unit_last_stride() -> Result<()> {
+        // q = `[b, h, d, q]` transposed to `[b, h, q, d]`: its last dimension is not contiguous.
+        // The tiled kernel (which assumes a unit stride) used to read garbage, the vector
+        // kernels returned an error; now q is made contiguous like k, v and the mask.
+        let mut seed = 950;
+        for dtype in [DType::F16, DType::F32] {
+            // decode kernel, generic vector kernel, a few queries, tiled kernel (a few queries
+            // of a big batch, then more than a block of queries)
+            for (b, q, l) in [
+                (5, 1, 40),
+                (2, 1, 90),
+                (1, 4, 70),
+                (4, 8, 60),
+                (2, 16, 40),
+                (1, 33, 90),
+            ] {
+                for (mask, causal) in [(MaskKind::RaggedInf, false), (MaskKind::None, true)] {
+                    seed += 1;
+                    let mut case = Case::chime(q, l, dtype, mask);
+                    case.b = b;
+                    case.causal = causal;
+                    case.q_strided = true;
                     run_case(case, seed)?;
                 }
             }

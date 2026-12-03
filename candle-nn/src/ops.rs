@@ -1330,9 +1330,10 @@ impl candle::CustomOp3 for Sdpa {
 /// **Output shape:** (bs, qhead, seq, hidden)
 ///
 /// Note: For Grouped Query Attention and Multi-Query Attention, the k and v inputs should not be pre-tiled to match q.
-/// `k` and `v` can be arbitrarily strided views (for instance `narrow`ed from a preallocated KV
-/// cache, which can be longer than `kv_seq`: the kernels never read the rows after the first
-/// `kv_seq` of it, they can hold anything) as long as the last (hidden) dimension is contiguous.
+/// `q`, `k` and `v` can be arbitrarily strided views (for instance `narrow`ed from a
+/// preallocated KV cache, a cache that is longer than `kv_seq`: the kernels never read the rows
+/// after the first `kv_seq` of it, they can hold anything). A tensor whose last (hidden)
+/// dimension is not contiguous is copied first.
 ///
 /// ## On Metal:
 /// - The vector kernels are used when `hidden` is 32, 64, 96, 128, 256 or 512 and either
@@ -1378,7 +1379,7 @@ pub fn sdpa(
             Some(unit_last_stride(&m)?)
         }
     };
-    q.apply_op3_no_bwd(
+    unit_last_stride(q)?.apply_op3_no_bwd(
         &unit_last_stride(k)?,
         &unit_last_stride(v)?,
         &Sdpa {
