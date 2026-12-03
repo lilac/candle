@@ -2091,13 +2091,16 @@ fn production_shapes_agree_with_the_cpu(device: &Device) -> Result<()> {
                     }
                 }
                 if m == 12 {
-                    // The candidate rows of a head give the same numbers as the full product.
+                    // The candidate rows of a head give the same numbers as the full product, up
+                    // to the rounding of kernels that add up in another order (the kernel can
+                    // depend on the number of columns).
                     let rows = Tensor::from_vec(sample.clone(), sample.len(), device)?;
                     let by_rows = to_f64(&q.matmul_t_rows(&x, &rows)?.to_device(&Device::Cpu)?)?;
                     for mi in 0..m {
                         for (j, &r) in sample.iter().enumerate() {
                             let (a, b) = (got[mi * n + r as usize], by_rows[mi * sample.len() + j]);
-                            let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs());
+                            let tol =
+                                2.0 * unit_roundoff(dtype) * a.abs().max(b.abs()) + 1e-4 * rms;
                             assert!(
                                 (a - b).abs() <= tol,
                                 "{bits}b {n}x{k} {dtype:?} rows m={m} row {r}: full {a} rows {b}"

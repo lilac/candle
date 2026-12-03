@@ -42,8 +42,11 @@
 //!   is the sum of the magnitudes of all the terms (the tests check this against an f64 reference for
 //!   every bit width, group size and dtype, up to a `36864 x 1024` matrix). With a given kernel,
 //!   results are deterministic: independent of the number of threads and of the batch size of the
-//!   call (the SIMD and portable kernels differ in the last bits). They are not those of MLX bit for
-//!   bit, and not always within the same distance of MLX's, see below.
+//!   call (the SIMD and portable kernels differ in the last bits). The Metal kernels are chosen by
+//!   the number of rows of the call, the shape and the GPU, and add up in different orders: there
+//!   the last bits of a row can depend on the number of rows (and columns) of the call, within the
+//!   bound above. The results are not those of MLX bit for bit, and not always within the same
+//!   distance of MLX's, see below.
 //!
 //! # Comparing with MLX
 //!
@@ -61,7 +64,8 @@
 //!   TF32 unless `MLX_ENABLE_TF32=0`, 12 to 17 times beyond the bound.
 //! * MLX up to 0.32.2 sums `x` in the activation dtype in its single-row kernel for 2 to 6 bits (0.32.5
 //!   still does for 1 bit): one row is then up to 85 times beyond the bound (2 to 14 times for F16).
-//! * An MLX result row can depend on the number of rows of the call; the result of `matmul_t` does not.
+//! * An MLX result row can depend on the number of rows of the call; the result of `matmul_t` does
+//!   not on the CPU, and on Metal only in the last bits (within the bound above).
 //!
 //! Compare with MLX using `allowed_ours + allowed_mlx`, where `allowed_mlx` is the bound above plus
 //! `2 * u_w * B` for F16 and BF16 (all the measurements, 1 to 8 bits, 1 to 40 rows, random and real

@@ -12,6 +12,38 @@
 //! ([`call_affine_matmul_t_rows`]: the rows are numbered by a buffer and read in place, the kernels
 //! are the same, specialized by a function constant); the other kernels dequantize a whole matrix
 //! ([`call_affine_dequantize`]) or look up rows ([`call_affine_gather_dequantize`]).
+//!
+//! # Kernels
+//!
+//! Every kernel accumulates in `f32` and decodes the weights as `scale * q + bias`.
+//!
+//! * `affine_dequantize`, `affine_gather_dequantize`: one thread per 32 values, bit for bit the
+//!   result of `mx.dequantize` (one rounding, in the dtype of the scales).
+//! * `affine_qmv_fast`, `affine_qmv`: MLX's matrix-vector kernels for one row (four rows per
+//!   simdgroup).
+//! * `affine_qmv1`: matrix-vector kernel for one row where every lane takes one chunk of 32
+//!   values of K of a row with one or two wide loads, so K can be any multiple of the group size
+//!   (MLX's fast kernel needs 512): up to 1.9x faster for those K, ahead for deep narrow and for the
+//!   biggest matrices and with 6 and 8 bits, a few percent behind MLX's kernel for small 4-bit
+//!   matrices, where that one is used.
+//! * `affine_qmv_wide_V`: MLX's few-vector kernel (V vectors share every decoded weight, tiles of
+//!   5 vectors at most re-read the weights).
+//! * `affine_qmv_mma_wk*_tm*`: MLX 0.32.5's simdgroup-matrix matrix-vector kernel, extended to 6
+//!   tiles of 8 vectors. The weights are the left operand of `simdgroup_multiply_accumulate`, read
+//!   once for all the vectors, `WK` simdgroups split K. Ahead of the other kernels from 5 rows to
+//!   about 40 rows (what MLX does with the tile kernel from its batch limit on).
+//! * `affine_qmm_t_*`: 32 x 32 tile kernel (4 simdgroups, activation tile in the activation dtype,
+//!   dequantized weights as `f32`), split along K with a reduction kernel when the product has too
+//!   few tiles. Within a few percent of MLX's `qmm_t`.
+//!
+//! Tried and dropped (with the dependent-chain benchmarks of `examples/affine_benchmarks.rs`, MLX's
+//! kernels compiled in the same process): tiles of 64 x 32, 32 x 64 and 64 x 64 for the tile kernel
+//! (1.7 to 20 times slower), a K step of 64 instead of 32 (not faster), an activation tile in `f32`
+//! (5 to 15 % slower); 16 and 32 columns per threadgroup for the simdgroup-matrix kernel (8 to 30 %
+//! slower than 8, MLX 0.32.5 uses 16); register-tiled matrix-vector kernels with several vectors
+//! per pass (not faster than `qmv_wide` below 5 rows, slower than the matrix kernel above); in
+//! `affine_qmv1` 2 or 4 rows per simdgroup (up to 6 % and 9 to 33 % slower) and 4 or 8 simdgroups
+//! per threadgroup (within 2 %).
 
 use crate::utils::{set_param, BufferOffset, EncoderProvider};
 use crate::{
@@ -100,8 +132,16 @@ impl AffineQuantSpec {
 }
 
 /// `(generation, size letter)` of the GPU from its architecture name (`applegpu_g17s` is
-/// generation 17, 's' for a Max chip). Unknown names are treated as an old generation.
+/// generation 17, 's' for a Max chip). Unknown names are treated as an old generation. The answer is
+/// remembered per device: asking the driver for the name takes longer than the planning of a
+/// product.
 fn gpu_generation(device: &Device) -> (u32, char) {
+    static KNOWN: Mutex<Vec<(u64, (u32, char))>> = Mutex::new(Vec::new());
+    let id = device.registry_id();
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, generation)) = known.iter().find(|(known_id, _)| *known_id == id) {
+        return generation;
+    }
     let name = device.architecture_name();
     let gen = name
         .strip_prefix("applegpu_g")
@@ -111,16 +151,17 @@ fn gpu_generation(device: &Device) -> (u32, char) {
                 .collect::<String>()
         })
         .and_then(|g| g.parse::<u32>().ok());
-    match (gen, name.chars().last()) {
+    let generation = match (gen, name.chars().last()) {
         (Some(gen), Some(size)) => (gen, size),
         _ => (13, 'g'),
-    }
+    };
+    known.push((id, generation));
+    generation
 }
 
 /// Number of activation rows from which the matrix-matrix kernel beats the matrix-vector
 /// kernels, per GPU generation and problem size (the table of MLX's `get_qmv_batch_limit`).
-fn qmv_batch_limit(k: usize, n: usize, device: &Device) -> usize {
-    let (gen, size) = gpu_generation(device);
+fn qmv_batch_limit(k: usize, n: usize, (gen, size): (u32, char)) -> usize {
     let small = k <= 2048 && n <= 2048;
     let medium = k <= 4096 && n <= 4096;
     if gen >= 17 && size != 'd' {
@@ -204,7 +245,7 @@ fn ceil_div(a: usize, b: usize) -> usize {
 pub(crate) enum Plan {
     /// One vector, simdgroups over 32 values of K each (`affine_qmv1_*`).
     Qmv1 { rows_per_group: usize },
-    /// One vector per threadgroup row, MLX's `qmv_fast` / `qmv` (older GPUs).
+    /// MLX's `qmv_fast` / `qmv`: one vector per threadgroup row, four rows per simdgroup.
     Qmv,
     /// A few vectors share every decoded weight (`affine_qmv_wide_*`): `vecs` per tile.
     Wide { vecs: usize },
@@ -214,51 +255,99 @@ pub(crate) enum Plan {
     Qmm,
 }
 
-/// Number of activation rows up to which the simdgroup-matrix vector kernel beats the tile
+/// Number of activation rows up to which the simdgroup-matrix vector kernel can beat the tile
 /// kernel (measured on an M5 Max for matrices of the size of a model layer; 48 rows are
 /// 6 tiles of 8 vectors).
 const MMA_MAX_ROWS: usize = 48;
 
+/// Vectors per tile of MLX's few-vector kernel `qmv_wide` for `m` rows: the fewest tiles of up to
+/// 5 vectors, then the smallest tile that covers `m` (every tile reads the weights again), except
+/// for 11 and 12 rows, which measured faster in two tiles of 6 than in MLX's three tiles of 4.
+fn wide_vecs(m: usize) -> usize {
+    let tiles = if (11..=12).contains(&m) {
+        2
+    } else {
+        ceil_div(m, 5)
+    };
+    ceil_div(m, tiles)
+}
+
+/// Whether the vector kernel `affine_qmv1` beats MLX's `qmv_fast` for one row, where both apply
+/// (`k` a multiple of the block of `qmv_fast`, `n` of 8). From measurements on an M5 Max: `qmv_fast`
+/// reads four rows per simdgroup, which pays off for the smaller matrices of 4 bits and fewer (the
+/// one-row-per-simdgroup kernel launches four times more simdgroups), the new kernel is ahead for
+/// deep narrow matrices, for the biggest ones and with 6 and 8 bits, where it is never behind.
+fn qmv1_beats_qmv_fast(bits: usize, n: usize, k: usize) -> bool {
+    bits >= 6 || (n <= 1024 && k >= 2048) || (bits == 4 && n >= 4096)
+}
+
+/// Whether the simdgroup-matrix kernel is the fastest for `m >= 2` rows (once the shape allows it,
+/// see [`Plan::Mma`]). MLX's few-vector kernel is as good with 2 to 4 rows of wide matrices and
+/// with 9 and 10 rows (it reads the weights again for every tile of 5 vectors, which costs little
+/// there); the tile kernel (32 rows per tile) takes over for 25 to 32 rows and again above 40.
+/// The matrix kernel needs more time with every tile of 8 rows, the tile kernel with every tile of
+/// 32. Measured on an M5 Max with 4 and 8 bits, 896 to 3072 values per row, 512 to 6144 rows.
+fn mma_beats_the_others(m: usize, n: usize, k: usize) -> bool {
+    match m {
+        2 => n <= 512,
+        3 | 4 => n <= 1024,
+        5..=8 => true,
+        9 | 10 => false,
+        11 | 12 => n >= 3072,
+        13..=24 => true,
+        25..=32 => false,
+        33..=40 => true,
+        // Only the biggest matrices: the tile kernel is ahead for the others.
+        41..=MMA_MAX_ROWS => n * k >= 12_000_000,
+        _ => false,
+    }
+}
+
 /// Chooses the kernel for a product.
 ///
 /// On GPUs of generation 15 and later the table comes from measurements on an M5 Max (see the
-/// benchmarks `affine_benchmarks` in this crate): the simdgroup-matrix kernel
-/// ([`Plan::Mma`], after MLX's `qmv_mma`) reads the weights once for all the rows and is faster
-/// than the matrix-vector kernels from about 5 rows (from 3 for deep narrow matrices) and than the
-/// tile kernel up to 48 rows. It needs 2 to 8 bits, K a multiple of 128 and N a multiple of 8.
-/// Older GPUs use MLX's choices (their break-even points are those of its `get_qmv_batch_limit`
-/// and `use_qmv_mma`), which this machine could not measure.
+/// benchmarks `affine_benchmarks` in this crate, and [`Plan`] for the kernels): one row uses MLX's
+/// `qmv_fast` where it applies and the vector kernel `qmv1` otherwise or where that one is ahead;
+/// a few rows use MLX's `qmv_wide`, the simdgroup-matrix kernel ([`Plan::Mma`], after MLX's
+/// `qmv_mma`, which reads the weights once for all the rows) takes over from 5 rows on (earlier
+/// for narrow matrices) except around 10 and 25 to 32 rows, and the tile kernel above 40 rows
+/// (see [`mma_beats_the_others`]). The simdgroup-matrix kernel needs 2 to 8 bits, K a multiple of
+/// 128 and N a multiple of 8. Older GPUs use MLX's choices (their break-even points are those of
+/// its `get_qmv_batch_limit` and `use_qmv_mma`), which this machine could not measure.
 pub(crate) fn plan(
     device: &Device,
     spec: AffineQuantSpec,
     (m, n, k): (usize, usize, usize),
 ) -> Plan {
-    let gen = gpu_generation(device).0;
+    plan_for(gpu_generation(device), spec, (m, n, k))
+}
+
+/// [`plan`] for a GPU `(generation, size letter)`.
+fn plan_for(gpu: (u32, char), spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> Plan {
+    let gen = gpu.0;
     let mma_ok = spec.bits >= 2 && k % 128 == 0 && n % 8 == 0;
     let mma = |m: usize| Plan::Mma {
         wk: if k >= 3072 && m <= 8 { 16 } else { 8 },
         tm: ceil_div(m, 8),
     };
     if m == 1 {
-        return if gen >= 15 || !(n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0) {
-            // MLX's vector kernel is as fast where it applies and 1.5x slower where its fast
-            // variant does not (k not a multiple of its block, e.g. 896); the new kernel does not
-            // care about k.
+        let fast_ok = n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0;
+        return if fast_ok && (gen < 15 || !qmv1_beats_qmv_fast(spec.bits, n, k)) {
+            Plan::Qmv
+        } else {
+            // Where MLX's fast variant does not apply (k not a multiple of its block, e.g. 896) it
+            // is up to twice as slow as this kernel, which does not care about k.
             Plan::Qmv1 {
                 rows_per_group: if n >= 16384 { 4 } else { 2 },
             }
-        } else {
-            Plan::Qmv
         };
     }
     if gen >= 15 {
-        if mma_ok && m <= MMA_MAX_ROWS && (m >= 5 || (k >= 2048 && n <= 2048)) {
+        if mma_ok && mma_beats_the_others(m, n, k) {
             return mma(m);
         }
-        if m < qmv_batch_limit(k, n, device).max(8) && m <= 16 {
-            return Plan::Wide {
-                vecs: ceil_div(m, ceil_div(m, 8)),
-            };
+        if m < qmv_batch_limit(k, n, gpu).max(8) && m <= 16 {
+            return Plan::Wide { vecs: wide_vecs(m) };
         }
         return Plan::Qmm;
     }
@@ -267,7 +356,7 @@ pub(crate) fn plan(
     if mma_ok && big_enough && (3..=16).contains(&m) {
         return mma(m);
     }
-    if m >= qmv_batch_limit(k, n, device) {
+    if m >= qmv_batch_limit(k, n, gpu) {
         Plan::Qmm
     } else {
         Plan::Qmv
@@ -436,7 +525,12 @@ fn kernel_name(
             5 => "affine_qmv_wide_5",
             6 => "affine_qmv_wide_6",
             7 => "affine_qmv_wide_7",
-            _ => "affine_qmv_wide_8",
+            8 => "affine_qmv_wide_8",
+            _ => {
+                return Err(MetalKernelError::InvalidInput(format!(
+                    "affine matmul: no few-vector kernel for {vecs} vectors"
+                )))
+            }
         },
         Plan::Mma { wk, tm } => mma_kernel_name(wk, tm)?,
         Plan::Qmm => match (n % 32 == 0, split) {
@@ -863,4 +957,76 @@ pub(crate) fn dispatch_matmul(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(bits: usize) -> AffineQuantSpec {
+        AffineQuantSpec {
+            bits,
+            group_size: 64,
+            dtype: DType::F16,
+            scale_dtype: DType::F16,
+        }
+    }
+
+    /// The table of an M5 Max (generation 17) for production-like shapes, written out so that a
+    /// change of it is deliberate.
+    #[test]
+    fn plan_table_of_a_generation_17_max() {
+        let gpu = (17, 's');
+        let p = |bits, m, n, k| plan_for(gpu, spec(bits), (m, n, k));
+        // One row: MLX's kernel where it is the fastest, the new kernel for the rest.
+        assert_eq!(p(4, 1, 3072, 1024), Plan::Qmv);
+        assert_eq!(p(4, 1, 3072, 896), Plan::Qmv1 { rows_per_group: 2 });
+        assert_eq!(p(4, 1, 1024, 3072), Plan::Qmv1 { rows_per_group: 2 });
+        assert_eq!(p(8, 1, 3072, 1024), Plan::Qmv1 { rows_per_group: 2 });
+        assert_eq!(p(8, 1, 36864, 1024), Plan::Qmv1 { rows_per_group: 4 });
+        // A few rows: MLX's few-vector kernel, tiles of 5 vectors at most.
+        assert_eq!(p(4, 2, 3072, 1024), Plan::Wide { vecs: 2 });
+        assert_eq!(p(4, 4, 3072, 1024), Plan::Wide { vecs: 4 });
+        assert_eq!(p(4, 3, 512, 3072), Plan::Mma { wk: 16, tm: 1 });
+        assert_eq!(p(4, 9, 3072, 1024), Plan::Wide { vecs: 5 });
+        assert_eq!(p(4, 12, 1024, 1024), Plan::Wide { vecs: 6 });
+        // The simdgroup-matrix kernel from 5 rows, one tile per 8 rows.
+        assert_eq!(p(4, 5, 3072, 1024), Plan::Mma { wk: 8, tm: 1 });
+        assert_eq!(p(4, 8, 1024, 3072), Plan::Mma { wk: 16, tm: 1 });
+        assert_eq!(p(4, 12, 6144, 1024), Plan::Mma { wk: 8, tm: 2 });
+        assert_eq!(p(4, 16, 3072, 1024), Plan::Mma { wk: 8, tm: 2 });
+        assert_eq!(p(4, 24, 3072, 1024), Plan::Mma { wk: 8, tm: 3 });
+        // The tile kernel for 25 to 32 rows, the simdgroup-matrix kernel again up to 40 rows.
+        assert_eq!(p(4, 32, 3072, 1024), Plan::Qmm);
+        assert_eq!(p(4, 33, 3072, 1024), Plan::Mma { wk: 8, tm: 5 });
+        assert_eq!(p(4, 40, 3072, 1024), Plan::Mma { wk: 8, tm: 5 });
+        assert_eq!(p(4, 48, 3072, 1024), Plan::Qmm);
+        assert_eq!(p(4, 48, 6144, 3072), Plan::Mma { wk: 8, tm: 6 });
+        assert_eq!(p(4, 128, 3072, 1024), Plan::Qmm);
+        // What the simdgroup-matrix kernel cannot do: 1 bit, K not a multiple of 128, N not a
+        // multiple of 8.
+        assert_eq!(p(1, 8, 3072, 1024), Plan::Wide { vecs: 4 });
+        assert_eq!(p(4, 8, 3072, 960), Plan::Wide { vecs: 4 });
+        assert_eq!(p(4, 8, 3070, 1024), Plan::Wide { vecs: 4 });
+        // Row counts of the products that selected rows make: the same kernels.
+        assert_eq!(p(8, 16, 512, 1024), Plan::Mma { wk: 8, tm: 2 });
+        assert_eq!(p(8, 1, 2000, 1024), Plan::Qmv1 { rows_per_group: 2 });
+    }
+
+    /// Older GPUs keep MLX's choices.
+    #[test]
+    fn plan_table_of_an_older_gpu_follows_mlx() {
+        let gpu = (14, 'g');
+        let p = |m, n, k| plan_for(gpu, spec(4), (m, n, k));
+        assert_eq!(p(1, 3072, 1024), Plan::Qmv);
+        assert_eq!(p(2, 3072, 1024), Plan::Qmv);
+        assert_eq!(p(8, 3072, 1024), Plan::Mma { wk: 8, tm: 1 });
+        assert_eq!(p(64, 3072, 1024), Plan::Qmm);
+    }
+
+    #[test]
+    fn wide_tiles_follow_mlx_except_for_11_and_12_rows() {
+        let tiles: Vec<usize> = (2..=16).map(wide_vecs).collect();
+        assert_eq!(tiles, [2, 3, 4, 5, 3, 4, 4, 5, 5, 6, 6, 5, 5, 5, 4]);
+    }
 }

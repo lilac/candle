@@ -1356,6 +1356,10 @@ instantiate_qmv1("affine_qmv1_r2_s2", 2, 2)
 instantiate_qmv1("affine_qmv1_r1_s1", 1, 1)
 instantiate_qmv1("affine_qmv1_r2_s1", 2, 1)
 instantiate_qmv1("affine_qmv1_r4_s1", 4, 1)
+instantiate_qmv1("affine_qmv1_r1_s4", 1, 4)
+instantiate_qmv1("affine_qmv1_r1_s8", 1, 8)
+instantiate_qmv1("affine_qmv1_r2_s4", 2, 4)
+instantiate_qmv1("affine_qmv1_r4_s2", 4, 2)
 #endif
 
 // A few input vectors (`vecs_per_tg`, grid.x indexes tiles of that many) share every decoded
