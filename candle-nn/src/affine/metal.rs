@@ -200,25 +200,6 @@ impl CustomOp2 for MatmulRowsOp<'_> {
         let dtype = x.dtype();
         let device = x.device();
         let spec = spec(q, dtype)?;
-        // Compact copy of the selected rows, then an ordinary matrix product with it.
-        let row_bytes = k * q.bits / 8;
-        let group_count = k / q.group_size;
-        let copy_w = device
-            .new_buffer_builder()
-            .with_size(count * row_bytes)
-            .with_label("affine_rows_w")
-            .build()?;
-        let scale_bytes = count * group_count * q.scales.dtype().size_in_bytes();
-        let copy_s = device
-            .new_buffer_builder()
-            .with_size(scale_bytes)
-            .with_label("affine_rows_scales")
-            .build()?;
-        let copy_b = device
-            .new_buffer_builder()
-            .with_size(scale_bytes)
-            .with_label("affine_rows_biases")
-            .build()?;
         let out = device
             .new_buffer_builder()
             .with_size_for(m * count, dtype)
@@ -228,32 +209,16 @@ impl CustomOp2 for MatmulRowsOp<'_> {
         let (w, s, b) = mat.buffers()?;
         let workspace = workspace(device, spec, (m, count, k))?;
         let encoder = device.command_encoder()?;
-        candle_metal_kernels::call_affine_gather_rows(
-            device.metal_device(),
-            &encoder,
-            device.kernels(),
-            spec,
-            (q.n, k),
-            count,
-            (w, s, b),
-            buffer_offset(rows, rows_layout),
-            (
-                BufferOffset::zero_offset(&copy_w),
-                BufferOffset::zero_offset(&copy_s),
-                BufferOffset::zero_offset(&copy_b),
-            ),
-        )
-        .map_err(candle::Error::wrap)?;
-        candle_metal_kernels::call_affine_matmul_t(
+        candle_metal_kernels::call_affine_matmul_t_rows(
             device.metal_device(),
             &encoder,
             device.kernels(),
             spec,
             (m, count, k),
+            q.n,
             buffer_offset(x, x_layout),
-            BufferOffset::zero_offset(&copy_w),
-            BufferOffset::zero_offset(&copy_s),
-            BufferOffset::zero_offset(&copy_b),
+            (w, s, b),
+            buffer_offset(rows, rows_layout),
             BufferOffset::zero_offset(&out),
             workspace.as_deref(),
         )

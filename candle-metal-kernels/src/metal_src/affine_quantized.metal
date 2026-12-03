@@ -66,6 +66,41 @@ static_assert(
     "AFFINE_GROUP must be 32, 64 or 128");
 
 ///////////////////////////////////////////////////////////////////////////////
+// Selected rows
+///////////////////////////////////////////////////////////////////////////////
+
+// The matrix-vector and matrix-matrix kernels below can multiply the activations by a selection of
+// the rows of a quantized matrix instead of the whole matrix, without copying the rows: when the
+// function constant `use_rows` is true the kernel takes two more arguments, the row numbers
+// (`rows`, buffer 10) and the number of rows of the matrix (`n_src`, buffer 11), and output
+// column `r` is the product with row `rows[r]` of the matrix. A row number that is not smaller
+// than `n_src` selects a row of zeros. The host always sets `use_rows` (false for a plain product).
+constant bool use_rows [[function_constant(0)]];
+
+#define AFFINE_ROWS_ARGS                                                  \
+  const device uint* rows [[buffer(10), function_constant(use_rows)]],    \
+  const constant uint& n_src [[buffer(11), function_constant(use_rows)]]
+
+// A row of the quantized matrix as seen by an output column.
+struct SelectedRow {
+  // The row to read (0 when the row does not exist, so that reads stay in bounds).
+  int index;
+  // False for a row of zeros.
+  bool valid;
+};
+
+// The row of the matrix that output column `r` is the product with.
+METAL_FUNC SelectedRow select_row(int r, const device uint* rows, uint n_src) {
+  SelectedRow s = {r, true};
+  if (use_rows) {
+    const uint id = rows[r];
+    s.valid = id < n_src;
+    s.index = s.valid ? int(id) : 0;
+  }
+  return s;
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // Packing helpers
 ///////////////////////////////////////////////////////////////////////////////
 
@@ -200,46 +235,6 @@ METAL_FUNC T dequantize_value(uint q, S scale, S bias) {
     }
     *(device vec<T, 8>*)(o + i) = v;
   }
-}
-
-// Copies the packed rows `ids[i]` of `w` to `out_w[i]` (`row_words` words each); ids out of range
-// give zero rows. Thread `gid` copies word `gid % row_words` of id `gid / row_words`.
-[[kernel]] void affine_gather_rows_w(
-    const device uint* w [[buffer(0)]],
-    const device uint* ids [[buffer(1)]],
-    device uint* out_w [[buffer(2)]],
-    constant uint& row_words [[buffer(3)]],
-    constant uint& n_rows [[buffer(4)]],
-    constant uint& n_ids [[buffer(5)]],
-    uint gid [[thread_position_in_grid]]) {
-  const uint id_idx = gid / row_words;
-  if (id_idx >= n_ids) {
-    return;
-  }
-  const uint row = ids[id_idx];
-  out_w[gid] = row < n_rows ? w[(size_t)row * row_words + gid % row_words] : 0u;
-}
-
-// Same for the scales and biases (`groups_per_row` values each).
-[[kernel]] void affine_gather_rows_sb(
-    const device S* scales [[buffer(0)]],
-    const device S* biases [[buffer(1)]],
-    const device uint* ids [[buffer(2)]],
-    device S* out_s [[buffer(3)]],
-    device S* out_b [[buffer(4)]],
-    constant uint& groups_per_row [[buffer(5)]],
-    constant uint& n_rows [[buffer(6)]],
-    constant uint& n_ids [[buffer(7)]],
-    uint gid [[thread_position_in_grid]]) {
-  const uint id_idx = gid / groups_per_row;
-  if (id_idx >= n_ids) {
-    return;
-  }
-  const uint row = ids[id_idx];
-  const bool ok = row < n_rows;
-  const size_t src = (size_t)row * groups_per_row + gid % groups_per_row;
-  out_s[gid] = ok ? scales[src] : S(0);
-  out_b[gid] = ok ? biases[src] : S(0);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -966,12 +961,12 @@ METAL_FUNC void frag_mma(
 // thread reads contiguous memory for the weights and for the activations.
 //
 // Compared with the vector kernels, the weights are read once for all the vectors, the number of
-// threadgroups is N / BN (BN = 8: four times more than with 4 rows per simdgroup) and the K split
-// gives more independent work to narrow and deep matrices. The dequantized weights are float.
-// Requirements: 2 <= BITS <= 8, K a multiple of 128, N a multiple of BN, the activations and the
+// threadgroups is N / 8 (four times more than with 4 rows per simdgroup) and the K split gives
+// more independent work to narrow and deep matrices. The dequantized weights are float.
+// Requirements: 2 <= BITS <= 8, K a multiple of 128, N a multiple of 8, the activations and the
 // packed weights aligned to 16 bytes (32 for float activations) and the scales to 2 bytes.
-// grid = (N / BN), threadgroup = (32, WK).
-template <int WK, int BN, int TM>
+// grid = (N / 8), threadgroup = (32, WK).
+template <int WK, int TM>
 [[kernel]] void affine_qmv_mma(
     const device uint32_t* w [[buffer(0)]],
     const device S* scales [[buffer(1)]],
@@ -981,16 +976,17 @@ template <int WK, int BN, int TM>
     const constant int& K [[buffer(5)]],
     const constant int& N [[buffer(6)]],
     const constant int& M [[buffer(7)]],
+    AFFINE_ROWS_ARGS,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  static_assert(BN % 8 == 0, "BN should be divisible by 8");
   static_assert(TM >= 1 && TM <= 6, "qmv_mma takes at most 48 rows");
   static_assert(WK < 1 || (BITS >= 2 && BITS <= 8), "qmv_mma reads 2 to 8 bits");
 
   typedef vec<float, 2> frag_t;
   constexpr int BK = 128;
-  constexpr short TN = BN / 8;
+  constexpr int BN = 8; // output columns of a threadgroup (MLX's kernel also has 16 and 32)
+  constexpr short TN = 1;
   // The 32 values of a thread take BITS words.
   constexpr short words = BITS;
   constexpr uint mask = (1 << BITS) - 1;
@@ -1003,9 +999,11 @@ template <int WK, int BN, int TM>
   const int row_scales = K / GROUP_SIZE;
 
   const int y_col = tid.x * BN;
-  const device uint8_t* wl = (const device uint8_t*)w +
-      (y_col + fm) * static_cast<int64_t>(row_bytes) + 2 * fn * BITS;
-  const int64_t s_off = (y_col + fm) * static_cast<int64_t>(row_scales) + 16 * fn / GROUP_SIZE;
+  // The thread reads the row of the matrix that is its output column.
+  const SelectedRow src = select_row(y_col + fm, rows, n_src);
+  const device uint8_t* wl =
+      (const device uint8_t*)w + src.index * static_cast<int64_t>(row_bytes) + 2 * fn * BITS;
+  const int64_t s_off = src.index * static_cast<int64_t>(row_scales) + 16 * fn / GROUP_SIZE;
   scales += s_off;
   biases += s_off;
   x += fn * static_cast<int64_t>(K) + 16 * fm;
@@ -1170,7 +1168,7 @@ AFFINE_UNROLL
           device T* yr = y + (8 * mt + fn + j) * static_cast<int64_t>(N) + y_col + fm;
 AFFINE_UNROLL
           for (short t = 0; t < TN; t++) {
-            yr[8 * t] = static_cast<T>(C[t][mt][j]);
+            yr[8 * t] = static_cast<T>(src.valid ? C[t][mt][j] : 0.0f);
           }
         }
       }
@@ -1178,9 +1176,9 @@ AFFINE_UNROLL
   }
 }
 
-#define instantiate_qmv_mma(wk, tm)                                                      \
-  template [[host_name("affine_qmv_mma_wk" #wk "_tm" #tm)]] [[kernel]] decltype(         \
-      affine_qmv_mma<wk, 8, tm>) affine_qmv_mma<wk, 8, tm>;
+#define instantiate_qmv_mma(wk, tm)                                              \
+  template [[host_name("affine_qmv_mma_wk" #wk "_tm" #tm)]] [[kernel]] decltype( \
+      affine_qmv_mma<wk, tm>) affine_qmv_mma<wk, tm>;
 
 #define instantiate_qmv_mma_tms(wk) \
   instantiate_qmv_mma(wk, 1)        \
@@ -1190,11 +1188,20 @@ AFFINE_UNROLL
   instantiate_qmv_mma(wk, 5)        \
   instantiate_qmv_mma(wk, 6)
 
-// (The kernel reads 2 to 8 bits: 1-bit matrices use the other kernels.)
+// (The kernel reads 2 to 8 bits: 1-bit matrices use the other kernels.) The host uses WK = 8 with
+// up to 6 tiles of vectors, and WK = 16 for one tile of vectors on deep matrices; defining
+// AFFINE_EXPLORE_INSTANCES also compiles the other shapes that the benchmarks used to choose them.
 #if AFFINE_BITS >= 2
-instantiate_qmv_mma_tms(4)
 instantiate_qmv_mma_tms(8)
-instantiate_qmv_mma_tms(16)
+instantiate_qmv_mma(16, 1)
+#ifdef AFFINE_EXPLORE_INSTANCES
+instantiate_qmv_mma_tms(4)
+instantiate_qmv_mma(16, 2)
+instantiate_qmv_mma(16, 3)
+instantiate_qmv_mma(16, 4)
+instantiate_qmv_mma(16, 5)
+instantiate_qmv_mma(16, 6)
+#endif
 #endif
 
 // Loads the BITS words (32 values) of one chunk of a row, with the widest loads the alignment of
@@ -1275,6 +1282,7 @@ template <int R, int NSG>
     device T* y [[buffer(4)]],
     const constant int& K [[buffer(5)]],
     const constant int& N [[buffer(6)]],
+    AFFINE_ROWS_ARGS,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -1291,12 +1299,14 @@ template <int R, int NSG>
   const device uint* wp[R];
   const device S* sp[R];
   const device S* bp[R];
+  bool valid[R];
 #pragma unroll
   for (int r = 0; r < R; r++) {
-    const int row = min(row0 + r, N - 1);
-    wp[r] = w + (size_t)row * words_per_row;
-    sp[r] = scales + (size_t)row * groups_per_row;
-    bp[r] = biases + (size_t)row * groups_per_row;
+    const SelectedRow row = select_row(min(row0 + r, N - 1), rows, n_src);
+    wp[r] = w + (size_t)row.index * words_per_row;
+    sp[r] = scales + (size_t)row.index * groups_per_row;
+    bp[r] = biases + (size_t)row.index * groups_per_row;
+    valid[r] = row.valid;
   }
 
   float acc[R];
@@ -1330,7 +1340,7 @@ template <int R, int NSG>
   for (int r = 0; r < R; r++) {
     const float sum = simd_sum(acc[r]);
     if (simd_lid == 0 && row0 + r < N) {
-      y[row0 + r] = static_cast<T>(sum);
+      y[row0 + r] = static_cast<T>(valid[r] ? sum : 0.0f);
     }
   }
 }
@@ -1339,11 +1349,14 @@ template <int R, int NSG>
   template [[host_name(name)]] [[kernel]] decltype(affine_qmv1<R, NSG>) \
       affine_qmv1<R, NSG>;
 
-instantiate_qmv1("affine_qmv1_r1_s1", 1, 1)
+// The host uses 2 rows (1 per simdgroup) or 4 rows (2 per simdgroup) per threadgroup of 2 simdgroups.
 instantiate_qmv1("affine_qmv1_r1_s2", 1, 2)
-instantiate_qmv1("affine_qmv1_r2_s1", 2, 1)
 instantiate_qmv1("affine_qmv1_r2_s2", 2, 2)
+#ifdef AFFINE_EXPLORE_INSTANCES
+instantiate_qmv1("affine_qmv1_r1_s1", 1, 1)
+instantiate_qmv1("affine_qmv1_r2_s1", 2, 1)
 instantiate_qmv1("affine_qmv1_r4_s1", 4, 1)
+#endif
 
 // A few input vectors (`vecs_per_tg`, grid.x indexes tiles of that many) share every decoded
 // weight: each group of 8 values is decoded once and used for all the vectors of the tile.
@@ -1358,6 +1371,7 @@ template <int vecs_per_tg, int k_lanes>
     const constant int& in_vec_size [[buffer(5)]],
     const constant int& out_vec_size [[buffer(6)]],
     const constant int& M [[buffer(7)]],
+    AFFINE_ROWS_ARGS,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -1372,13 +1386,13 @@ template <int vecs_per_tg, int k_lanes>
       results_per_simdgroup * simd_gid + sg_row;
   const int vec0 = tid.x * vecs_per_tg;
 
-  const int row = min(out_row, out_vec_size - 1);
+  const SelectedRow row = select_row(min(out_row, out_vec_size - 1), rows, n_src);
 
   const int in_vec_size_w = in_vec_size * BITS / 8; // bytes per weight row
   const int in_vec_size_g = in_vec_size / GROUP_SIZE;
-  const device uint8_t* wrow = (const device uint8_t*)w + row * in_vec_size_w;
-  const device S* srow = scales + row * in_vec_size_g;
-  const device S* brow = biases + row * in_vec_size_g;
+  const device uint8_t* wrow = (const device uint8_t*)w + (size_t)row.index * in_vec_size_w;
+  const device S* srow = scales + (size_t)row.index * in_vec_size_g;
+  const device S* brow = biases + (size_t)row.index * in_vec_size_g;
 
   const device T* xv[vecs_per_tg];
   for (int v = 0; v < vecs_per_tg; v++) {
@@ -1434,7 +1448,7 @@ template <int vecs_per_tg, int k_lanes>
   if (k_lane == 0 && out_row < out_vec_size) {
     for (int v = 0; v < vecs_per_tg; v++) {
       if (vec0 + v < M) {
-        y[(vec0 + v) * out_vec_size + out_row] = static_cast<T>(result[v]);
+        y[(vec0 + v) * out_vec_size + out_row] = static_cast<T>(row.valid ? result[v] : 0.0f);
       }
     }
   }
@@ -1477,6 +1491,8 @@ METAL_FUNC void qmm_t_impl(
     const device uint32_t* w,
     const device S* scales,
     const device S* biases,
+    const device uint* rows,
+    uint n_src,
     const device T* x,
     device OutT* y,
     int K,
@@ -1503,15 +1519,18 @@ METAL_FUNC void qmm_t_impl(
   const int xrow = row0 + lr;
   const int wrow = col0 + lr;
   const bool x_ok = xrow < M;
-  const bool w_ok = aligned_n || wrow < N;
+  // The row of the matrix of this tile row; a tile row without a row (past the last column, or a
+  // row number out of range) is loaded as zeros.
+  const SelectedRow src = select_row(aligned_n || wrow < N ? wrow : 0, rows, n_src);
+  const bool w_ok = (aligned_n || wrow < N) && src.valid;
 
   const int bytes_per_row = K * BITS / 8;
   const int groups_per_row = K / GROUP_SIZE;
   const device T* xp = x + (size_t)(x_ok ? xrow : 0) * K + lc;
   const device uint8_t* wp =
-      (const device uint8_t*)w + (size_t)(w_ok ? wrow : 0) * bytes_per_row + lc * BITS / 8;
-  const device S* sp = scales + (size_t)(w_ok ? wrow : 0) * groups_per_row + lc / GROUP_SIZE;
-  const device S* bp = biases + (size_t)(w_ok ? wrow : 0) * groups_per_row + lc / GROUP_SIZE;
+      (const device uint8_t*)w + (size_t)src.index * bytes_per_row + lc * BITS / 8;
+  const device S* sp = scales + (size_t)src.index * groups_per_row + lc / GROUP_SIZE;
+  const device S* bp = biases + (size_t)src.index * groups_per_row + lc / GROUP_SIZE;
   threadgroup T* xd = Xs + lr * LDX + lc;
   threadgroup float* wd = Ws + lr * LDW + lc;
 
@@ -1616,6 +1635,7 @@ template <bool aligned_n>
     const constant int& K [[buffer(5)]],
     const constant int& N [[buffer(6)]],
     const constant int& M [[buffer(7)]],
+    AFFINE_ROWS_ARGS,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
@@ -1623,7 +1643,7 @@ template <bool aligned_n>
   threadgroup T Xs[QMM_BM * QMM_LDX];
   threadgroup float Ws[QMM_BN * QMM_LDW];
   qmm_t_impl<aligned_n, T>(
-      Xs, Ws, w, scales, biases, x, y, K, N, M, 0, K, tid, simd_gid, simd_lid, lid);
+      Xs, Ws, w, scales, biases, rows, n_src, x, y, K, N, M, 0, K, tid, simd_gid, simd_lid, lid);
 }
 
 // Split-K variant for products that have too few tiles to fill the GPU: the threadgroups of the
@@ -1642,6 +1662,7 @@ template <bool aligned_n>
     const constant int& N [[buffer(6)]],
     const constant int& M [[buffer(7)]],
     const constant int& k_partition [[buffer(8)]],
+    AFFINE_ROWS_ARGS,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
@@ -1656,6 +1677,8 @@ template <bool aligned_n>
       w,
       scales,
       biases,
+      rows,
+      n_src,
       x,
       partials + (size_t)tid.z * M * N,
       K,

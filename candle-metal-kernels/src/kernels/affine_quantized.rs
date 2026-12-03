@@ -7,11 +7,16 @@
 //!
 //! The matrix-vector kernels follow the Metal kernels of MLX (<https://github.com/ml-explore/mlx>,
 //! MIT License, Copyright © 2023-2024 Apple Inc.), which also provided the dispatch heuristics.
+//!
+//! The product kernels take the matrix whole ([`call_affine_matmul_t`]) or a selection of its rows
+//! ([`call_affine_matmul_t_rows`]: the rows are numbered by a buffer and read in place, the kernels
+//! are the same, specialized by a function constant); the other kernels dequantize a whole matrix
+//! ([`call_affine_dequantize`]) or look up rows ([`call_affine_gather_dequantize`]).
 
-use crate::utils::{BufferOffset, EncoderProvider};
+use crate::utils::{set_param, BufferOffset, EncoderProvider};
 use crate::{
-    debug_group, set_params, Buffer, ComputeCommandEncoder, DType, Device, Kernels,
-    MetalKernelError, Output, Source,
+    debug_group, set_params, Buffer, ComputeCommandEncoder, ConstantValues, DType, Device, Kernels,
+    MetalKernelError, Output, Source, Value,
 };
 use objc2_metal::MTLSize;
 use std::collections::HashMap;
@@ -196,7 +201,7 @@ fn ceil_div(a: usize, b: usize) -> usize {
 /// The kernel that computes a product of `m` activation rows with a matrix of `n` rows and `k`
 /// values per row (see [`plan`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Plan {
+pub(crate) enum Plan {
     /// One vector, simdgroups over 32 values of K each (`affine_qmv1_*`).
     Qmv1 { rows_per_group: usize },
     /// One vector per threadgroup row, MLX's `qmv_fast` / `qmv` (older GPUs).
@@ -223,7 +228,11 @@ const MMA_MAX_ROWS: usize = 48;
 /// tile kernel up to 48 rows. It needs 2 to 8 bits, K a multiple of 128 and N a multiple of 8.
 /// Older GPUs use MLX's choices (their break-even points are those of its `get_qmv_batch_limit`
 /// and `use_qmv_mma`), which this machine could not measure.
-fn plan(device: &Device, spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> Plan {
+pub(crate) fn plan(
+    device: &Device,
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+) -> Plan {
     let gen = gpu_generation(device).0;
     let mma_ok = spec.bits >= 2 && k % 128 == 0 && n % 8 == 0;
     let mma = |m: usize| Plan::Mma {
@@ -268,7 +277,10 @@ fn plan(device: &Device, spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)
 /// Split-K plan of the tile kernel: `(partitions, values of K per partition)` when the product has
 /// too few 32 x 32 tiles to fill the GPU (the choice of MLX: about 512 threadgroups, partitions
 /// that are whole numbers of groups and of steps of 32), `None` for the plain kernel.
-fn splitk_plan(spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> Option<(usize, usize)> {
+pub(crate) fn splitk_plan(
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+) -> Option<(usize, usize)> {
     let tiles = ceil_div(n, 32) * ceil_div(m, 32);
     let k_align = spec.group_size.max(32);
     let mut split = (512 / tiles).max(1).min(k / k_align);
@@ -404,88 +416,10 @@ pub fn call_affine_gather_dequantize(
     Ok(())
 }
 
-/// Copies the packed rows `ids[i]` of a matrix with `n` rows of `k` values into compact buffers
-/// (`n_ids` rows, same format); an id `>= n` gives a row that dequantizes to zeros.
-#[allow(clippy::too_many_arguments)]
-pub fn call_affine_gather_rows(
-    device: &Device,
-    ep: impl EncoderProvider,
-    kernels: &Kernels,
-    spec: AffineQuantSpec,
-    (n, k): (usize, usize),
-    n_ids: usize,
-    (w, scales, biases): (BufferOffset, BufferOffset, BufferOffset),
-    ids: BufferOffset,
-    (out_w, out_scales, out_biases): (BufferOffset, BufferOffset, BufferOffset),
-) -> Result<(), MetalKernelError> {
-    spec.check_k(k)?;
-    let row_words = k * spec.bits / 32;
-    let groups_per_row = k / spec.group_size;
-    if n > u32::MAX as usize
-        || n_ids * row_words > u32::MAX as usize
-        || n_ids * groups_per_row > u32::MAX as usize
-    {
-        return Err(MetalKernelError::InvalidInput(
-            "affine gather rows: too many rows".to_string(),
-        ));
-    }
-    let defines = spec.defines()?;
-    let encoder = ep.encoder();
-    let encoder: &ComputeCommandEncoder = encoder.as_ref();
-    {
-        let pipeline = kernels.load_pipeline_with_defines(
-            device,
-            Source::AffineQuantized,
-            Some(defines),
-            "affine_gather_rows_w",
-            None,
-        )?;
-        encoder.set_compute_pipeline_state(&pipeline);
-        set_params!(
-            encoder,
-            (
-                &w,
-                &ids,
-                Output::from_buffer_offset(&out_w),
-                row_words as u32,
-                n as u32,
-                n_ids as u32
-            )
-        );
-        let (grid, group) = crate::linear_split(&pipeline, n_ids * row_words);
-        encoder.dispatch_thread_groups(grid, group);
-    }
-    {
-        let pipeline = kernels.load_pipeline_with_defines(
-            device,
-            Source::AffineQuantized,
-            Some(defines),
-            "affine_gather_rows_sb",
-            None,
-        )?;
-        encoder.set_compute_pipeline_state(&pipeline);
-        set_params!(
-            encoder,
-            (
-                &scales,
-                &biases,
-                &ids,
-                Output::from_buffer_offset(&out_scales),
-                Output::from_buffer_offset(&out_biases),
-                groups_per_row as u32,
-                n as u32,
-                n_ids as u32
-            )
-        );
-        let (grid, group) = crate::linear_split(&pipeline, n_ids * groups_per_row);
-        encoder.dispatch_thread_groups(grid, group);
-    }
-    Ok(())
-}
-
-/// Names of the instantiations of the simdgroup-matrix kernel.
-fn mma_kernel_name(wk: usize, tm: usize) -> &'static str {
-    match (wk, tm) {
+/// Name of the instantiation of the simdgroup-matrix kernel with `wk` simdgroups per threadgroup
+/// and `tm` tiles of 8 vectors (`tm` up to 6 for `wk` = 8, 1 for `wk` = 16).
+fn mma_kernel_name(wk: usize, tm: usize) -> Result<&'static str, MetalKernelError> {
+    Ok(match (wk, tm) {
         (8, 1) => "affine_qmv_mma_wk8_tm1",
         (8, 2) => "affine_qmv_mma_wk8_tm2",
         (8, 3) => "affine_qmv_mma_wk8_tm3",
@@ -493,18 +427,12 @@ fn mma_kernel_name(wk: usize, tm: usize) -> &'static str {
         (8, 5) => "affine_qmv_mma_wk8_tm5",
         (8, 6) => "affine_qmv_mma_wk8_tm6",
         (16, 1) => "affine_qmv_mma_wk16_tm1",
-        (16, 2) => "affine_qmv_mma_wk16_tm2",
-        (16, 3) => "affine_qmv_mma_wk16_tm3",
-        (16, 4) => "affine_qmv_mma_wk16_tm4",
-        (16, 5) => "affine_qmv_mma_wk16_tm5",
-        (16, 6) => "affine_qmv_mma_wk16_tm6",
-        (4, 1) => "affine_qmv_mma_wk4_tm1",
-        (4, 2) => "affine_qmv_mma_wk4_tm2",
-        (4, 3) => "affine_qmv_mma_wk4_tm3",
-        (4, 4) => "affine_qmv_mma_wk4_tm4",
-        (4, 5) => "affine_qmv_mma_wk4_tm5",
-        _ => "affine_qmv_mma_wk4_tm6",
-    }
+        _ => {
+            return Err(MetalKernelError::InvalidInput(format!(
+                "affine matmul: no simdgroup-matrix kernel for wk={wk}, tm={tm}"
+            )))
+        }
+    })
 }
 
 /// `out[m, n] = x[m, k] . W[n, k]^T` with `W` quantized. `x` must be contiguous and 32-byte
@@ -524,6 +452,90 @@ pub fn call_affine_matmul_t(
     out: BufferOffset,
     workspace: Option<&Buffer>,
 ) -> Result<(), MetalKernelError> {
+    let plan = plan(device, spec, (m, n, k));
+    dispatch_matmul(
+        device,
+        ep,
+        kernels,
+        spec,
+        plan,
+        (m, n, k),
+        x,
+        (w, scales, biases),
+        None,
+        out,
+        workspace,
+    )
+}
+
+/// `out[m, n] = x[m, k] . W[rows[j], :]^T` for the `n` rows of a quantized matrix `W` of `n_src`
+/// rows that are numbered by `rows` (`n` `u32` row numbers; the same row may be selected several
+/// times): the product with a selection of rows, without copying them. A row number that is not
+/// smaller than `n_src` selects a row of zeros. Everything else is as for [`call_affine_matmul_t`]
+/// (the workspace size is that of the product with `n` rows).
+#[allow(clippy::too_many_arguments)]
+pub fn call_affine_matmul_t_rows(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+    n_src: usize,
+    x: BufferOffset,
+    (w, scales, biases): (BufferOffset, BufferOffset, BufferOffset),
+    rows: BufferOffset,
+    out: BufferOffset,
+    workspace: Option<&Buffer>,
+) -> Result<(), MetalKernelError> {
+    if n_src == 0 || n_src > u32::MAX as usize {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "affine matmul: a matrix of {n_src} rows cannot be selected from"
+        )));
+    }
+    let plan = match plan(device, spec, (m, n, k)) {
+        // MLX's vector kernel reads consecutive rows. The one that does not care about the
+        // alignment of k selects them as easily.
+        Plan::Qmv => Plan::Qmv1 { rows_per_group: 2 },
+        plan => plan,
+    };
+    dispatch_matmul(
+        device,
+        ep,
+        kernels,
+        spec,
+        plan,
+        (m, n, k),
+        x,
+        (w, scales, biases),
+        Some(Rows { ids: rows, n_src }),
+        out,
+        workspace,
+    )
+}
+
+/// A selection of rows of the matrix a product uses: `ids` holds a `u32` row number per output
+/// column, `n_src` is the number of rows of the matrix.
+pub(crate) struct Rows<'a> {
+    pub(crate) ids: BufferOffset<'a>,
+    pub(crate) n_src: usize,
+}
+
+/// Encodes the product `x . W^T` (all of `W`, or the rows selected by `rows`) with the kernel of
+/// `plan`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_matmul(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    spec: AffineQuantSpec,
+    plan: Plan,
+    (m, n, k): (usize, usize, usize),
+    x: BufferOffset,
+    (w, scales, biases): (BufferOffset, BufferOffset, BufferOffset),
+    rows: Option<Rows>,
+    out: BufferOffset,
+    workspace: Option<&Buffer>,
+) -> Result<(), MetalKernelError> {
     spec.check_k(k)?;
     if m == 0 || n == 0 {
         return Ok(());
@@ -534,6 +546,8 @@ pub fn call_affine_matmul_t(
         )));
     }
     let defines = spec.defines()?;
+    // The kernels that can select rows are specialized by the function constant 0 (see
+    // `use_rows` in the source), the others have none.
     let load = |name: &'static str| {
         kernels.load_pipeline_with_defines(
             device,
@@ -543,15 +557,24 @@ pub fn call_affine_matmul_t(
             None,
         )
     };
+    let load_selecting = |name: &'static str| {
+        kernels.load_pipeline_with_defines(
+            device,
+            Source::AffineQuantized,
+            Some(defines),
+            name,
+            Some(ConstantValues::new(vec![(0, Value::Bool(rows.is_some()))])),
+        )
+    };
+    let set_rows = |encoder: &ComputeCommandEncoder| {
+        if let Some(rows) = &rows {
+            set_param(encoder, 10, &rows.ids);
+            set_param(encoder, 11, rows.n_src as u32);
+        }
+    };
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     let (ki, ni, mi) = (k as i32, n as i32, m as i32);
-    let plan = plan(device, spec, (m, n, k));
-    let label = format!(
-        "{plan:?} {}b g{} m={m} n={n} k={k}",
-        spec.bits, spec.group_size
-    );
-    let _ = &label;
 
     match plan {
         Plan::Qmv1 { rows_per_group } => {
@@ -560,7 +583,7 @@ pub fn call_affine_matmul_t(
             } else {
                 "affine_qmv1_r1_s2"
             };
-            let pipeline = load(name)?;
+            let pipeline = load_selecting(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
                 encoder,
@@ -580,10 +603,12 @@ pub fn call_affine_matmul_t(
                     ni
                 )
             );
+            set_rows(encoder);
+            // One vector per row of threadgroups.
             encoder.dispatch_thread_groups(
                 MTLSize {
                     width: ceil_div(n, rows_per_group),
-                    height: 1,
+                    height: m,
                     depth: 1,
                 },
                 MTLSize {
@@ -594,6 +619,11 @@ pub fn call_affine_matmul_t(
             );
         }
         Plan::Qmv => {
+            if rows.is_some() {
+                return Err(MetalKernelError::InvalidInput(
+                    "affine matmul: MLX's vector kernels cannot select rows".to_string(),
+                ));
+            }
             // One vector per threadgroup row, like MLX.
             let fast = n % 8 == 0 && k % qmv_fast_k_alignment(spec.bits) == 0;
             let name = if fast {
@@ -644,7 +674,7 @@ pub fn call_affine_matmul_t(
                 7 => "affine_qmv_wide_7",
                 _ => "affine_qmv_wide_8",
             };
-            let pipeline = load(name)?;
+            let pipeline = load_selecting(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
                 encoder,
@@ -665,6 +695,7 @@ pub fn call_affine_matmul_t(
                     mi
                 )
             );
+            set_rows(encoder);
             // 8 lanes reduce each row, so a threadgroup of 2 simdgroups covers 8 rows.
             encoder.dispatch_thread_groups(
                 MTLSize {
@@ -680,8 +711,8 @@ pub fn call_affine_matmul_t(
             );
         }
         Plan::Mma { wk, tm } => {
-            let name = mma_kernel_name(wk, tm);
-            let pipeline = load(name)?;
+            let name = mma_kernel_name(wk, tm)?;
+            let pipeline = load_selecting(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
                 encoder,
@@ -702,6 +733,7 @@ pub fn call_affine_matmul_t(
                     mi
                 )
             );
+            set_rows(encoder);
             encoder.dispatch_thread_groups(
                 MTLSize {
                     width: n / 8,
@@ -736,7 +768,7 @@ pub fn call_affine_matmul_t(
                 } else {
                     "affine_qmm_t_splitk_unaligned"
                 };
-                let pipeline = load(name)?;
+                let pipeline = load_selecting(name)?;
                 encoder.set_compute_pipeline_state(&pipeline);
                 debug_group!(
                     encoder,
@@ -758,6 +790,7 @@ pub fn call_affine_matmul_t(
                         k_partition as i32
                     )
                 );
+                set_rows(encoder);
                 encoder.dispatch_thread_groups(
                     MTLSize {
                         depth: split,
@@ -784,7 +817,7 @@ pub fn call_affine_matmul_t(
                 } else {
                     "affine_qmm_t_unaligned"
                 };
-                let pipeline = load(name)?;
+                let pipeline = load_selecting(name)?;
                 encoder.set_compute_pipeline_state(&pipeline);
                 debug_group!(
                     encoder,
@@ -805,6 +838,7 @@ pub fn call_affine_matmul_t(
                         mi
                     )
                 );
+                set_rows(encoder);
                 encoder.dispatch_thread_groups(tiles, group);
             }
         }

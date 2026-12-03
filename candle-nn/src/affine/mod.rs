@@ -78,14 +78,17 @@
 //! executes AVX2 code but does not report it).
 //!
 //! Metal tensors (feature `metal`) use dedicated GPU kernels (`candle_metal_kernels`) for every
-//! operation: matrix-vector kernels for a few activation rows, a tiled matrix-matrix kernel for
-//! more, an embedding gather and a dequantization kernel. Nothing is dequantized on the CPU and the
-//! packed weights are read directly, so a call costs the time of streaming the quantized weights
-//! once. [`AffineQTensor::quantize`] is the one exception, it runs on the CPU (it is meant for
-//! load time). The scales and biases may have a different float dtype than the activations. Row
-//! numbers that live on the GPU (`gather_dequantize`, `matmul_t_rows`) are not validated on the
-//! host, which would force a synchronization: rows that are out of range give zeros there, row
-//! numbers on the CPU are validated and uploaded as usual.
+//! operation: matrix-vector kernels for one activation row and for a few (the weights are read once
+//! for all the rows, with simdgroup matrices up to 48 rows), a tiled matrix-matrix kernel for more
+//! (split along the inner dimension when the product is too small to fill the GPU), an embedding
+//! gather and a dequantization kernel. `matmul_t_rows` runs the same product kernels on the
+//! selected rows of the matrix, which they read in place (one dispatch, no copy). Nothing is
+//! dequantized on the CPU and the packed weights are read directly, so a call costs the time of
+//! streaming the quantized weights once. [`AffineQTensor::quantize`] is the one exception, it runs
+//! on the CPU (it is meant for load time). The scales and biases may have a different float dtype
+//! than the activations. Row numbers that live on the GPU (`gather_dequantize`, `matmul_t_rows`)
+//! are not validated on the host, which would force a synchronization: rows that are out of range
+//! give zeros there, row numbers on the CPU are validated and uploaded as usual.
 //!
 //! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements

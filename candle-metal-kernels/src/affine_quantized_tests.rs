@@ -2,6 +2,7 @@
 //! a bit-by-bit decoder and f64 arithmetic.
 
 use super::*;
+use crate::kernels::affine_quantized::{dispatch_matmul, splitk_plan, Plan, Rows};
 use crate::metal::{Commands, ResidencySet};
 use core::ffi::c_void;
 use half::{bf16, f16};
@@ -11,25 +12,30 @@ fn device() -> Device {
     Device::system_default().unwrap()
 }
 
-fn commands(device: &Device) -> Commands {
-    let queue = device.new_command_queue().unwrap();
-    let residency_set = Arc::new(ResidencySet::new(device));
-    Commands::new(queue, &residency_set).unwrap()
+thread_local! {
+    // One command queue per test thread (creating one for every product made the tests slow).
+    static COMMANDS: Commands = {
+        let device = device();
+        let queue = device.new_command_queue().unwrap();
+        let residency_set = Arc::new(ResidencySet::new(&device));
+        Commands::new(queue, &residency_set).unwrap()
+    };
 }
 
 /// Encodes the kernels of `f`, runs them to completion and then reports their error: the
 /// encoder must be ended before a failure can unwind through the test.
 fn run(
-    device: &Device,
+    _device: &Device,
     f: impl FnOnce(&crate::metal::CommandsGuard<'_>) -> Result<(), MetalKernelError>,
 ) {
-    let commands = commands(device);
-    let result = {
-        let encoder = commands.command_encoder().unwrap();
-        f(&encoder)
-    };
-    commands.wait_until_completed().unwrap();
-    result.unwrap();
+    COMMANDS.with(|commands| {
+        let result = {
+            let encoder = commands.command_encoder().unwrap();
+            f(&encoder)
+        };
+        commands.wait_until_completed().unwrap();
+        result.unwrap();
+    })
 }
 
 fn new_buffer<T>(device: &Device, data: &[T]) -> Buffer {
@@ -361,45 +367,141 @@ fn reference_matmul(q: &HostQ, x: &[f64], m: usize, rows: &[usize]) -> (Vec<f64>
     (y, budget)
 }
 
-/// Runs the matmul of `q` with random activations of `m` rows and checks it against the reference
-/// with the error bound of the f32 accumulation (see `candle-nn/tests/affine_tests.rs`).
-fn check_matmul(rng: &mut Rng, device: &Device, kernels: &Kernels, q: &HostQ, m: usize) -> f64 {
+/// Row numbers for the tests of the selection of rows: random valid ones, repeated ones, the last
+/// row and numbers out of range (which select zeros).
+fn random_selection(rng: &mut Rng, n_src: usize, count: usize) -> Vec<u32> {
+    (0..count)
+        .map(|j| match j % 11 {
+            3 => n_src as u32,
+            7 => u32::MAX,
+            5 => (n_src - 1) as u32,
+            9 if j >= 2 => 0,
+            _ => (rng.next_u64() % n_src as u64) as u32,
+        })
+        .collect()
+}
+
+/// The workspace the tile kernel wants when it is forced for this product (the split-K sums), if
+/// the product has too few tiles to fill the GPU.
+fn forced_workspace(
+    device: &Device,
+    spec: AffineQuantSpec,
+    mnk: (usize, usize, usize),
+) -> Option<Buffer> {
+    splitk_plan(spec, mnk).map(|(split, _)| zero_buffer(device, split * mnk.0 * mnk.1 * 4))
+}
+
+/// Runs the product of `q` (all of it, or the rows `selection` of it) with random activations of
+/// `m` rows and checks it against the reference with the error bound of the f32 accumulation (see
+/// `candle-nn/tests/affine_tests.rs`). `forced` runs that kernel instead of the one the host chooses
+/// (the tile kernel with its split-K workspace if `splitk`). Returns the worst ratio of the error to
+/// the bound.
+#[allow(clippy::too_many_arguments)]
+fn check_product(
+    rng: &mut Rng,
+    device: &Device,
+    kernels: &Kernels,
+    q: &HostQ,
+    m: usize,
+    selection: Option<&[u32]>,
+    forced: Option<Plan>,
+    splitk: bool,
+) -> f64 {
     let spec = q.spec;
+    let n_out = selection.map_or(q.n, <[u32]>::len);
     let x: Vec<f64> = (0..m * q.k)
         .map(|_| round_to(spec.dtype, rng.normal()))
         .collect();
     let (w, s, b) = q.buffers(device);
     let xb = from_f64(spec.dtype, device, &x);
-    let out = zero_buffer(device, m * q.n * dtype_size(spec.dtype));
-    let workspace = workspace(device, spec, (m, q.n, q.k));
-    run(device, |encoder| {
-        call_affine_matmul_t(
+    let out = zero_buffer(device, m * n_out * dtype_size(spec.dtype));
+    let ids = selection.map(|ids| new_buffer(device, ids));
+    let mnk = (m, n_out, q.k);
+    let workspace = if forced == Some(Plan::Qmm) {
+        // The tile kernel and its split-K variant (when the product has few tiles).
+        splitk
+            .then(|| forced_workspace(device, spec, mnk))
+            .flatten()
+    } else {
+        workspace(device, spec, mnk)
+    };
+    run(device, |encoder| match (forced, &ids) {
+        (None, None) => call_affine_matmul_t(
             device,
             encoder,
             kernels,
             spec,
-            (m, q.n, q.k),
+            mnk,
             bo(&xb),
             bo(&w),
             bo(&s),
             bo(&b),
             bo(&out),
             workspace.as_ref(),
-        )
+        ),
+        (None, Some(ids)) => call_affine_matmul_t_rows(
+            device,
+            encoder,
+            kernels,
+            spec,
+            mnk,
+            q.n,
+            bo(&xb),
+            (bo(&w), bo(&s), bo(&b)),
+            bo(ids),
+            bo(&out),
+            workspace.as_ref(),
+        ),
+        (Some(plan), ids) => dispatch_matmul(
+            device,
+            encoder,
+            kernels,
+            spec,
+            plan,
+            mnk,
+            bo(&xb),
+            (bo(&w), bo(&s), bo(&b)),
+            ids.as_ref().map(|ids| Rows {
+                ids: bo(ids),
+                n_src: q.n,
+            }),
+            bo(&out),
+            workspace.as_ref(),
+        ),
     });
-    let got_all = to_f64(spec.dtype, &out, m * q.n);
-    // At most 40 columns are checked: the first rows, the last rows and random ones.
-    let mut rows: Vec<usize> = (0..q.n.min(6)).chain(q.n.saturating_sub(6)..q.n).collect();
-    while rows.len() < q.n.min(40) {
-        rows.push((rng.next_u64() % q.n as u64) as usize);
-    }
-    rows.sort_unstable();
-    rows.dedup();
-    let got: Vec<f64> = (0..m)
-        .flat_map(|mi| rows.iter().map(move |&r| (mi, r)))
-        .map(|(mi, r)| got_all[mi * q.n + r])
+    let got_all = to_f64(spec.dtype, &out, m * n_out);
+    // The columns that are checked: all of them, or the first and last ones and random ones.
+    let mut cols: Vec<usize> = (0..n_out.min(6))
+        .chain(n_out.saturating_sub(6)..n_out)
         .collect();
-    let (want, budget) = reference_matmul(q, &x, m, &rows);
+    while cols.len() < n_out.min(if selection.is_some() { 120 } else { 40 }) {
+        cols.push((rng.next_u64() % n_out as u64) as usize);
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    let got: Vec<f64> = (0..m)
+        .flat_map(|mi| cols.iter().map(move |&c| (mi, c)))
+        .map(|(mi, c)| got_all[mi * n_out + c])
+        .collect();
+    // The reference of the rows that exist; the others are rows of zeros.
+    let source_row = |c: usize| match selection {
+        None => Some(c),
+        Some(ids) => ((ids[c] as usize) < q.n).then_some(ids[c] as usize),
+    };
+    let existing: Vec<usize> = cols.iter().filter_map(|&c| source_row(c)).collect();
+    let (want_rows, budget_rows) = reference_matmul(q, &x, m, &existing);
+    let mut want = vec![0f64; m * cols.len()];
+    let mut budget = vec![0f64; m * cols.len()];
+    let mut next = 0;
+    for (ci, &c) in cols.iter().enumerate() {
+        if source_row(c).is_some() {
+            for mi in 0..m {
+                want[mi * cols.len() + ci] = want_rows[mi * existing.len() + next];
+                budget[mi * cols.len() + ci] = budget_rows[mi * existing.len() + next];
+            }
+            next += 1;
+        }
+    }
     let depth = (spec.group_size / 8 + q.k / spec.group_size + 8) as f64;
     let mut worst = 0f64;
     for i in 0..got.len() {
@@ -410,17 +512,21 @@ fn check_matmul(rng: &mut Rng, device: &Device, kernels: &Kernels, q: &HostQ, m:
         worst = worst.max(err / allowed);
         assert!(
             err <= allowed,
-            "{spec:?} m={m} n={} k={} element {i} (m {} row {}): got {} want {} (error {err:e} > {allowed:e}, budget {:e})",
-            q.n,
+            "{spec:?} {forced:?} selection={} m={m} n={n_out} k={} element {i} (m {} column {}): got {} want {} (error {err:e} > {allowed:e}, budget {:e})",
+            selection.is_some(),
             q.k,
-            i / rows.len(),
-            rows[i % rows.len()],
+            i / cols.len(),
+            cols[i % cols.len()],
             got[i],
             want[i],
             budget[i]
         );
     }
     worst
+}
+
+fn check_matmul(rng: &mut Rng, device: &Device, kernels: &Kernels, q: &HostQ, m: usize) -> f64 {
+    check_product(rng, device, kernels, q, m, None, None, false)
 }
 
 #[test]
@@ -482,6 +588,111 @@ fn matmul_matrix_kernel_all_formats() {
     eprintln!("[affine matmul, matrix kernel] worst error / allowed: {worst:.3}");
 }
 
+/// The kernels that can run a product of `m` rows with a matrix of `n` rows (the rows selected,
+/// if `selecting`), to test every one of them with every format, whichever the host would choose.
+fn legal_plans(
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+    selecting: bool,
+) -> Vec<Plan> {
+    let mut plans = vec![
+        Plan::Qmv1 { rows_per_group: 2 },
+        Plan::Qmv1 { rows_per_group: 4 },
+        Plan::Qmm,
+    ];
+    plans.extend((2..=8).map(|vecs| Plan::Wide { vecs }));
+    if !selecting {
+        plans.push(Plan::Qmv);
+    }
+    if spec.bits >= 2 && k % 128 == 0 && n % 8 == 0 {
+        plans.extend(
+            (1..=6)
+                .filter(|tm| m <= 8 * tm)
+                .map(|tm| Plan::Mma { wk: 8, tm }),
+        );
+        if m <= 8 {
+            plans.push(Plan::Mma { wk: 16, tm: 1 });
+        }
+    }
+    plans
+}
+
+/// Every kernel with every format, on the whole matrix and on a selection of its rows (with
+/// repeated rows and row numbers out of range), whichever kernel the host would choose.
+#[test]
+fn matmul_every_kernel() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(11);
+    let mut worst = 0f64;
+    let mut runs = 0;
+    for bits in SPECS_BITS {
+        for group_size in SPECS_GROUPS {
+            for (dtype, scale_dtype) in [
+                (DType::F16, DType::F16),
+                (DType::BF16, DType::BF16),
+                (DType::F32, DType::F32),
+                (DType::F32, DType::F16),
+            ] {
+                if bits != 4 && bits != 8 && dtype == DType::F32 && scale_dtype == DType::F16 {
+                    continue; // mixed dtypes are tested with two formats
+                }
+                let spec = AffineQuantSpec {
+                    bits,
+                    group_size,
+                    dtype,
+                    scale_dtype,
+                };
+                // A matrix of 48 rows of 256 values (the matrix kernel applies to it, and the tile
+                // kernel has a partial tile in each direction) and an awkward one.
+                for (n, k) in [(48usize, 256usize), (37, 7 * group_size)] {
+                    let q = HostQ::random(&mut rng, spec, n, k);
+                    for m in [1usize, 2, 5, 9, 17] {
+                        for count in [0usize, 8, 13] {
+                            // count 0: the whole matrix
+                            let selection =
+                                (count > 0).then(|| random_selection(&mut rng, n, count));
+                            let n_out = if count > 0 { count } else { n };
+                            for plan in legal_plans(spec, (m, n_out, k), count > 0) {
+                                // Matrix-matrix kernel: with and without split-K.
+                                for splitk in [false, true] {
+                                    if splitk && plan != Plan::Qmm {
+                                        continue;
+                                    }
+                                    worst = worst.max(check_product(
+                                        &mut rng,
+                                        &device,
+                                        &kernels,
+                                        &q,
+                                        m,
+                                        selection.as_deref(),
+                                        Some(plan),
+                                        splitk,
+                                    ));
+                                    runs += 1;
+                                }
+                            }
+                            // The choice of the host.
+                            worst = worst.max(check_product(
+                                &mut rng,
+                                &device,
+                                &kernels,
+                                &q,
+                                m,
+                                selection.as_deref(),
+                                None,
+                                false,
+                            ));
+                            runs += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("[affine matmul, every kernel] {runs} products, worst error / allowed: {worst:.3}");
+}
+
 #[test]
 fn matmul_production_shapes() {
     let device = device();
@@ -533,73 +744,6 @@ fn matmul_mixed_dtypes() {
     }
 }
 
-#[test]
-fn gather_rows_copies_packed_rows() {
-    let device = device();
-    let kernels = Kernels::new();
-    let mut rng = Rng(6);
-    for (bits, group_size, dtype) in [
-        (4usize, 64usize, DType::F16),
-        (3, 32, DType::BF16),
-        (8, 128, DType::F32),
-    ] {
-        let spec = AffineQuantSpec {
-            bits,
-            group_size,
-            dtype,
-            scale_dtype: dtype,
-        };
-        let (n, k) = (30, 256);
-        let q = HostQ::random(&mut rng, spec, n, k);
-        let (w, s, b) = q.buffers(&device);
-        let ids: Vec<u32> = vec![29, 0, 5, 5, 30, u32::MAX, 12];
-        let ids_buf = new_buffer(&device, &ids);
-        let row_words = k * bits / 32;
-        let groups = k / group_size;
-        let ow = zero_buffer(&device, ids.len() * row_words * 4);
-        let os = zero_buffer(&device, ids.len() * groups * dtype_size(dtype));
-        let ob = zero_buffer(&device, ids.len() * groups * dtype_size(dtype));
-        run(&device, |encoder| {
-            call_affine_gather_rows(
-                &device,
-                encoder,
-                &kernels,
-                spec,
-                (n, k),
-                ids.len(),
-                (bo(&w), bo(&s), bo(&b)),
-                bo(&ids_buf),
-                (bo(&ow), bo(&os), bo(&ob)),
-            )
-        });
-        let got_w = read::<u32>(&ow, ids.len() * row_words);
-        let got_s = to_f64(dtype, &os, ids.len() * groups);
-        let got_b = to_f64(dtype, &ob, ids.len() * groups);
-        for (j, &id) in ids.iter().enumerate() {
-            for t in 0..row_words {
-                let want = if (id as usize) < n {
-                    q.words[id as usize * row_words + t]
-                } else {
-                    0
-                };
-                assert_eq!(got_w[j * row_words + t], want, "{spec:?} id {id} word {t}");
-            }
-            for t in 0..groups {
-                let (ws, wb) = if (id as usize) < n {
-                    (
-                        q.scales[id as usize * groups + t],
-                        q.biases[id as usize * groups + t],
-                    )
-                } else {
-                    (0.0, 0.0)
-                };
-                assert_eq!(got_s[j * groups + t], ws);
-                assert_eq!(got_b[j * groups + t], wb);
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Bounds
 // ---------------------------------------------------------------------------------------------
@@ -636,57 +780,63 @@ fn dtype_bytes(dtype: DType, v: &[f64]) -> Vec<u8> {
     }
 }
 
-/// Runs the product with every input and the output in exact-size windows of larger buffers whose
-/// surroundings are poisoned. Returns the bytes of the result and whether the poison around the
-/// output is untouched.
+/// Runs the product (of all of `q`, or of the rows `selection` of it) with every input and the
+/// output in exact-size windows of larger buffers whose surroundings are poisoned. Returns the
+/// bytes of the result and whether the poison around the output is untouched.
 ///
-/// `x_missing` values are cut off the end of the window of the activations, which makes a kernel
-/// read the poison (the negative control of the test below).
+/// `x_missing` values are cut off the end of the window of the activations, and `ids_missing` row
+/// numbers off the end of the one of the selection, which makes a kernel read the poison (the
+/// negative control of the test below).
 fn run_windowed_matmul(
     device: &Device,
     kernels: &Kernels,
     q: &HostQ,
     x: &[f64],
     m: usize,
-    x_missing: usize,
+    selection: Option<&[u32]>,
+    (x_missing, ids_missing): (usize, usize),
 ) -> (Vec<u8>, bool) {
     let spec = q.spec;
+    let n_out = selection.map_or(q.n, <[u32]>::len);
     let (wb, wo) = windowed(device, &as_bytes(&q.words));
     let (sb, so) = windowed(device, &dtype_bytes(spec.scale_dtype, &q.scales));
     let (bb, bo_) = windowed(device, &dtype_bytes(spec.scale_dtype, &q.biases));
     let (xb, xo) = windowed(device, &dtype_bytes(spec.dtype, &x[..x.len() - x_missing]));
-    let out_bytes = m * q.n * dtype_size(spec.dtype);
+    let ids = selection.map(|ids| windowed(device, &as_bytes(&ids[..ids.len() - ids_missing])));
+    let out_bytes = m * n_out * dtype_size(spec.dtype);
     let (ob, oo) = windowed(device, &vec![0u8; out_bytes]);
-    let workspace = workspace(device, spec, (m, q.n, q.k));
-    run(device, |encoder| {
-        call_affine_matmul_t(
+    let workspace = workspace(device, spec, (m, n_out, q.k));
+    let at = |buffer, offset_in_bytes| BufferOffset {
+        buffer,
+        offset_in_bytes,
+    };
+    run(device, |encoder| match &ids {
+        None => call_affine_matmul_t(
             device,
             encoder,
             kernels,
             spec,
-            (m, q.n, q.k),
-            BufferOffset {
-                buffer: &xb,
-                offset_in_bytes: xo,
-            },
-            BufferOffset {
-                buffer: &wb,
-                offset_in_bytes: wo,
-            },
-            BufferOffset {
-                buffer: &sb,
-                offset_in_bytes: so,
-            },
-            BufferOffset {
-                buffer: &bb,
-                offset_in_bytes: bo_,
-            },
-            BufferOffset {
-                buffer: &ob,
-                offset_in_bytes: oo,
-            },
+            (m, n_out, q.k),
+            at(&xb, xo),
+            at(&wb, wo),
+            at(&sb, so),
+            at(&bb, bo_),
+            at(&ob, oo),
             workspace.as_ref(),
-        )
+        ),
+        Some((ids, io)) => call_affine_matmul_t_rows(
+            device,
+            encoder,
+            kernels,
+            spec,
+            (m, n_out, q.k),
+            q.n,
+            at(&xb, xo),
+            (at(&wb, wo), at(&sb, so), at(&bb, bo_)),
+            at(ids, *io),
+            at(&ob, oo),
+            workspace.as_ref(),
+        ),
     });
     let all = read::<u8>(&ob, PAD + out_bytes + PAD);
     let intact =
@@ -694,35 +844,58 @@ fn run_windowed_matmul(
     (all[PAD..PAD + out_bytes].to_vec(), intact)
 }
 
-fn run_plain_matmul(device: &Device, kernels: &Kernels, q: &HostQ, x: &[f64], m: usize) -> Vec<u8> {
+fn run_plain_matmul(
+    device: &Device,
+    kernels: &Kernels,
+    q: &HostQ,
+    x: &[f64],
+    m: usize,
+    selection: Option<&[u32]>,
+) -> Vec<u8> {
     let spec = q.spec;
+    let n_out = selection.map_or(q.n, <[u32]>::len);
     let (w, s, b) = q.buffers(device);
     let xb = from_f64(spec.dtype, device, x);
-    let out_bytes = m * q.n * dtype_size(spec.dtype);
+    let ids = selection.map(|ids| new_buffer(device, ids));
+    let out_bytes = m * n_out * dtype_size(spec.dtype);
     let out = zero_buffer(device, out_bytes);
-    let workspace = workspace(device, spec, (m, q.n, q.k));
-    run(device, |encoder| {
-        call_affine_matmul_t(
+    let workspace = workspace(device, spec, (m, n_out, q.k));
+    run(device, |encoder| match &ids {
+        None => call_affine_matmul_t(
             device,
             encoder,
             kernels,
             spec,
-            (m, q.n, q.k),
+            (m, n_out, q.k),
             bo(&xb),
             bo(&w),
             bo(&s),
             bo(&b),
             bo(&out),
             workspace.as_ref(),
-        )
+        ),
+        Some(ids) => call_affine_matmul_t_rows(
+            device,
+            encoder,
+            kernels,
+            spec,
+            (m, n_out, q.k),
+            q.n,
+            bo(&xb),
+            (bo(&w), bo(&s), bo(&b)),
+            bo(ids),
+            bo(&out),
+            workspace.as_ref(),
+        ),
     });
     read::<u8>(&out, out_bytes)
 }
 
 /// The kernels neither read nor write outside the buffers they are given: with the inputs and the
 /// output in exact windows of poisoned buffers (NaN scales, biases and activations, all-ones packed
-/// values) the result is bit for bit the result with clean buffers, and the poison around the output
-/// is intact. K = 896 is not a multiple of the largest block (512 values) of the vector kernels.
+/// values and row numbers) the result is bit for bit the result with clean buffers, and the poison
+/// around the output is intact. K = 896 is not a multiple of the largest block (512 values) of the
+/// vector kernels. The same for a selection of rows of the matrix.
 #[test]
 fn kernels_stay_in_bounds() {
     let device = device();
@@ -747,22 +920,39 @@ fn kernels_stay_in_bounds() {
                 let x: Vec<f64> = (0..m * k)
                     .map(|_| round_to(DType::F16, rng.normal()))
                     .collect();
-                let want = run_plain_matmul(&device, &kernels, &q, &x, m);
-                let (got, intact) = run_windowed_matmul(&device, &kernels, &q, &x, m, 0);
-                assert!(
-                    intact,
-                    "bits={bits} n={n} k={k} m={m}: a kernel wrote outside its output"
-                );
-                assert!(
-                    got == want,
-                    "bits={bits} n={n} k={k} m={m}: result depends on memory around the inputs"
-                );
-                // The test would notice a read past the end of the activations.
-                let (short, _) = run_windowed_matmul(&device, &kernels, &q, &x, m, 8);
-                assert!(
-                    short != want,
-                    "bits={bits} n={n} k={k} m={m}: the poison does not reach the result"
-                );
+                // The whole matrix, and a selection of 13 (not a multiple of anything) of its rows
+                // that includes a row number out of range.
+                let selection = random_selection(&mut rng, n, 13);
+                for selection in [None, Some(&selection[..])] {
+                    let what = format!(
+                        "bits={bits} n={n} k={k} m={m} selection={}",
+                        selection.is_some()
+                    );
+                    let want = run_plain_matmul(&device, &kernels, &q, &x, m, selection);
+                    let (got, intact) =
+                        run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (0, 0));
+                    assert!(intact, "{what}: a kernel wrote outside its output");
+                    assert!(
+                        got == want,
+                        "{what}: result depends on memory around the inputs"
+                    );
+                    // The test would notice a read past the end of the activations, or of the
+                    // row numbers (which are then out of range: zeros).
+                    let (short, _) =
+                        run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (8, 0));
+                    assert!(
+                        short != want,
+                        "{what}: the poison does not reach the result"
+                    );
+                    if selection.is_some() {
+                        let (short, _) =
+                            run_windowed_matmul(&device, &kernels, &q, &x, m, selection, (0, 2));
+                        assert!(
+                            short != want,
+                            "{what}: the poison does not reach the result through the row numbers"
+                        );
+                    }
+                }
             }
         }
     }
