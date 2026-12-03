@@ -4,11 +4,14 @@ use crate::metal::{
 };
 use crate::MetalKernelError;
 use block2::RcBlock;
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2::{
+    rc::{autoreleasepool, Retained},
+    runtime::ProtocolObject,
+};
 use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 // Use Retained when appropriate. Gives us a more elegant way of handling memory (peaks) than autoreleasepool.
@@ -18,9 +21,13 @@ pub type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
 const DEFAULT_CANDLE_METAL_COMPUTE_PER_BUFFER: usize = 50;
 
 fn create_command_buffer(command_queue: &CommandQueue) -> Result<CommandBuffer, MetalKernelError> {
-    command_queue.commandBuffer().map(CommandBuffer::new).ok_or(
-        MetalKernelError::FailedToCreateResource("CommandBuffer".to_string()),
-    )
+    // `commandBuffer` returns an autoreleased object: do not leave it to a pool that may never
+    // be drained (see the note on `Retained` above).
+    autoreleasepool(|_| {
+        command_queue.commandBuffer().map(CommandBuffer::new).ok_or(
+            MetalKernelError::FailedToCreateResource("CommandBuffer".to_string()),
+        )
+    })
 }
 
 /// RAII guard for compute command encoder operations.
@@ -96,9 +103,64 @@ impl Drop for BlitCommandsGuard<'_> {
     }
 }
 
+/// Tells how much of the work encoded on a queue is known to have completed.
+///
+/// Every time a compute or blit encoder is acquired from [`Commands`] the *encoded* counter is
+/// incremented, so the value identifies a position in the stream of work. When a command buffer
+/// is committed, a completion handler records the encoded counter at that time; once the buffer
+/// has completed (and, the queue being FIFO, everything before it), all work up to that position
+/// has finished on the GPU. [`SubmissionClock::completed`] is the latest such position.
+///
+/// A resource that was last handed to the encoder when the encoded counter was `s` can safely be
+/// freed (or removed from a residency set, or written by the CPU) once
+/// `completed() >= s`: no queued or running kernel can still use it. The allocator uses this to
+/// delay releasing buffers that may still be in use by queued work.
+#[derive(Debug, Default)]
+pub struct SubmissionClock {
+    encoded: AtomicU64,
+    completed: AtomicU64,
+}
+
+impl SubmissionClock {
+    /// A clock for a queue that has not encoded anything yet: `completed() == encoded() == 0`.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Position of the most recently acquired encoder.
+    pub fn encoded(&self) -> u64 {
+        self.encoded.load(Ordering::Acquire)
+    }
+
+    /// Latest position such that all work encoded up to it has completed.
+    pub fn completed(&self) -> u64 {
+        self.completed.load(Ordering::Acquire)
+    }
+
+    /// True when every encoder acquired so far has completed.
+    pub fn is_idle(&self) -> bool {
+        self.completed() >= self.encoded()
+    }
+
+    pub(crate) fn begin_encoding(&self) {
+        self.encoded.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Records that everything encoded up to `seq` has completed.
+    pub fn mark_completed(&self, seq: u64) {
+        self.completed.fetch_max(seq, Ordering::AcqRel);
+    }
+}
+
+/// A committed command buffer and the position of the encoded counter when it was committed.
+struct InFlight {
+    cb: CommandBuffer,
+    seq: u64,
+}
+
 struct EntryState {
     current: CommandBuffer,
-    in_flight: Vec<CommandBuffer>,
+    in_flight: Vec<InFlight>,
     current_encoder: Option<ComputeCommandEncoder>,
 }
 
@@ -123,6 +185,12 @@ pub struct Commands {
     /// Global cross-encoder output map. Maps buffer pointer to the fence of the last encoder
     /// that wrote it, enabling cross-command-buffer ordering for HazardTrackingModeUntracked.
     prev_ce_outputs: PrevCeOutputs,
+    /// Residency set attached to the queue. Allocation changes staged on it are committed right
+    /// before every command buffer is committed, so allocations made before a kernel was encoded
+    /// are resident before that kernel runs, while a burst of allocations pays for one commit.
+    residency_set: ResidencySet,
+    /// Progress of the encoded work, see [`SubmissionClock`].
+    clock: Arc<SubmissionClock>,
 }
 
 unsafe impl Send for Commands {}
@@ -154,7 +222,14 @@ impl Commands {
             compute_per_buffer,
             device,
             prev_ce_outputs: Arc::new(Mutex::new(HashMap::new())),
+            residency_set: residency_set.clone(),
+            clock: SubmissionClock::new(),
         })
+    }
+
+    /// The clock that tells how much of the encoded work has completed.
+    pub fn clock(&self) -> Arc<SubmissionClock> {
+        Arc::clone(&self.clock)
     }
 
     pub fn command_encoder(&self) -> Result<CommandsGuard<'_>, MetalKernelError> {
@@ -165,6 +240,8 @@ impl Commands {
         if flush {
             self.commit_swap_locked(&mut state_guard, 1)?;
         }
+        // After a possible flush: this encoder belongs to the command buffer that is now current.
+        self.clock.begin_encoding();
 
         if state_guard.current_encoder.is_none() {
             let fence = Arc::new(Fence::new(&self.device));
@@ -197,6 +274,7 @@ impl Commands {
         if flush {
             self.commit_swap_locked(&mut state_guard, 1)?;
         }
+        self.clock.begin_encoding();
 
         // End compute encoder before starting blit.
         if let Some(enc) = state_guard.current_encoder.take() {
@@ -228,6 +306,13 @@ impl Commands {
         })
     }
 
+    /// Number of buffers whose last writer has not been seen to complete yet (see
+    /// `PrevCeOutputs`). Only meant for tests.
+    #[cfg(test)]
+    pub(crate) fn tracked_outputs(&self) -> usize {
+        self.prev_ce_outputs.lock().unwrap().len()
+    }
+
     pub fn wait_until_completed(&self) -> Result<(), MetalKernelError> {
         self.flush_and_wait()
     }
@@ -245,10 +330,13 @@ impl Commands {
         // CBs are guaranteed complete when the last one is. Calling waitUntilCompleted on
         // each CB individually pays OS notification latency (~1-2ms) N times unnecessarily.
         if let Some(last) = to_wait.last() {
-            Self::ensure_completed(last)?;
+            self.ensure_completed(&last.cb)?;
+            // Do not wait for the completion handler to run: callers rely on this being visible
+            // as soon as we return.
+            self.clock.mark_completed(last.seq);
         }
         // Check earlier CBs for errors (no need to block — they're already done).
-        for cb in &to_wait[..to_wait.len().saturating_sub(1)] {
+        for InFlight { cb, .. } in &to_wait[..to_wait.len().saturating_sub(1)] {
             if cb.status() == MTLCommandBufferStatus::Error {
                 let msg = cb
                     .error()
@@ -258,8 +346,9 @@ impl Commands {
             }
         }
 
-        self.prev_ce_outputs.lock()?.clear();
-
+        // `prev_ce_outputs` is not cleared here: other threads may have submitted encoders since
+        // the snapshot above, and dropping their entries would let later encoders run concurrently
+        // with them. Every encoder removes its own entries when its command buffer completes.
         Ok(())
     }
 
@@ -267,18 +356,19 @@ impl Commands {
     /// [`Self::wait_until_completed`] waits on the last in-flight buffer, which a concurrent
     /// `flush_and_wait` on another thread may already have taken, returning before our work ran.
     pub fn flush_and_wait_current(&self) -> Result<(), MetalKernelError> {
-        let cb = {
+        let last = {
             let mut state = self.state.lock()?;
             self.commit_swap_locked(&mut state, 0)?;
-            state.in_flight.last().cloned()
+            state.in_flight.last().map(|f| (f.cb.clone(), f.seq))
         };
-        if let Some(cb) = cb {
-            Self::ensure_completed(&cb)?;
+        if let Some((cb, seq)) = last {
+            self.ensure_completed(&cb)?;
+            self.clock.mark_completed(seq);
             // queue is FIFO: everything committed before cb is done too
             let mut state = self.state.lock()?;
             state
                 .in_flight
-                .retain(|c| c.status() != MTLCommandBufferStatus::Completed);
+                .retain(|f| f.cb.status() != MTLCommandBufferStatus::Completed);
         }
         Ok(())
     }
@@ -300,23 +390,32 @@ impl Commands {
             self.end_encoding(enc);
         }
 
+        // Everything encoded so far is in this command buffer or in one committed before it.
+        let seq = self.clock.encoded();
         match state.current.status() {
             MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued => {
+                // Make staged allocations resident before the work that uses them is submitted.
+                self.residency_set.flush();
+                let clock = Arc::clone(&self.clock);
+                state
+                    .current
+                    .add_completed_handler(move || clock.mark_completed(seq));
                 state.current.commit();
             }
             _ => {}
         }
         let new_cb = create_command_buffer(&self.command_queue)?;
         let old_cb = std::mem::replace(&mut state.current, new_cb);
-        state.in_flight.push(old_cb);
+        state.in_flight.push(InFlight { cb: old_cb, seq });
         self.compute_count.store(reset_to, Ordering::Release);
 
         Ok(())
     }
 
-    fn ensure_completed(cb: &CommandBuffer) -> Result<(), MetalKernelError> {
+    fn ensure_completed(&self, cb: &CommandBuffer) -> Result<(), MetalKernelError> {
         match cb.status() {
             MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued => {
+                self.residency_set.flush();
                 cb.commit();
                 cb.wait_until_completed();
             }

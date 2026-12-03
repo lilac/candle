@@ -2,8 +2,8 @@ use crate::{DType, Result};
 
 use candle_metal_kernels::{
     metal::{
-        BlitCommandsGuard, Buffer, BufferMap, Commands, CommandsGuard, Device, MTLResourceOptions,
-        ResidencySet,
+        Allocator, AllocatorStats, BlitCommandsGuard, Buffer, Commands, CommandsGuard, Device,
+        ResidencySet, StorageKind,
     },
     Kernels,
 };
@@ -38,24 +38,14 @@ pub struct MetalDevice {
 
     pub(crate) commands: Arc<Commands>,
 
-    /// Simple allocator struct.
-    /// The buffers are stored in size buckets since ML tends to use similar shapes over and over.
-    /// We store the buffers in [`Arc`] because it's much faster than Obj-c internal ref counting
-    /// (could be linked to FFI communication overhead).
+    /// Caching buffer allocator: buffers return to a bounded cache when their last reference is
+    /// dropped, small ones are sub-allocated from heaps, residency-set updates are batched per
+    /// submission. See [`candle_metal_kernels::metal::Allocator`].
     ///
-    /// Whenever a buffer has a strong_count==1, we can reuse it, it means it was dropped in the
-    /// graph calculation, and only we the allocator kept a reference to it, therefore it's free
-    /// to be reused. However, in order for this to work, we need to guarantee the order of
-    /// operation, so that this buffer is not being used by another kernel at the same time.
-    /// Arc is the CPU reference count, it doesn't mean anything on the GPU side of things.
-    ///
-    /// Whenever we actually allocate a new buffer, we make a full sweep to clean up unused buffers
-    /// (strong_count = 1).
-    pub(crate) buffers: Arc<RwLock<BufferMap>>,
-
-    /// Same as `buffers` but uses `PRIVATE_RESOURCE_OPTIONS` (StorageModePrivate on macOS).
-    /// Intermediate compute buffers don't need CPU access so Private avoids coherency overhead.
-    pub(crate) private_buffers: Arc<RwLock<BufferMap>>,
+    /// Whether a recycled buffer may be handed out again while earlier kernels that use it are
+    /// still queued is settled by the encoder's hazard tracking (barriers within an encoder,
+    /// fences across encoders), as it always was; the CPU never writes into a recycled buffer.
+    pub(crate) allocator: Allocator,
 
     /// Simple keeper struct to keep track of the already compiled kernels so we can reuse them.
     /// Heavily used by [`candle_metal_kernels`]
@@ -67,18 +57,6 @@ pub struct MetalDevice {
     /// Residency set registered on the command queue.
     pub(crate) residency_set: Arc<ResidencySet>,
 }
-
-// Resource options used for creating buffers. Shared storage mode allows both CPU and GPU to access the buffer.
-pub const RESOURCE_OPTIONS: MTLResourceOptions = objc2_metal::MTLResourceOptions(
-    MTLResourceOptions::StorageModeShared.0 | MTLResourceOptions::HazardTrackingModeUntracked.0,
-);
-// Resource options used for `new_private_buffer`. This uses `private` where supported.
-#[cfg(target_os = "ios")]
-pub const PRIVATE_RESOURCE_OPTIONS: MTLResourceOptions = RESOURCE_OPTIONS;
-#[cfg(not(target_os = "ios"))]
-pub const PRIVATE_RESOURCE_OPTIONS: MTLResourceOptions = objc2_metal::MTLResourceOptions(
-    MTLResourceOptions::StorageModePrivate.0 | MTLResourceOptions::HazardTrackingModeUntracked.0,
-);
 
 impl std::fmt::Debug for MetalDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -103,32 +81,6 @@ impl MetalDevice {
         &self.device
     }
 
-    fn drop_unused_buffers(&self) -> Result<()> {
-        let mut buffers = self.buffers.write().map_err(MetalError::from)?;
-        for subbuffers in buffers.values_mut() {
-            subbuffers.retain(|s| {
-                if Arc::strong_count(s) == 1 {
-                    self.residency_set.remove(s);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        let mut private_buffers = self.private_buffers.write().map_err(MetalError::from)?;
-        for subbuffers in private_buffers.values_mut() {
-            subbuffers.retain(|s| {
-                if Arc::strong_count(s) == 1 {
-                    self.residency_set.remove(s);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        Ok(())
-    }
-
     pub fn command_encoder<'a>(&'a self) -> Result<CommandsGuard<'a>> {
         let command_encoder = self.commands.command_encoder().map_err(MetalError::from)?;
         Ok(command_encoder)
@@ -142,12 +94,15 @@ impl MetalDevice {
         Ok(command_encoder)
     }
 
+    /// Commits all queued work and waits for it to complete.
+    ///
+    /// Idle buffers stay in the allocator's bounded cache (see [`MetalDevice::trim_cache`]);
+    /// only blocks that were given up while work using them was still queued are released now.
     pub fn wait_until_completed(&self) -> Result<()> {
         self.commands
             .wait_until_completed()
             .map_err(MetalError::from)?;
-
-        self.drop_unused_buffers()?;
+        self.allocator.reap();
         Ok(())
     }
 
@@ -156,8 +111,7 @@ impl MetalDevice {
         self.commands
             .flush_and_wait_current()
             .map_err(MetalError::from)?;
-
-        self.drop_unused_buffers()?;
+        self.allocator.reap();
         Ok(())
     }
 
@@ -194,6 +148,9 @@ impl MetalDevice {
     ///
     /// Uses StorageModePrivate on macOS for faster GPU access (no CPU coherency overhead).
     /// Falls back to StorageModeShared on iOS where Private is not always available.
+    ///
+    /// The buffer is rounded up to a size class and served from the allocator's cache when
+    /// possible; when its last reference is dropped it returns to the cache.
     pub fn new_buffer(
         &self,
         element_count: usize,
@@ -201,26 +158,16 @@ impl MetalDevice {
         _name: &str,
     ) -> Result<Arc<Buffer>> {
         let size = element_count * dtype.size_in_bytes();
-        let mut buffers = self.private_buffers.write().map_err(MetalError::from)?;
-        if let Some(b) = find_available_buffer(size, &buffers) {
-            return Ok(b.clone());
-        }
-        let size = buf_size(size);
-        let subbuffers = buffers.entry(size).or_insert(vec![]);
-
-        let new_buffer = self
-            .device
-            .new_buffer(size, PRIVATE_RESOURCE_OPTIONS)
-            .map_err(MetalError::from)?;
-        let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
-        subbuffers.push(new_buffer.clone());
-        Ok(new_buffer)
+        Ok(self
+            .allocator
+            .alloc(StorageKind::Private, size)
+            .map_err(MetalError::from)?)
     }
 
     /// Creates a new private buffer (not necessarily zeroed).
     ///
-    /// This is intentionally not in the Metal buffer pool to allow the efficient implementation of persistent buffers.
+    /// This is intentionally not in the Metal buffer pool to allow the efficient implementation of persistent buffers:
+    /// the buffer has exactly the requested size and is released, not recycled, when dropped.
     pub fn new_private_buffer(
         &self,
         element_count: usize,
@@ -228,33 +175,29 @@ impl MetalDevice {
         _name: &str,
     ) -> Result<Arc<Buffer>> {
         let size = element_count * dtype.size_in_bytes();
-        let buffer = self
-            .device
-            .new_buffer(size, PRIVATE_RESOURCE_OPTIONS)
-            .map_err(MetalError::from)?;
-        let buffer = Arc::new(buffer);
-        self.residency_set.insert(&buffer);
-        Ok(buffer)
+        Ok(self
+            .allocator
+            .alloc_persistent(StorageKind::Private, size)
+            .map_err(MetalError::from)?)
     }
 
     /// Creates a new buffer from data.
     ///
     /// Does not require synchronization, as [newBufferWithBytes](https://developer.apple.com/documentation/metal/mtldevice/1433429-newbufferwithbytes)
     /// allocates the buffer and copies over the existing data before returning the MTLBuffer.
+    ///
+    /// The buffer has exactly `size_of_val(data)` bytes (or the minimum block size when `data`
+    /// is empty). It is never taken from the recycling cache and is released, not recycled,
+    /// when dropped.
     pub fn new_buffer_with_data<T>(&self, data: &[T]) -> Result<Arc<Buffer>> {
-        let size = core::mem::size_of_val(data);
-        let new_buffer = self
-            .device
-            .new_buffer_with_data(data.as_ptr().cast(), size, RESOURCE_OPTIONS)
-            .map_err(MetalError::from)?;
-        let mut buffers = self.buffers.write().map_err(MetalError::from)?;
-
-        let subbuffers = buffers.entry(size).or_insert(vec![]);
-
-        let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
-        subbuffers.push(new_buffer.clone());
-        Ok(new_buffer)
+        // SAFETY: the buffer API deals in plain bytes; `T` is a plain numeric element type.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), core::mem::size_of_val(data))
+        };
+        Ok(self
+            .allocator
+            .alloc_with_data(bytes)
+            .map_err(MetalError::from)?)
     }
 
     pub fn allocate_zeros(&self, size_in_bytes: usize) -> Result<Arc<Buffer>> {
@@ -281,24 +224,57 @@ impl MetalDevice {
         Ok(buffer)
     }
 
-    /// The critical allocator algorithm
+    /// Allocates a shared (CPU and GPU accessible) buffer of at least `size` bytes, not
+    /// necessarily zeroed. Served from the allocator's cache when possible.
     pub fn allocate_buffer(&self, size: usize) -> Result<Arc<Buffer>> {
-        let mut buffers = self.buffers.write().map_err(MetalError::from)?;
-        if let Some(b) = find_available_buffer(size, &buffers) {
-            // Cloning also ensures we increment the strong count
-            return Ok(b.clone());
-        }
-        let size = buf_size(size);
-        let subbuffers = buffers.entry(size).or_insert(vec![]);
+        Ok(self
+            .allocator
+            .alloc(StorageKind::Shared, size)
+            .map_err(MetalError::from)?)
+    }
 
-        let new_buffer = self
-            .device
-            .new_buffer(size, RESOURCE_OPTIONS)
-            .map_err(MetalError::from)?;
-        let new_buffer = Arc::new(new_buffer);
-        self.residency_set.insert(&new_buffer);
-        subbuffers.push(new_buffer.clone());
-        Ok(new_buffer)
+    /// The device's buffer allocator.
+    pub fn allocator(&self) -> &Allocator {
+        &self.allocator
+    }
+
+    /// A snapshot of the buffer allocator's accounting: bytes in use and cached, peaks, hit
+    /// and eviction counters.
+    pub fn allocator_stats(&self) -> AllocatorStats {
+        self.allocator.stats()
+    }
+
+    /// The maximum number of bytes of idle buffers the allocator keeps for reuse.
+    ///
+    /// Defaults to 1/8 of the device's recommended working set, or to
+    /// `CANDLE_METAL_CACHE_LIMIT_MB` when that is set.
+    pub fn cache_limit(&self) -> usize {
+        self.allocator.cache_limit()
+    }
+
+    /// Sets the maximum number of bytes of idle buffers kept for reuse (`0` disables
+    /// caching), evicting the least recently used ones if the cache is now over the limit.
+    /// Returns the previous limit.
+    pub fn set_cache_limit(&self, bytes: usize) -> usize {
+        self.allocator.set_cache_limit(bytes)
+    }
+
+    /// Releases cached idle buffers, least recently used first, until at most `keep_bytes` of
+    /// them remain, and returns the number of bytes released. `trim_cache(0)` (or
+    /// [`MetalDevice::clear_cache`]) gives all idle memory back to the system.
+    ///
+    /// Waits for the work queued so far to complete first: memory that queued kernels may still
+    /// use cannot be released before they are done. Buffers that tensors still reference are not
+    /// affected.
+    pub fn trim_cache(&self, keep_bytes: usize) -> usize {
+        // Best effort: if the wait fails the memory is released as soon as the work completes.
+        let _ = self.commands.wait_until_completed();
+        self.allocator.trim(keep_bytes)
+    }
+
+    /// Releases all cached idle buffers; see [`MetalDevice::trim_cache`].
+    pub fn clear_cache(&self) -> usize {
+        self.allocator.trim(0)
     }
 
     /// Create a metal GPU capture trace on [`path`].
@@ -324,10 +300,6 @@ impl MetalDevice {
     }
 }
 
-fn buf_size(size: usize) -> usize {
-    size.next_power_of_two()
-}
-
 /// Applies the [`BufferBuilder`] label, clearing any stale label on a reused pooled buffer.
 #[cfg(feature = "metal-debug-labels")]
 #[inline]
@@ -347,7 +319,7 @@ enum BufferInit<'a> {
     Data(DataUpload<'a>),
 }
 
-/// Builder for `MTLBuffer` allocations; pool reuse handled by [`MetalDevice`].
+/// Builder for `MTLBuffer` allocations; recycling handled by the [`MetalDevice`] allocator.
 pub struct BufferBuilder<'a> {
     device: &'a MetalDevice,
     label: Option<&'a str>,
@@ -368,24 +340,27 @@ impl<'a> BufferBuilder<'a> {
         }
     }
 
-    /// Allocate elem_count * dtype size bytes, uninitialized, private storage.
+    /// Allocate elem_count * dtype size bytes, uninitialized, private storage. The block is
+    /// rounded up to a size class and recycled when dropped.
     pub fn with_size_for(self, elem_count: usize, dtype: DType) -> ReadyBufferBuilder<'a> {
         self.ready(BufferInit::Typed { elem_count, dtype })
     }
 
-    /// Allocate size bytes, uninitialized, shared storage.
+    /// Allocate size bytes, uninitialized, shared storage. The block is rounded up to a size
+    /// class and recycled when dropped.
     pub fn with_size(self, size: usize) -> ReadyBufferBuilder<'a> {
         self.ready(BufferInit::Size(size))
     }
 
-    /// Allocate size bytes, zero-filled, shared storage. Pool rounding may make
+    /// Allocate size bytes, zero-filled, shared storage. Size-class rounding may make
     /// the allocation larger than size; the extra bytes are also zeroed.
     pub fn with_zeros(self, size: usize) -> ReadyBufferBuilder<'a> {
         self.ready(BufferInit::Zeros(size))
     }
 
-    /// Allocate a shared buffer initialized from data. Always allocates; does not
-    /// reuse the pool.
+    /// Allocate a shared buffer of exactly `size_of_val(data)` bytes initialized from data.
+    /// Always allocates a fresh block (never reuses recycled memory, which the CPU must not
+    /// write into while queued GPU work may still use it) and releases it when dropped.
     pub fn with_data<T>(self, data: &'a [T]) -> ReadyBufferBuilder<'a> {
         self.ready(BufferInit::Data(Box::new(move |device| {
             device.new_buffer_with_data(data)
@@ -425,53 +400,4 @@ impl<'a> ReadyBufferBuilder<'a> {
         buffer_label(&buffer, self.label);
         Ok(buffer)
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_buf_size_exact_powers_of_two() {
-        assert_eq!(buf_size(1), 1);
-        assert_eq!(buf_size(2), 2);
-        assert_eq!(buf_size(4), 4);
-        assert_eq!(buf_size(8), 8);
-        assert_eq!(buf_size(16), 16);
-        assert_eq!(buf_size(1024), 1024);
-    }
-
-    #[test]
-    fn test_buf_size_rounds_up() {
-        assert_eq!(buf_size(3), 4);
-        assert_eq!(buf_size(5), 8);
-        assert_eq!(buf_size(6), 8);
-        assert_eq!(buf_size(7), 8);
-        assert_eq!(buf_size(9), 16);
-        assert_eq!(buf_size(1000), 1024);
-        assert_eq!(buf_size(1025), 2048);
-    }
-
-    #[test]
-    fn test_buf_size_bf16_f16_scalar() {
-        // BF16 and F16 are 2 bytes per element. A scalar tensor requests
-        // a 2-byte buffer. This must not be rounded down to 1.
-        assert_eq!(buf_size(2), 2);
-    }
-}
-
-fn find_available_buffer(size: usize, buffers: &BufferMap) -> Option<Arc<Buffer>> {
-    let mut best_buffer: Option<&Arc<Buffer>> = None;
-    let mut best_buffer_size = usize::MAX;
-    for (buffer_size, subbuffers) in buffers.iter() {
-        if buffer_size >= &size && buffer_size < &best_buffer_size {
-            for sub in subbuffers {
-                if Arc::strong_count(sub) == 1 {
-                    best_buffer = Some(sub);
-                    best_buffer_size = *buffer_size;
-                }
-            }
-        }
-    }
-    best_buffer.cloned()
 }

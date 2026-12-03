@@ -5,7 +5,7 @@ use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvT
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, CpuStorageRef, DType, Error, Layout, Result, Shape};
 use candle_metal_kernels::{
-    metal::{Buffer, Commands, Device, ResidencySet},
+    metal::{Allocator, AllocatorConfig, Buffer, Commands, Device, ResidencySet},
     BufferOffset, CallConvTranspose2dCfg, Kernels, RESOURCE_OPTIONS,
 };
 use objc2_foundation::NSRange;
@@ -13,7 +13,6 @@ use objc2_foundation::NSRange;
 use objc2_foundation::NSString;
 #[cfg(feature = "metal-debug-labels")]
 use objc2_metal::MTLCommandQueue;
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
@@ -1792,10 +1791,14 @@ impl BackendStorage for MetalStorage {
             )
         }
         if src_s == d2 && dst_s == d2 {
+            let length = d1 * d2 * self.dtype.size_in_bytes();
+            if length == 0 {
+                // Metal rejects zero-sized blits.
+                return Ok(());
+            }
             let mut blit = self.device.blit_command_encoder()?;
             blit.set_label("copy2d_contiguous");
             let src_offset = src_o * self.dtype.size_in_bytes();
-            let length = d1 * d2 * self.dtype.size_in_bytes();
             let dst_offset = dst_o * dst.dtype().size_in_bytes();
             blit.copy_from_buffer(&self.buffer, src_offset, dst.buffer(), dst_offset, length);
         } else {
@@ -1836,10 +1839,14 @@ impl BackendStorage for MetalStorage {
 
     fn copy_strided_src(&self, dst: &mut Self, dst_offset: usize, src_l: &Layout) -> Result<()> {
         if src_l.is_contiguous() && self.dtype == dst.dtype() {
+            let length = src_l.shape().elem_count() * self.dtype.size_in_bytes();
+            if length == 0 {
+                // Metal rejects zero-sized blits.
+                return Ok(());
+            }
             let mut blit = self.device.blit_command_encoder()?;
             blit.set_label("copy_contiguous");
             let src_offset = src_l.start_offset() * self.dtype.size_in_bytes();
-            let length = src_l.shape().elem_count() * self.dtype.size_in_bytes();
             let dst_offset = dst_offset * dst.dtype().size_in_bytes();
             blit.copy_from_buffer(&self.buffer, src_offset, dst.buffer(), dst_offset, length);
         } else {
@@ -2002,6 +2009,10 @@ impl MetalStorage {
 
     pub(crate) fn to_cpu<T: Clone>(&self) -> Result<Vec<T>> {
         let size = self.count * self.dtype.size_in_bytes();
+        if size == 0 {
+            // Nothing to copy (and Metal rejects zero-sized blits).
+            return Ok(Vec::new());
+        }
         let buffer = self
             .device
             .new_buffer_builder()
@@ -2040,12 +2051,17 @@ impl BackendDevice for MetalDevice {
         residency_set.insert(&seed_buf);
         let seed = Arc::new(Mutex::new(seed_buf));
         let commands = Commands::new(command_queue, &residency_set).map_err(MetalError::from)?;
+        let allocator = Allocator::with_clock(
+            &device,
+            &residency_set,
+            AllocatorConfig::for_device(&device),
+            commands.clock(),
+        );
         Ok(Self {
             id: DeviceId::new(),
             device,
             commands: Arc::new(commands),
-            buffers: Arc::new(RwLock::new(HashMap::new())),
-            private_buffers: Arc::new(RwLock::new(HashMap::new())),
+            allocator,
             kernels,
             seed,
             seed_value: Arc::new(RwLock::new(299792458)),
