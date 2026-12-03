@@ -78,6 +78,8 @@ mod dequant;
 mod format;
 mod generic;
 mod qmm;
+#[cfg(target_arch = "aarch64")]
+mod qmm_neon;
 mod quantize;
 
 use candle::{bail, DType, Device, Result, Tensor};
