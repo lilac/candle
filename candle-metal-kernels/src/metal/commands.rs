@@ -233,6 +233,13 @@ impl Commands {
         })
     }
 
+    /// Number of buffers whose last writer has not been seen to complete yet (see
+    /// `PrevCeOutputs`). Only meant for tests.
+    #[cfg(test)]
+    pub(crate) fn tracked_outputs(&self) -> usize {
+        self.prev_ce_outputs.lock().unwrap().len()
+    }
+
     pub fn wait_until_completed(&self) -> Result<(), MetalKernelError> {
         self.flush_and_wait()
     }
@@ -263,8 +270,9 @@ impl Commands {
             }
         }
 
-        self.prev_ce_outputs.lock()?.clear();
-
+        // `prev_ce_outputs` is not cleared here: other threads may have submitted encoders since
+        // the snapshot above, and dropping their entries would let later encoders run concurrently
+        // with them. Every encoder removes its own entries when its command buffer completes.
         Ok(())
     }
 

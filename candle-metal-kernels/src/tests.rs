@@ -2912,3 +2912,36 @@ fn allocator_reuse_is_ordered_after_queued_work() {
     }
     assert!(alloc.stats().hits as usize >= iterations - 1);
 }
+
+/// Encoders forget the buffers they wrote once their command buffer has completed (compute and
+/// blit alike), without anything having to clear the map from the outside.
+#[test]
+fn commands_forget_outputs_of_completed_encoders() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = commands(&dev);
+    let len = 1024;
+    let a = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    let b = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &a, 3f32).unwrap();
+    }
+    {
+        let mut blit = commands.blit_command_encoder().unwrap();
+        blit.copy_from_buffer(&a, 0, &b, 0, len * 4);
+    }
+    assert!(commands.tracked_outputs() >= 2);
+    commands.wait_until_completed().unwrap();
+    assert!(read_to_vec::<f32>(&b, len).iter().all(|&v| v == 3.0));
+    // The completion handlers run on a Metal thread shortly after the command buffer completes.
+    let start = std::time::Instant::now();
+    while commands.tracked_outputs() != 0 {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{} outputs are still tracked",
+            commands.tracked_outputs()
+        );
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+}

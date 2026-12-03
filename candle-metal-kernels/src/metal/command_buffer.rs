@@ -44,7 +44,10 @@ impl CommandBuffer {
     ) -> BlitCommandEncoder {
         self.as_ref()
             .blitCommandEncoder()
-            .map(|raw| BlitCommandEncoder::new(raw, Arc::clone(fence), Arc::clone(prev_ce_outputs)))
+            .map(|raw| {
+                BlitCommandEncoder::new(raw, Arc::clone(fence), Arc::clone(prev_ce_outputs))
+                    .with_command_buffer(self.raw.clone())
+            })
             .unwrap()
     }
 

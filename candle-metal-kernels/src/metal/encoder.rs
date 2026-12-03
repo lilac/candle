@@ -1,4 +1,5 @@
 use crate::metal::{Buffer, ComputePipeline, Fence};
+use block2::RcBlock;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
@@ -8,7 +9,7 @@ use objc2_metal::{
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
-    ptr,
+    ptr::{self, NonNull},
     sync::{Arc, Mutex},
 };
 
@@ -221,6 +222,8 @@ impl ComputeCommandEncoder {
 
 pub struct BlitCommandEncoder {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>,
+    /// Retained so we can register a completion handler on this CB (see `end_encoding`).
+    command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// Per-encoder fence, updated at end_encoding.
     fence: Arc<Fence>,
     /// Shared global cross-encoder output map.
@@ -243,10 +246,21 @@ impl BlitCommandEncoder {
     ) -> BlitCommandEncoder {
         BlitCommandEncoder {
             raw,
+            command_buffer: None,
             fence,
             prev_ce_outputs,
             tracked_outputs: Vec::new(),
         }
+    }
+
+    /// Lets the encoder remove its entries from the cross-encoder output map once its command
+    /// buffer has completed.
+    pub(crate) fn with_command_buffer(
+        mut self,
+        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    ) -> Self {
+        self.command_buffer = Some(command_buffer);
+        self
     }
 
     /// Wait for a fence before continuing execution.
@@ -271,6 +285,25 @@ impl BlitCommandEncoder {
             let mut map = self.prev_ce_outputs.lock().unwrap();
             for &out in &self.tracked_outputs {
                 map.insert(out, Arc::clone(&self.fence));
+            }
+        }
+
+        // Forget them again once the GPU is done with this encoder, like compute encoders do.
+        if let Some(command_buffer) = &self.command_buffer {
+            if !self.tracked_outputs.is_empty() {
+                let outputs = self.tracked_outputs.clone();
+                let fence = Arc::clone(&self.fence);
+                let map = Arc::clone(&self.prev_ce_outputs);
+                let block =
+                    RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                        let mut map = map.lock().unwrap();
+                        for out in &outputs {
+                            if map.get(out).is_some_and(|f| Arc::ptr_eq(f, &fence)) {
+                                map.remove(out);
+                            }
+                        }
+                    });
+                unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
             }
         }
     }
