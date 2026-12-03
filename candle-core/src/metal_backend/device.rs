@@ -96,12 +96,13 @@ impl MetalDevice {
 
     /// Commits all queued work and waits for it to complete.
     ///
-    /// This does not give any memory back: idle buffers stay in the allocator's bounded cache
-    /// (see [`MetalDevice::trim_cache`]).
+    /// Idle buffers stay in the allocator's bounded cache (see [`MetalDevice::trim_cache`]);
+    /// only blocks that were given up while work using them was still queued are released now.
     pub fn wait_until_completed(&self) -> Result<()> {
         self.commands
             .wait_until_completed()
             .map_err(MetalError::from)?;
+        self.allocator.reap();
         Ok(())
     }
 
@@ -110,6 +111,7 @@ impl MetalDevice {
         self.commands
             .flush_and_wait_current()
             .map_err(MetalError::from)?;
+        self.allocator.reap();
         Ok(())
     }
 
@@ -261,8 +263,12 @@ impl MetalDevice {
     /// them remain, and returns the number of bytes released. `trim_cache(0)` (or
     /// [`MetalDevice::clear_cache`]) gives all idle memory back to the system.
     ///
-    /// Buffers that tensors still reference are not affected.
+    /// Waits for the work queued so far to complete first: memory that queued kernels may still
+    /// use cannot be released before they are done. Buffers that tensors still reference are not
+    /// affected.
     pub fn trim_cache(&self, keep_bytes: usize) -> usize {
+        // Best effort: if the wait fails the memory is released as soon as the work completes.
+        let _ = self.commands.wait_until_completed();
         self.allocator.trim(keep_bytes)
     }
 

@@ -5,7 +5,7 @@ use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvT
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, CpuStorageRef, DType, Error, Layout, Result, Shape};
 use candle_metal_kernels::{
-    metal::{Allocator, Buffer, Commands, Device, ResidencySet},
+    metal::{Allocator, AllocatorConfig, Buffer, Commands, Device, ResidencySet},
     BufferOffset, CallConvTranspose2dCfg, Kernels, RESOURCE_OPTIONS,
 };
 use objc2_foundation::NSRange;
@@ -2039,7 +2039,12 @@ impl BackendDevice for MetalDevice {
         residency_set.insert(&seed_buf);
         let seed = Arc::new(Mutex::new(seed_buf));
         let commands = Commands::new(command_queue, &residency_set).map_err(MetalError::from)?;
-        let allocator = Allocator::new(&device, &residency_set);
+        let allocator = Allocator::with_clock(
+            &device,
+            &residency_set,
+            AllocatorConfig::for_device(&device),
+            commands.clock(),
+        );
         Ok(Self {
             id: DeviceId::new(),
             device,
