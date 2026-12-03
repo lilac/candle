@@ -58,8 +58,12 @@ impl From<String> for KernelName {
     }
 }
 
-type Libraries = HashMap<Source, Library>;
-type Pipelines = HashMap<(Source, KernelName, Option<ConstantValues>), ComputePipeline>;
+/// Preprocessor definitions (`#define NAME value` lines) that are prepended to a library source
+/// before it is compiled. Libraries compiled with different definitions are distinct.
+pub type Defines = Option<&'static str>;
+
+type Libraries = HashMap<(Source, Defines), Library>;
+type Pipelines = HashMap<(Source, Defines, KernelName, Option<ConstantValues>), ComputePipeline>;
 
 #[derive(Debug)]
 pub struct Kernels {
@@ -111,23 +115,43 @@ impl Kernels {
         device: &Device,
         source: Source,
     ) -> Result<Library, MetalKernelError> {
-        if let Some(lib) = self.libraries.read()?.get(&source) {
+        self.load_library_with_defines(device, source, None)
+    }
+
+    /// Like [`Self::load_library`] for a source that is specialized by preprocessor definitions:
+    /// `defines` is prepended to the source text, so a template-style `.metal` file can be
+    /// compiled for a particular set of parameters (bit width, data type, ...) on first use
+    /// instead of instantiating every combination in one big library. Every distinct `defines`
+    /// string gives a separate cached library.
+    pub fn load_library_with_defines(
+        &self,
+        device: &Device,
+        source: Source,
+        defines: Defines,
+    ) -> Result<Library, MetalKernelError> {
+        let key = (source, defines);
+        if let Some(lib) = self.libraries.read()?.get(&key) {
             return Ok(lib.clone());
         }
 
         let mut libraries = self.libraries.write()?;
         // Recheck after acquiring the write lock in case another thread inserted it.
-        if let Some(lib) = libraries.get(&source) {
+        if let Some(lib) = libraries.get(&key) {
             Ok(lib.clone())
         } else {
             let lib = {
                 let source_content = self.get_library_source(source);
                 let compile_options = get_compile_options();
-                device
-                    .new_library_with_source(source_content, Some(&compile_options))
-                    .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))?
+                match defines {
+                    None => device.new_library_with_source(source_content, Some(&compile_options)),
+                    Some(defines) => device.new_library_with_source(
+                        &format!("{defines}\n{source_content}"),
+                        Some(&compile_options),
+                    ),
+                }
+                .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))?
             };
-            libraries.insert(source, lib.clone());
+            libraries.insert(key, lib.clone());
             Ok(lib)
         }
     }
@@ -136,11 +160,12 @@ impl Kernels {
         &self,
         device: &Device,
         source: Source,
+        defines: Defines,
         name: &str,
         constants: Option<&ConstantValues>,
     ) -> Result<Function, MetalKernelError> {
         let func = self
-            .load_library(device, source)?
+            .load_library_with_defines(device, source, defines)?
             .get_function(name, constants)?;
         Ok(func)
     }
@@ -155,7 +180,20 @@ impl Kernels {
         name: impl Into<KernelName>,
         constants: Option<ConstantValues>,
     ) -> Result<ComputePipeline, MetalKernelError> {
-        let key = (source, name.into(), constants);
+        self.load_pipeline_with_defines(device, source, None, name, constants)
+    }
+
+    /// Like [`Self::load_pipeline_with_constants`] for a source specialized by preprocessor
+    /// definitions, see [`Self::load_library_with_defines`].
+    pub fn load_pipeline_with_defines(
+        &self,
+        device: &Device,
+        source: Source,
+        defines: Defines,
+        name: impl Into<KernelName>,
+        constants: Option<ConstantValues>,
+    ) -> Result<ComputePipeline, MetalKernelError> {
+        let key = (source, defines, name.into(), constants);
         if let Some(pipeline) = self.pipelines.read()?.get(&key) {
             return Ok(pipeline.clone());
         }
@@ -165,12 +203,13 @@ impl Kernels {
         if let Some(pipeline) = pipelines.get(&key) {
             Ok(pipeline.clone())
         } else {
-            let (source, name, constants) = key;
-            let func = self.load_function(device, source, name.as_ref(), constants.as_ref())?;
+            let (source, defines, name, constants) = key;
+            let func =
+                self.load_function(device, source, defines, name.as_ref(), constants.as_ref())?;
             let pipeline = device
                 .new_compute_pipeline_state_with_function(&func)
                 .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
-            pipelines.insert((source, name, constants), pipeline.clone());
+            pipelines.insert((source, defines, name, constants), pipeline.clone());
 
             Ok(pipeline)
         }
@@ -216,6 +255,35 @@ fn get_compile_options() -> Retained<MTLCompileOptions> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn libraries_with_different_defines_are_distinct() {
+        const A: &str = "#define CANDLE_TEST_DEFINE 1\n";
+        const B: &str = "#define CANDLE_TEST_DEFINE 2\n";
+        let device = Device::system_default().unwrap();
+        let kernels = Kernels::new();
+        let plain = kernels
+            .load_pipeline(&device, Source::Unary, "cos_f32")
+            .unwrap();
+        let a = kernels
+            .load_pipeline_with_defines(&device, Source::Unary, Some(A), "cos_f32", None)
+            .unwrap();
+        let a_again = kernels
+            .load_pipeline_with_defines(&device, Source::Unary, Some(A), "cos_f32", None)
+            .unwrap();
+        let b = kernels
+            .load_pipeline_with_defines(&device, Source::Unary, Some(B), "cos_f32", None)
+            .unwrap();
+        assert!(std::ptr::eq(a.as_ref(), a_again.as_ref()));
+        assert!(!std::ptr::eq(a.as_ref(), plain.as_ref()));
+        assert!(!std::ptr::eq(a.as_ref(), b.as_ref()));
+        assert_eq!(kernels.libraries.read().unwrap().len(), 3);
+        assert_eq!(kernels.pipelines.read().unwrap().len(), 3);
+        // A definition that the source does not use is ignored, a broken one is reported.
+        assert!(kernels
+            .load_pipeline_with_defines(&device, Source::Unary, Some("#define\n"), "cos_f32", None)
+            .is_err());
+    }
 
     #[test]
     fn concurrent_cache_loads_insert_once() {
