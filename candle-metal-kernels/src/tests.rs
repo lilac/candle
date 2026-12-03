@@ -2491,3 +2491,42 @@ fn residency_set_batch_insert_remove() {
     set.remove_batch(std::iter::empty());
     assert_eq!(raw.allocationCount(), base);
 }
+
+#[test]
+fn residency_set_staged_changes_are_flushed_on_commit() {
+    let device = device();
+    let queue = device.new_command_queue().unwrap();
+    let set = ResidencySet::new(&device);
+    let commands = Commands::new(queue, &set).unwrap();
+    if !set.is_enabled() {
+        return;
+    }
+
+    let bufs: Vec<Buffer> = (0..3).map(|i| new_buffer(&device, &[i as f32])).collect();
+    assert!(!set.has_pending());
+    for buf in &bufs {
+        set.stage_insert(buf);
+    }
+    assert!(set.has_pending());
+    // Staging does not commit: nothing happens until a flush...
+    set.flush();
+    assert!(!set.has_pending());
+    // ...and flushing a clean set is a no-op.
+    set.flush();
+
+    for buf in &bufs {
+        set.stage_remove(buf);
+    }
+    assert!(set.has_pending());
+    // Committing a command buffer flushes the staged changes first.
+    drop(commands.command_encoder().unwrap());
+    commands.flush().unwrap();
+    assert!(!set.has_pending());
+    commands.wait_until_completed().unwrap();
+
+    // Immediate inserts also clear the pending flag.
+    set.stage_insert(&bufs[0]);
+    set.insert(&bufs[1]);
+    assert!(!set.has_pending());
+    set.remove_batch(&bufs[..2]);
+}

@@ -123,6 +123,10 @@ pub struct Commands {
     /// Global cross-encoder output map. Maps buffer pointer to the fence of the last encoder
     /// that wrote it, enabling cross-command-buffer ordering for HazardTrackingModeUntracked.
     prev_ce_outputs: PrevCeOutputs,
+    /// Residency set attached to the queue. Allocation changes staged on it are committed right
+    /// before every command buffer is committed, so allocations made before a kernel was encoded
+    /// are resident before that kernel runs, while a burst of allocations pays for one commit.
+    residency_set: ResidencySet,
 }
 
 unsafe impl Send for Commands {}
@@ -154,6 +158,7 @@ impl Commands {
             compute_per_buffer,
             device,
             prev_ce_outputs: Arc::new(Mutex::new(HashMap::new())),
+            residency_set: residency_set.clone(),
         })
     }
 
@@ -245,7 +250,7 @@ impl Commands {
         // CBs are guaranteed complete when the last one is. Calling waitUntilCompleted on
         // each CB individually pays OS notification latency (~1-2ms) N times unnecessarily.
         if let Some(last) = to_wait.last() {
-            Self::ensure_completed(last)?;
+            self.ensure_completed(last)?;
         }
         // Check earlier CBs for errors (no need to block — they're already done).
         for cb in &to_wait[..to_wait.len().saturating_sub(1)] {
@@ -273,7 +278,7 @@ impl Commands {
             state.in_flight.last().cloned()
         };
         if let Some(cb) = cb {
-            Self::ensure_completed(&cb)?;
+            self.ensure_completed(&cb)?;
             // queue is FIFO: everything committed before cb is done too
             let mut state = self.state.lock()?;
             state
@@ -302,6 +307,8 @@ impl Commands {
 
         match state.current.status() {
             MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued => {
+                // Make staged allocations resident before the work that uses them is submitted.
+                self.residency_set.flush();
                 state.current.commit();
             }
             _ => {}
@@ -314,9 +321,10 @@ impl Commands {
         Ok(())
     }
 
-    fn ensure_completed(cb: &CommandBuffer) -> Result<(), MetalKernelError> {
+    fn ensure_completed(&self, cb: &CommandBuffer) -> Result<(), MetalKernelError> {
         match cb.status() {
             MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued => {
+                self.residency_set.flush();
                 cb.commit();
                 cb.wait_until_completed();
             }
