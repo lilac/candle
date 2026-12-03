@@ -14,12 +14,27 @@
 //! Shapes are `NxK` (`N` output rows, `K` inputs). One JSON line per measurement is printed with
 //! the median and the 10th percentile of the time per product, and the weight bytes per second.
 //! Run it on a quiet machine: other GPU work makes the numbers meaningless.
+//!
+//! `--op dequantize`, `--op gather` and `--op rows` time the other kernels instead (independent
+//! operations on distinct weights, `--chain` of them per command buffer):
+//!
+//! ```text
+//! cargo run --release --example affine_benchmarks -- --op dequantize --shapes 36864x1024 --bits 8
+//! cargo run --release --example affine_benchmarks -- --op gather --shapes 36864x1024 --bits 8 \
+//!     --ids 1,16,64,512,2000
+//! cargo run --release --example affine_benchmarks -- --op rows --shapes 36864x1024 --bits 8 \
+//!     --ids 64,512,2000 --ms 1,4,16
+//! ```
+//!
+//! `gather` copies the dequantized rows; `rows` multiplies the activations by the selected rows of
+//! the matrix, which is what `AffineQTensor::matmul_t_rows` does on a GPU.
 
 use anyhow::{bail, Result};
 use candle_metal_kernels::metal::{CommandBuffer, Device};
 use candle_metal_kernels::{
-    affine_matmul_t_workspace_bytes, call_affine_matmul_t, AffineQuantSpec, BufferOffset, DType,
-    Kernels, RESOURCE_OPTIONS,
+    affine_matmul_t_workspace_bytes, call_affine_dequantize, call_affine_gather_dequantize,
+    call_affine_matmul_t, call_affine_matmul_t_rows, AffineQuantSpec, BufferOffset, DType, Kernels,
+    RESOURCE_OPTIONS,
 };
 use clap::Parser;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
@@ -49,6 +64,13 @@ struct Args {
     /// Megabytes of distinct weights to cycle through.
     #[arg(long, default_value_t = 256.0)]
     footprint_mb: f64,
+    /// `matmul` (a dependent chain), `dequantize` (a whole matrix), `gather` (an embedding lookup
+    /// of `--ids` rows) or `rows` (the product with `--ids` selected rows of the matrix).
+    #[arg(long, default_value = "matmul")]
+    op: String,
+    /// Numbers of rows looked up by `gather` and scored by `rows`.
+    #[arg(long, default_value = "1,16,64,512,2000")]
+    ids: String,
 }
 
 struct Rng(u64);
@@ -140,6 +162,19 @@ fn main() -> Result<()> {
                 buffer(&to_bytes(dtype, &scales))?,
                 buffer(&to_bytes(dtype, &biases))?,
             ));
+        }
+        if args.op != "matmul" {
+            run_other_op(
+                &args,
+                &device,
+                &queue,
+                &kernels,
+                spec,
+                (n, k),
+                &weights,
+                &mut rng,
+            )?;
+            continue;
         }
         let max_m = args
             .ms
@@ -235,4 +270,159 @@ fn serde_json_line(
         args.chain,
         set_bytes / (gpu_median * 1e-6) / 1e9
     )
+}
+
+type Weights = (
+    candle_metal_kernels::metal::Buffer,
+    candle_metal_kernels::metal::Buffer,
+    candle_metal_kernels::metal::Buffer,
+);
+
+/// Times `--op dequantize|gather|rows`: `--chain` independent operations in one command buffer
+/// (distinct weights, other rows for every operation), the GPU time of the buffer divided by their
+/// number.
+#[allow(clippy::too_many_arguments)]
+fn run_other_op(
+    args: &Args,
+    device: &Device,
+    queue: &candle_metal_kernels::metal::CommandQueue,
+    kernels: &Kernels,
+    spec: AffineQuantSpec,
+    (n, k): (usize, usize),
+    weights: &[Weights],
+    rng: &mut Rng,
+) -> Result<()> {
+    let esize = match spec.dtype {
+        DType::F32 => 4,
+        _ => 2,
+    };
+    let alloc = |bytes: usize| device.new_buffer(bytes.max(16), RESOURCE_OPTIONS);
+    let row_bytes = k * args.bits / 8;
+    let groups = k / args.group;
+    let counts: Vec<usize> = if args.op == "dequantize" {
+        vec![n]
+    } else {
+        args.ids.split(',').map(|v| v.parse().unwrap()).collect()
+    };
+    let ms: Vec<usize> = if args.op == "rows" {
+        args.ms.split(',').map(|m| m.parse().unwrap()).collect()
+    } else {
+        vec![0]
+    };
+    let max_m = ms.iter().copied().max().unwrap_or(0).max(1);
+    let x_bytes = to_bytes(spec.dtype, &vec![0.25f32; max_m * k]);
+    let x = device.new_buffer_with_data(
+        x_bytes.as_ptr() as *const _,
+        x_bytes.len(),
+        RESOURCE_OPTIONS,
+    )?;
+    for count in counts {
+        // Every operation of the chain looks up other rows, drawn again for every command buffer
+        // (a lookup that repeats itself would find its rows in a cache).
+        let ids_buf = device.new_buffer(args.chain * count.max(1) * 4, RESOURCE_OPTIONS)?;
+        // Outputs (two, alternating, so that consecutive operations do not write the same bytes).
+        let outs = [alloc(count * k * esize)?, alloc(count * k * esize)?];
+        for &m in &ms {
+            let results = [alloc(m * count * esize)?, alloc(m * count * esize)?];
+            let workspace_bytes = if args.op == "rows" {
+                affine_matmul_t_workspace_bytes(device, spec, (m, count, k))
+            } else {
+                0
+            };
+            let workspace = if workspace_bytes > 0 {
+                Some(device.new_buffer(workspace_bytes, RESOURCE_OPTIONS)?)
+            } else {
+                None
+            };
+            let mut gpu = Vec::new();
+            for rep in 0..args.reps + 20 {
+                let draw = ids_buf.contents() as *mut u32;
+                for j in 0..args.chain * count {
+                    // SAFETY: the buffer holds `chain * count` u32 values and no command buffer
+                    // that uses it is running (each repetition waits for its own).
+                    unsafe { draw.add(j).write((rng.next() % n as u64) as u32) };
+                }
+                let cb = CommandBuffer::new(queue.commandBuffer().expect("command buffer"));
+                let encoder = cb.compute_command_encoder_no_fence();
+                for i in 0..args.chain {
+                    let (w, s, b) = &weights[i % weights.len()];
+                    let at = BufferOffset::zero_offset;
+                    let ids = BufferOffset {
+                        buffer: &ids_buf,
+                        offset_in_bytes: i * count * 4,
+                    };
+                    match args.op.as_str() {
+                        "dequantize" => call_affine_dequantize(
+                            device,
+                            &encoder,
+                            kernels,
+                            spec,
+                            n * k,
+                            at(w),
+                            at(s),
+                            at(b),
+                            at(&outs[i % 2]),
+                        )?,
+                        "gather" => call_affine_gather_dequantize(
+                            device,
+                            &encoder,
+                            kernels,
+                            spec,
+                            (n, k),
+                            count,
+                            at(w),
+                            at(s),
+                            at(b),
+                            ids,
+                            at(&outs[i % 2]),
+                        )?,
+                        "rows" => call_affine_matmul_t_rows(
+                            device,
+                            &encoder,
+                            kernels,
+                            spec,
+                            (m, count, k),
+                            n,
+                            at(&x),
+                            (at(w), at(s), at(b)),
+                            ids,
+                            at(&results[i % 2]),
+                            workspace.as_ref(),
+                        )?,
+                        other => bail!("unknown --op {other}"),
+                    }
+                }
+                encoder.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                if let Some(e) = cb.error() {
+                    bail!("command buffer failed: {e}");
+                }
+                if rep >= 20 {
+                    gpu.push(
+                        (cb.as_ref().GPUEndTime() - cb.as_ref().GPUStartTime()) * 1e6
+                            / args.chain as f64,
+                    );
+                }
+            }
+            // Bytes that have to move: the packed rows with their scales and biases, plus the
+            // dequantized output of `dequantize` and `gather`.
+            let moved = match args.op.as_str() {
+                "dequantize" | "gather" => count * (row_bytes + 2 * groups * esize + k * esize),
+                _ => count * (row_bytes + 2 * groups * esize),
+            } as f64;
+            let median = quantile(&mut gpu, 0.5);
+            let p10 = quantile(&mut gpu, 0.1);
+            println!(
+                "{{\"op\":\"{}\",\"n\":{n},\"k\":{k},\"rows\":{count},\"m\":{m},\"bits\":{},\"group\":{},\"dtype\":\"{}\",\"chain\":{},\"gpu_us\":{median:.2},\"gpu_p10_us\":{p10:.2},\"gbps\":{:.0}}}",
+                args.op,
+                args.bits,
+                args.group,
+                args.dtype,
+                args.chain,
+                moved / (median * 1e-6) / 1e9
+            );
+        }
+    }
+    Ok(())
 }
