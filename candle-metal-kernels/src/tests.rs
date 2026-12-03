@@ -1,5 +1,5 @@
 use super::*;
-use crate::metal::{Commands, ResidencySet};
+use crate::metal::{Allocator, AllocatorConfig, Commands, ResidencySet, StorageKind};
 use core::ffi::c_void;
 use half::{bf16, f16};
 use rand::prelude::SliceRandom;
@@ -2529,4 +2529,386 @@ fn residency_set_staged_changes_are_flushed_on_commit() {
     set.insert(&bufs[1]);
     assert!(!set.has_pending());
     set.remove_batch(&bufs[..2]);
+}
+
+fn allocator_with(
+    device: &Device,
+    residency_set: &ResidencySet,
+    configure: impl FnOnce(&mut AllocatorConfig),
+) -> Allocator {
+    let mut config = AllocatorConfig::for_device(device);
+    configure(&mut config);
+    Allocator::with_config(device, residency_set, config)
+}
+
+fn test_allocator(device: &Device, cache_limit: usize) -> Allocator {
+    let residency_set = ResidencySet::new(device);
+    allocator_with(device, &residency_set, |c| c.cache_limit = cache_limit)
+}
+
+#[test]
+fn allocator_recycles_blocks_on_last_drop() {
+    let dev = device();
+    let alloc = test_allocator(&dev, 64 << 20);
+    let a = alloc.alloc(StorageKind::Private, 100_000).unwrap();
+    assert_eq!(a.length(), alloc.class_size(100_000).unwrap());
+    let len = a.length();
+    let ptr = a.raw_ptr();
+    let stats = alloc.stats();
+    assert_eq!((stats.active_bytes, stats.cache_bytes), (len, 0));
+    assert_eq!((stats.hits, stats.misses), (0, 1));
+
+    // Still referenced: nothing is recycled yet.
+    let a2 = Arc::clone(&a);
+    drop(a);
+    assert_eq!(alloc.stats().cache_bytes, 0);
+    drop(a2);
+    let stats = alloc.stats();
+    assert_eq!((stats.active_bytes, stats.active_buffers), (0, 0));
+    assert_eq!((stats.cache_bytes, stats.cached_buffers), (len, 1));
+
+    // A request of the same class gets the very same MTLBuffer back.
+    let b = alloc.alloc(StorageKind::Private, 110_000).unwrap();
+    assert_eq!(b.raw_ptr(), ptr);
+    let stats = alloc.stats();
+    assert_eq!((stats.hits, stats.misses), (1, 1));
+    assert_eq!((stats.cache_bytes, stats.active_bytes), (0, len));
+    drop(b);
+
+    // Shared and private blocks are cached separately, other classes are not touched.
+    let c = alloc.alloc(StorageKind::Shared, 100_000).unwrap();
+    assert_ne!(c.raw_ptr(), ptr);
+    let d = alloc.alloc(StorageKind::Private, 200_000).unwrap();
+    assert_ne!(d.raw_ptr(), ptr);
+    assert_eq!(alloc.stats().hits, 1);
+}
+
+#[test]
+fn allocator_handles_degenerate_sizes() {
+    let dev = device();
+    let alloc = test_allocator(&dev, 64 << 20);
+    let empty = alloc.alloc(StorageKind::Private, 0).unwrap();
+    assert!(empty.length() >= 1);
+    let one = alloc.alloc(StorageKind::Shared, 1).unwrap();
+    assert!(one.length() >= 1);
+    assert!(alloc.alloc(StorageKind::Shared, usize::MAX / 2).is_err());
+    // A failed request leaves the accounting untouched.
+    let stats = alloc.stats();
+    assert_eq!(stats.active_buffers, 2);
+    drop((empty, one));
+    assert_eq!(alloc.stats().active_buffers, 0);
+}
+
+#[test]
+fn allocator_evicts_least_recently_recycled_first() {
+    let dev = device();
+    let size = 512 << 10;
+    let alloc = test_allocator(&dev, 3 * size);
+    let bufs: Vec<_> = (0..5)
+        .map(|_| alloc.alloc(StorageKind::Private, size).unwrap())
+        .collect();
+    let ptrs: Vec<_> = bufs.iter().map(|b| b.raw_ptr()).collect();
+    // Free in allocation order: the cache keeps the three most recent ones.
+    drop(bufs);
+    let stats = alloc.stats();
+    assert_eq!(stats.cache_bytes, 3 * size);
+    assert_eq!(stats.cached_buffers, 3);
+    assert_eq!(stats.evictions, 2);
+
+    // Most recently freed block is reused first.
+    let first = alloc.alloc(StorageKind::Private, size).unwrap();
+    assert_eq!(first.raw_ptr(), ptrs[4]);
+    let second = alloc.alloc(StorageKind::Private, size).unwrap();
+    assert_eq!(second.raw_ptr(), ptrs[3]);
+    let third = alloc.alloc(StorageKind::Private, size).unwrap();
+    assert_eq!(third.raw_ptr(), ptrs[2]);
+    assert_eq!(alloc.stats().hits, 3);
+
+    // Lowering the limit evicts immediately, a block larger than the limit is never cached.
+    drop((first, second, third));
+    assert_eq!(alloc.stats().cache_bytes, 3 * size);
+    assert_eq!(alloc.set_cache_limit(size), 3 * size);
+    assert_eq!(alloc.stats().cache_bytes, size);
+    let big = alloc.alloc(StorageKind::Private, 2 * size).unwrap();
+    drop(big);
+    assert_eq!(alloc.stats().cache_bytes, size);
+    assert_eq!(alloc.stats().cached_buffers, 1);
+}
+
+#[test]
+fn allocator_trim_releases_the_cache_and_idle_heaps() {
+    let dev = device();
+    let alloc = test_allocator(&dev, 1 << 30);
+    let small: Vec<_> = (0..8)
+        .map(|_| alloc.alloc(StorageKind::Private, 1000).unwrap())
+        .collect();
+    let large: Vec<_> = (0..4)
+        .map(|_| alloc.alloc(StorageKind::Shared, 3 << 20).unwrap())
+        .collect();
+    let stats = alloc.stats();
+    assert_eq!(stats.heap_allocations, 8, "small blocks come from a heap");
+    assert_eq!(stats.device_allocations, 4);
+    assert!(stats.heap_bytes > 0);
+
+    drop(small);
+    drop(large);
+    let cached = alloc.stats().cache_bytes;
+    assert!(cached > 0);
+    // Keep some, release the rest (least recently used first).
+    let released = alloc.trim(cached / 2);
+    let stats = alloc.stats();
+    assert_eq!(released + stats.cache_bytes, cached);
+    assert!(stats.cache_bytes <= cached / 2);
+    assert!(stats.heap_bytes > 0, "trim(>0) keeps the heaps");
+
+    assert_eq!(alloc.trim(0), stats.cache_bytes);
+    let stats = alloc.stats();
+    assert_eq!((stats.cache_bytes, stats.cached_buffers), (0, 0));
+    assert_eq!(stats.heap_bytes, 0, "idle heaps are given back");
+    // The allocator keeps working afterwards.
+    let again = alloc.alloc(StorageKind::Private, 1000).unwrap();
+    assert!(again.length() >= 1000);
+}
+
+#[test]
+fn allocator_small_blocks_fall_back_to_device_buffers_when_heaps_are_full() {
+    let dev = device();
+    let residency_set = ResidencySet::new(&dev);
+    let alloc = allocator_with(&dev, &residency_set, |c| {
+        c.heap_alloc_max = 64 << 10;
+        c.heap_chunk_size = 1 << 20;
+        c.max_heap_bytes = 1 << 20;
+    });
+    // 20 x 64 KiB cannot fit in a single 1 MiB heap together with their size-class rounding.
+    let bufs: Vec<_> = (0..20)
+        .map(|_| alloc.alloc(StorageKind::Shared, 64 << 10).unwrap())
+        .collect();
+    let stats = alloc.stats();
+    assert_eq!(stats.heap_allocations, 16);
+    assert_eq!(stats.device_allocations, 4);
+    assert_eq!(stats.heap_bytes, 1 << 20);
+    // Heap and device blocks are interchangeable once recycled.
+    for (i, buf) in bufs.iter().enumerate() {
+        unsafe { std::ptr::write_bytes(buf.contents(), i as u8, buf.length()) };
+    }
+    for (i, buf) in bufs.iter().enumerate() {
+        let data = unsafe { std::slice::from_raw_parts(buf.contents(), buf.length()) };
+        assert!(data.iter().all(|&b| b == i as u8));
+    }
+    drop(bufs);
+    let again: Vec<_> = (0..20)
+        .map(|_| alloc.alloc(StorageKind::Shared, 64 << 10).unwrap())
+        .collect();
+    assert_eq!(alloc.stats().hits, 20);
+    assert_eq!(alloc.stats().cached_buffers, 0);
+    drop(again);
+}
+
+#[test]
+fn allocator_gc_limit_evicts_before_growing() {
+    let dev = device();
+    let residency_set = ResidencySet::new(&dev);
+    let size = 1 << 20;
+    let alloc = allocator_with(&dev, &residency_set, |c| {
+        c.cache_limit = 1 << 30;
+        c.gc_limit = 4 * size;
+        c.heap_alloc_max = 0;
+    });
+    let bufs: Vec<_> = (0..4)
+        .map(|_| alloc.alloc(StorageKind::Private, size).unwrap())
+        .collect();
+    drop(bufs);
+    assert_eq!(alloc.stats().cache_bytes, 4 * size);
+    // A different class cannot be served from the cache, and creating it would exceed the GC
+    // limit: the idle blocks go first.
+    let other = alloc.alloc(StorageKind::Private, 2 * size).unwrap();
+    let stats = alloc.stats();
+    assert_eq!(stats.active_bytes, 2 * size);
+    assert!(stats.active_bytes + stats.cache_bytes <= 4 * size);
+    assert!(stats.evictions >= 2);
+    drop(other);
+}
+
+#[test]
+fn allocator_data_blocks_are_exact_and_never_recycled() {
+    let dev = device();
+    let alloc = test_allocator(&dev, 64 << 20);
+    for len in [0usize, 5, 3000, 300_000] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let buf = alloc.alloc_with_data(&data).unwrap();
+        if len > 0 {
+            assert_eq!(buf.length(), len, "exact length is part of the contract");
+            let got = unsafe { std::slice::from_raw_parts(buf.contents(), len) };
+            assert_eq!(got, &data[..]);
+        }
+        assert_eq!(alloc.stats().active_buffers, 1);
+        drop(buf);
+        let stats = alloc.stats();
+        assert_eq!((stats.active_buffers, stats.active_bytes), (0, 0));
+        assert_eq!(stats.cache_bytes, 0, "data blocks never enter the cache");
+    }
+    let persistent = alloc.alloc_persistent(StorageKind::Private, 12345).unwrap();
+    assert_eq!(persistent.length(), 12345);
+    drop(persistent);
+    assert_eq!(alloc.stats().cache_bytes, 0);
+}
+
+#[test]
+fn allocator_cloned_buffer_value_is_not_recycled() {
+    let dev = device();
+    let alloc = test_allocator(&dev, 64 << 20);
+    let buf = alloc.alloc(StorageKind::Shared, 5000).unwrap();
+    let alias: Buffer = (*buf).clone();
+    drop(buf);
+    // The alias is still using the block, so it must not have been handed to the cache.
+    assert_eq!(alloc.stats().cache_bytes, 0);
+    unsafe { std::ptr::write_bytes(alias.contents(), 7, 5000) };
+    drop(alias);
+}
+
+#[test]
+fn allocator_is_consistent_under_concurrency() {
+    let dev = device();
+    let alloc = test_allocator(&dev, 24 << 20);
+    let sizes = [
+        1usize, 100, 5000, 20_000, 70_000, 300_000, 1_000_000, 3_000_000,
+    ];
+    thread::scope(|scope| {
+        for t in 0..8u8 {
+            let alloc = &alloc;
+            scope.spawn(move || {
+                let mut rng = rng();
+                let mut live: Vec<(Arc<Buffer>, u8)> = Vec::new();
+                for i in 0..1500usize {
+                    let size = sizes[rng.random_range(0..sizes.len())];
+                    let kind = if rng.random_bool(0.5) {
+                        StorageKind::Shared
+                    } else {
+                        StorageKind::Private
+                    };
+                    let buf = alloc.alloc(kind, size).unwrap();
+                    assert!(buf.length() >= size);
+                    // Stamp shared blocks: a block handed out twice would be overwritten.
+                    let tag = t.wrapping_mul(31).wrapping_add(i as u8);
+                    if kind == StorageKind::Shared {
+                        stamp(&buf, tag);
+                    }
+                    live.push((buf, tag));
+                    if live.len() > 6 {
+                        let (buf, tag) = live.swap_remove(rng.random_range(0..live.len()));
+                        if buf.length() > 0 && unsafe { is_shared(&buf) } {
+                            assert!(check_stamp(&buf, tag), "block was handed out twice");
+                        }
+                    }
+                    match i % 400 {
+                        0 => {
+                            alloc.trim(4 << 20);
+                        }
+                        200 => {
+                            alloc.set_cache_limit(if t % 2 == 0 { 8 << 20 } else { 24 << 20 });
+                        }
+                        _ => {}
+                    }
+                }
+                for (buf, tag) in live {
+                    if unsafe { is_shared(&buf) } {
+                        assert!(check_stamp(&buf, tag), "block was handed out twice");
+                    }
+                }
+            });
+        }
+    });
+    let stats = alloc.stats();
+    assert_eq!((stats.active_buffers, stats.active_bytes), (0, 0));
+    assert!(stats.cache_bytes <= alloc.cache_limit());
+    assert!(stats.hits > 0 && stats.evictions > 0);
+
+    // Shared blocks are CPU accessible, private ones are not: remember which is which.
+    unsafe fn is_shared(buf: &Buffer) -> bool {
+        use objc2_metal::{MTLResource, MTLStorageMode};
+        buf.as_ref().storageMode() == MTLStorageMode::Shared
+    }
+    fn stamp(buf: &Buffer, tag: u8) {
+        let n = buf.length().min(64);
+        unsafe {
+            std::ptr::write_bytes(buf.contents(), tag, n);
+            std::ptr::write_bytes(buf.contents().add(buf.length() - n), tag, n);
+        }
+    }
+    fn check_stamp(buf: &Buffer, tag: u8) -> bool {
+        let n = buf.length().min(64);
+        let (head, tail) = unsafe {
+            (
+                std::slice::from_raw_parts(buf.contents(), n),
+                std::slice::from_raw_parts(buf.contents().add(buf.length() - n), n),
+            )
+        };
+        head.iter().chain(tail).all(|&b| b == tag)
+    }
+}
+
+/// Blocks are recycled while kernels that read and write them are still queued: the encoder's
+/// hazard tracking has to order the new use after the old one.
+#[test]
+fn allocator_reuse_is_ordered_after_queued_work() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    let alloc = allocator_with(&dev, &residency_set, |_| {});
+
+    let n = 16 * 1024;
+    let bytes = n * 4;
+    let zeros = alloc.alloc_with_data(&vec![0u8; bytes]).unwrap();
+    let iterations = 3000;
+    let mut outs = Vec::with_capacity(iterations);
+    for i in 0..iterations {
+        let tmp = alloc.alloc(StorageKind::Private, bytes).unwrap();
+        let out = alloc.alloc(StorageKind::Shared, bytes).unwrap();
+        {
+            let encoder = commands.command_encoder().unwrap();
+            // tmp = i
+            call_affine(
+                &dev,
+                &encoder,
+                &kernels,
+                "affine_f32",
+                4,
+                n,
+                BufferOffset::zero_offset(&zeros),
+                &tmp,
+                1.0,
+                i as f32,
+            )
+            .unwrap();
+            // out = tmp (reads the block that the next iteration is going to recycle)
+            call_affine(
+                &dev,
+                &encoder,
+                &kernels,
+                "affine_f32",
+                4,
+                n,
+                BufferOffset::zero_offset(&tmp),
+                &out,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        }
+        drop(tmp);
+        outs.push(out);
+    }
+    commands.wait_until_completed().unwrap();
+    for (i, out) in outs.iter().enumerate() {
+        let got = read_to_vec::<f32>(out, n);
+        assert!(
+            got.iter().all(|&v| v == i as f32),
+            "iteration {i}: got {} {}",
+            got[0],
+            got[n - 1]
+        );
+    }
+    assert!(alloc.stats().hits as usize >= iterations - 1);
 }

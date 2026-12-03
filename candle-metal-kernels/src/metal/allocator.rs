@@ -1,0 +1,922 @@
+//! A bounded, recycling allocator for Metal buffers.
+//!
+//! # Why
+//!
+//! Creating a Metal buffer is cheap (1-3us up to tens of MB) but *using fresh memory* is not:
+//! the OS has to populate and zero the pages, which costs roughly 20us per MB the first time
+//! the buffer is made resident or touched by the GPU. A decode loop that reads its logits back
+//! every step used to give *all* idle buffers back at every synchronization and re-create them
+//! (and re-register them with the residency set, one commit per buffer) on the next step, so
+//! the cost of fresh memory was paid again and again.
+//!
+//! # Design
+//!
+//! * **Recycling on last drop.** A [`Buffer`] handed out by the allocator is *managed*: when the
+//!   last `Arc<Buffer>` goes away, the `MTLBuffer` returns to the allocator, which keeps it in a
+//!   cache of idle buffers. Synchronizing with the GPU no longer frees anything.
+//! * **Size classes.** Requests are rounded up to a size class: powers of two from 256 bytes to
+//!   one page, then four classes per octave (at most 25% internal waste), all page multiples.
+//!   Every buffer of a class can serve every request of that class. Within a class buffers are
+//!   reused most-recently-freed first.
+//! * **Bounded cache.** The idle cache holds at most `cache_limit` bytes (default: 1/8 of the
+//!   device's recommended working set, overridable with `CANDLE_METAL_CACHE_LIMIT_MB`); the
+//!   least recently recycled buffers are evicted first. Independently, before the allocator
+//!   creates memory that would push `active + cached` past `gc_limit` (95% of the recommended
+//!   working set), it evicts idle buffers. [`Allocator::trim`] releases the cache on demand.
+//! * **Heaps for small blocks.** Blocks up to 256 KiB are sub-allocated from `MTLHeap`s. A heap
+//!   sub-allocation costs ~0.1us, does not need its own residency-set entry (the heap is the
+//!   entry) and does not pay page population per buffer.
+//! * **Batched residency.** Device buffers (and heaps) are added to the residency set when they
+//!   are created and removed when they are released, *staged* rather than committed: the set is
+//!   committed once per command buffer submission (`Commands` flushes it right before every
+//!   `MTLCommandBuffer::commit`), so allocations made before a kernel was encoded are resident
+//!   before that kernel can run, and a burst of N allocations pays for one commit, not N.
+//!   Removals are committed as soon as buffers are released, because the set retains
+//!   allocations and would otherwise keep the memory alive.
+//!
+//! # Reuse safety
+//!
+//! Recycling a buffer on its last `Arc` drop means it can be handed out again while earlier
+//! kernels that read or write it are still queued. This is safe for GPU work for the same reason
+//! it always was in candle: every dispatch registers its buffers with the encoder, which orders
+//! hazards on the same `MTLBuffer` (barriers within an encoder, fences across encoders, see
+//! `ComputeCommandEncoder`), and recycling preserves the identity of the `MTLBuffer`. It would
+//! *not* be safe for the CPU to write into a recycled buffer, so the CPU-initialised allocation
+//! path ([`Allocator::alloc_with_data`]) never recycles: it always produces a fresh block, which
+//! Metal itself keeps alive until every command buffer that retains it has completed.
+//!
+//! Evicting a buffer while command buffers that reference it are still in flight is safe too:
+//! command buffers retain the resources they use, so releasing the allocator's reference only
+//! frees the memory after the GPU is done with it.
+
+use super::{Buffer, Device, ResidencySet};
+use crate::{MetalKernelError, RESOURCE_OPTIONS};
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::{MTLBuffer, MTLDevice as _, MTLHeap, MTLHeapDescriptor, MTLResourceOptions};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Smallest block handed out; also the sub-allocation granularity of a heap.
+const MIN_BLOCK: usize = 256;
+/// Number of storage kinds (indexes the per-kind tables).
+const KINDS: usize = 2;
+/// `BlockMeta::class` of blocks that do not belong to a size class.
+const NO_CLASS: u16 = u16::MAX;
+
+/// Default fraction of the recommended working set kept as idle cache: 1/8.
+const DEFAULT_CACHE_LIMIT_DIVISOR: usize = 8;
+/// Never default to a cache smaller than this.
+const MIN_DEFAULT_CACHE_LIMIT: usize = 256 << 20;
+/// Used when the device does not report a recommended working set.
+const FALLBACK_WORKING_SET: usize = 4 << 30;
+const DEFAULT_HEAP_ALLOC_MAX: usize = 256 << 10;
+const DEFAULT_HEAP_CHUNK: usize = 8 << 20;
+const DEFAULT_MAX_HEAP_BYTES: usize = 128 << 20;
+
+/// Resource options of buffers that the CPU never accesses. `StorageModePrivate` avoids the CPU
+/// coherency overhead; iOS keeps everything shared.
+#[cfg(target_os = "ios")]
+pub const PRIVATE_RESOURCE_OPTIONS: MTLResourceOptions = RESOURCE_OPTIONS;
+#[cfg(not(target_os = "ios"))]
+pub const PRIVATE_RESOURCE_OPTIONS: MTLResourceOptions = objc2_metal::MTLResourceOptions(
+    MTLResourceOptions::StorageModePrivate.0 | MTLResourceOptions::HazardTrackingModeUntracked.0,
+);
+
+extern "C" {
+    fn getpagesize() -> std::ffi::c_int;
+}
+
+/// Whether the CPU needs to access a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StorageKind {
+    /// CPU and GPU accessible (`StorageModeShared`).
+    Shared = 0,
+    /// GPU only (`StorageModePrivate` where supported): intermediate results.
+    Private = 1,
+}
+
+/// Tunables of an [`Allocator`].
+#[derive(Clone, Debug)]
+pub struct AllocatorConfig {
+    /// Maximum number of bytes of idle buffers retained for reuse.
+    pub cache_limit: usize,
+    /// Soft cap on `active + cached` bytes: idle buffers are evicted before the allocator
+    /// creates memory that would exceed it.
+    pub gc_limit: usize,
+    /// Largest block served from heaps (`0` disables heaps).
+    pub heap_alloc_max: usize,
+    /// Size of each heap.
+    pub heap_chunk_size: usize,
+    /// Upper bound on the bytes reserved by heaps, per storage kind.
+    pub max_heap_bytes: usize,
+    /// Resource options of [`StorageKind::Shared`] buffers.
+    pub shared_options: MTLResourceOptions,
+    /// Resource options of [`StorageKind::Private`] buffers.
+    pub private_options: MTLResourceOptions,
+}
+
+impl AllocatorConfig {
+    /// Defaults derived from `device`'s recommended working set `W`:
+    /// cache limit `W/8` (at least 256 MiB), GC limit `0.95 W`.
+    ///
+    /// `CANDLE_METAL_CACHE_LIMIT_MB` overrides the cache limit (`0` turns the cache off) and
+    /// `CANDLE_METAL_HEAP_MAX_KB` the largest heap-served block (`0` turns heaps off).
+    pub fn for_device(device: &Device) -> Self {
+        let working_set = match device.recommended_max_working_set_size() {
+            0 => FALLBACK_WORKING_SET,
+            w => w,
+        };
+        let mut cache_limit =
+            (working_set / DEFAULT_CACHE_LIMIT_DIVISOR).max(MIN_DEFAULT_CACHE_LIMIT);
+        if let Some(mb) = env_usize("CANDLE_METAL_CACHE_LIMIT_MB") {
+            cache_limit = mb.saturating_mul(1 << 20);
+        }
+        let mut heap_alloc_max = DEFAULT_HEAP_ALLOC_MAX;
+        if let Some(kb) = env_usize("CANDLE_METAL_HEAP_MAX_KB") {
+            heap_alloc_max = kb.saturating_mul(1 << 10);
+        }
+        Self {
+            cache_limit,
+            gc_limit: working_set / 100 * 95,
+            heap_alloc_max,
+            heap_chunk_size: DEFAULT_HEAP_CHUNK,
+            max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
+            shared_options: RESOURCE_OPTIONS,
+            private_options: PRIVATE_RESOURCE_OPTIONS,
+        }
+    }
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
+
+/// A snapshot of the allocator's accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AllocatorStats {
+    /// Bytes of buffers currently handed out (including CPU-initialised and persistent ones).
+    pub active_bytes: usize,
+    pub active_buffers: usize,
+    /// Bytes of idle buffers waiting in the cache.
+    pub cache_bytes: usize,
+    pub cached_buffers: usize,
+    /// High-water mark of `active_bytes` since creation or the last `reset_peak`.
+    pub peak_active_bytes: usize,
+    /// High-water mark of `active_bytes + cache_bytes`.
+    pub peak_total_bytes: usize,
+    pub cache_limit: usize,
+    pub gc_limit: usize,
+    /// Bytes reserved by heaps (a subset of what `active`/`cache` blocks live in).
+    pub heap_bytes: usize,
+    /// Requests of [`Allocator::alloc`] served from the cache.
+    pub hits: u64,
+    /// Requests of [`Allocator::alloc`] that had to create a block.
+    pub misses: u64,
+    /// Idle buffers released because of the cache or GC limit (or `trim`).
+    pub evictions: u64,
+    /// Blocks created by heap sub-allocation.
+    pub heap_allocations: u64,
+    /// Blocks created as standalone `MTLBuffer`s.
+    pub device_allocations: u64,
+}
+
+/// What the allocator needs to remember about a block while it is handed out.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockMeta {
+    kind: StorageKind,
+    class: u16,
+    len: usize,
+    heap: bool,
+    /// Recycle into the cache on drop (true) or release (false).
+    recycle: bool,
+}
+
+struct Cached {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    len: usize,
+    /// LRU clock value when the buffer was recycled.
+    tick: u64,
+    heap: bool,
+}
+
+struct Victim {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    heap: bool,
+}
+
+struct HeapSlot {
+    heap: Retained<ProtocolObject<dyn MTLHeap>>,
+    size: usize,
+}
+
+struct State {
+    cache_limit: usize,
+    gc_limit: usize,
+    tick: u64,
+    active_bytes: usize,
+    active_buffers: usize,
+    cache_bytes: usize,
+    cached_buffers: usize,
+    peak_active: usize,
+    peak_total: usize,
+    /// `free[kind][class]`: idle buffers, oldest first.
+    free: [Vec<VecDeque<Cached>>; KINDS],
+    heaps: [Vec<HeapSlot>; KINDS],
+    heap_bytes: [usize; KINDS],
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    heap_allocations: u64,
+    device_allocations: u64,
+}
+
+// `Retained<ProtocolObject<dyn MTLBuffer / MTLHeap>>` are thread safe Metal objects.
+unsafe impl Send for State {}
+
+impl State {
+    fn note_peaks(&mut self) {
+        self.peak_active = self.peak_active.max(self.active_bytes);
+        self.peak_total = self.peak_total.max(self.active_bytes + self.cache_bytes);
+    }
+
+    /// Removes the idle buffer that was recycled least recently, across all classes and kinds.
+    fn pop_lru(&mut self) -> Option<Cached> {
+        let mut best: Option<(u64, usize, usize)> = None;
+        for (k, lists) in self.free.iter().enumerate() {
+            for (c, list) in lists.iter().enumerate() {
+                if let Some(front) = list.front() {
+                    if best.is_none_or(|(tick, _, _)| front.tick < tick) {
+                        best = Some((front.tick, k, c));
+                    }
+                }
+            }
+        }
+        let (_, k, c) = best?;
+        self.free[k][c].pop_front()
+    }
+}
+
+/// The part of the allocator shared with every managed [`Buffer`].
+pub(crate) struct Shared {
+    device: Device,
+    residency: ResidencySet,
+    options: [MTLResourceOptions; KINDS],
+    classes: Vec<usize>,
+    max_len: usize,
+    heap_alloc_max: usize,
+    heap_chunk_size: usize,
+    max_heap_bytes: usize,
+    state: Mutex<State>,
+}
+
+/// A bounded, recycling buffer allocator with heap-backed small blocks. See the
+/// [module documentation](self).
+///
+/// Cloning is cheap and yields a handle to the same allocator.
+#[derive(Clone)]
+pub struct Allocator {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for Allocator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Allocator")
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+impl Allocator {
+    /// Creates an allocator with the defaults of [`AllocatorConfig::for_device`].
+    pub fn new(device: &Device, residency_set: &ResidencySet) -> Self {
+        Self::with_config(device, residency_set, AllocatorConfig::for_device(device))
+    }
+
+    pub fn with_config(
+        device: &Device,
+        residency_set: &ResidencySet,
+        config: AllocatorConfig,
+    ) -> Self {
+        let max_len = device.as_ref().maxBufferLength();
+        let page = unsafe { getpagesize() } as usize;
+        let classes = build_classes(page.max(MIN_BLOCK), max_len);
+        let new_kind_lists = || (0..classes.len()).map(|_| VecDeque::new()).collect();
+        let state = State {
+            cache_limit: config.cache_limit,
+            gc_limit: config.gc_limit,
+            tick: 0,
+            active_bytes: 0,
+            active_buffers: 0,
+            cache_bytes: 0,
+            cached_buffers: 0,
+            peak_active: 0,
+            peak_total: 0,
+            free: [new_kind_lists(), new_kind_lists()],
+            heaps: [Vec::new(), Vec::new()],
+            heap_bytes: [0; KINDS],
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            heap_allocations: 0,
+            device_allocations: 0,
+        };
+        let shared = Shared {
+            device: device.clone(),
+            residency: residency_set.clone(),
+            options: [config.shared_options, config.private_options],
+            classes,
+            max_len,
+            heap_alloc_max: config.heap_alloc_max,
+            heap_chunk_size: config.heap_chunk_size.max(config.heap_alloc_max),
+            max_heap_bytes: config.max_heap_bytes,
+            state: Mutex::new(state),
+        };
+        Self {
+            shared: Arc::new(shared),
+        }
+    }
+
+    /// Returns a buffer of at least `size` bytes whose contents are unspecified.
+    ///
+    /// The buffer is rounded up to its size class and is served from the idle cache when
+    /// possible. When the last reference to it is dropped it returns to the cache.
+    pub fn alloc(&self, kind: StorageKind, size: usize) -> Result<Arc<Buffer>, MetalKernelError> {
+        let sh = &self.shared;
+        let class = sh.class_index(size)?;
+        let len = sh.classes[class];
+        let k = kind as usize;
+        let meta = |heap| BlockMeta {
+            kind,
+            class: class as u16,
+            len,
+            heap,
+            recycle: true,
+        };
+
+        let mut victims = Vec::new();
+        let mut st = sh.lock();
+        if let Some(cached) = st.free[k][class].pop_back() {
+            st.cache_bytes -= cached.len;
+            st.cached_buffers -= 1;
+            st.active_bytes += cached.len;
+            st.active_buffers += 1;
+            st.hits += 1;
+            st.note_peaks();
+            drop(st);
+            return Ok(sh.wrap(cached.raw, meta(cached.heap)));
+        }
+
+        st.misses += 1;
+        sh.evict_for_growth(&mut st, len, &mut victims);
+        let from_heap = if len <= sh.heap_alloc_max {
+            sh.heap_alloc(&mut st, k, len)
+        } else {
+            None
+        };
+        if from_heap.is_some() {
+            st.heap_allocations += 1;
+        }
+        st.active_bytes += len;
+        st.active_buffers += 1;
+        st.note_peaks();
+        drop(st);
+        sh.release_victims(victims);
+
+        match from_heap {
+            Some(raw) => Ok(sh.wrap(raw, meta(true))),
+            None => match sh.create_device_buffer(k, len) {
+                Ok(raw) => Ok(sh.wrap(raw, meta(false))),
+                Err(e) => {
+                    sh.unreserve(len);
+                    Err(e)
+                }
+            },
+        }
+    }
+
+    /// Returns a shared buffer of *exactly* `data.len()` bytes (one minimum block when `data` is
+    /// empty) holding a copy of `data`.
+    ///
+    /// The block is always freshly created, never taken from the recycling cache, and released
+    /// (not cached) when dropped: CPU writes into a recycled buffer could race with GPU work
+    /// still queued on it, and exact-sized buffers (weights, constants) would only pollute the
+    /// size classes. Small blocks come from heaps, larger ones are standalone buffers.
+    pub fn alloc_with_data(&self, data: &[u8]) -> Result<Arc<Buffer>, MetalKernelError> {
+        let sh = &self.shared;
+        let k = StorageKind::Shared as usize;
+        // Metal does not create empty buffers.
+        let len = if data.is_empty() {
+            MIN_BLOCK
+        } else {
+            data.len()
+        };
+        let mut victims = Vec::new();
+        let mut st = sh.lock();
+        sh.evict_for_growth(&mut st, len, &mut victims);
+        let from_heap = if len <= sh.heap_alloc_max {
+            sh.heap_alloc(&mut st, k, len)
+        } else {
+            None
+        };
+        if from_heap.is_some() {
+            st.heap_allocations += 1;
+        }
+        st.active_bytes += len;
+        st.active_buffers += 1;
+        st.note_peaks();
+        drop(st);
+        sh.release_victims(victims);
+
+        let meta = |heap| BlockMeta {
+            kind: StorageKind::Shared,
+            class: NO_CLASS,
+            len,
+            heap,
+            recycle: false,
+        };
+        match from_heap {
+            Some(raw) => {
+                if !data.is_empty() {
+                    // SAFETY: `raw` is a shared buffer of at least `data.len()` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            raw.contents().as_ptr().cast::<u8>(),
+                            data.len(),
+                        )
+                    };
+                }
+                Ok(sh.wrap(raw, meta(true)))
+            }
+            None => {
+                let created = if data.is_empty() {
+                    sh.create_device_buffer(k, len)
+                } else {
+                    sh.create_device_buffer_with_data(data)
+                };
+                match created {
+                    Ok(raw) => Ok(sh.wrap(raw, meta(false))),
+                    Err(e) => {
+                        sh.unreserve(len);
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns a standalone buffer of exactly `size` bytes (at least one minimum block) that
+    /// does not take part in recycling: it is released when dropped. Meant for long-lived
+    /// buffers. The contents are unspecified.
+    pub fn alloc_persistent(
+        &self,
+        kind: StorageKind,
+        size: usize,
+    ) -> Result<Arc<Buffer>, MetalKernelError> {
+        let sh = &self.shared;
+        let k = kind as usize;
+        let len = size.max(MIN_BLOCK);
+        let mut victims = Vec::new();
+        let mut st = sh.lock();
+        sh.evict_for_growth(&mut st, len, &mut victims);
+        st.active_bytes += len;
+        st.active_buffers += 1;
+        st.note_peaks();
+        drop(st);
+        sh.release_victims(victims);
+        match sh.create_device_buffer(k, len) {
+            Ok(raw) => Ok(sh.wrap(
+                raw,
+                BlockMeta {
+                    kind,
+                    class: NO_CLASS,
+                    len,
+                    heap: false,
+                    recycle: false,
+                },
+            )),
+            Err(e) => {
+                sh.unreserve(len);
+                Err(e)
+            }
+        }
+    }
+
+    /// Releases idle buffers, least recently used first, until at most `keep_bytes` remain
+    /// cached, and returns the number of bytes released. `trim(0)` empties the cache and also
+    /// gives back heaps that no longer hold any block.
+    ///
+    /// Safe to call at any time, including while GPU work is in flight: command buffers retain
+    /// the resources they use.
+    pub fn trim(&self, keep_bytes: usize) -> usize {
+        let sh = &self.shared;
+        let mut victims = Vec::new();
+        let released = {
+            let mut st = sh.lock();
+            let before = st.cache_bytes;
+            sh.evict_to(&mut st, keep_bytes, &mut victims);
+            before - st.cache_bytes
+        };
+        sh.release_victims(victims);
+        if keep_bytes == 0 {
+            sh.release_idle_heaps();
+        }
+        released
+    }
+
+    /// The maximum number of bytes of idle buffers retained.
+    pub fn cache_limit(&self) -> usize {
+        self.shared.lock().cache_limit
+    }
+
+    /// Sets the cache limit, evicting idle buffers if the cache is now over it. Returns the
+    /// previous limit.
+    pub fn set_cache_limit(&self, limit: usize) -> usize {
+        let sh = &self.shared;
+        let mut victims = Vec::new();
+        let previous = {
+            let mut st = sh.lock();
+            let previous = std::mem::replace(&mut st.cache_limit, limit);
+            sh.evict_to(&mut st, limit, &mut victims);
+            previous
+        };
+        sh.release_victims(victims);
+        previous
+    }
+
+    /// The `active + cached` size above which idle buffers are evicted before new memory is
+    /// created.
+    pub fn gc_limit(&self) -> usize {
+        self.shared.lock().gc_limit
+    }
+
+    /// Sets the GC limit. Returns the previous one.
+    pub fn set_gc_limit(&self, limit: usize) -> usize {
+        std::mem::replace(&mut self.shared.lock().gc_limit, limit)
+    }
+
+    pub fn stats(&self) -> AllocatorStats {
+        let st = self.shared.lock();
+        AllocatorStats {
+            active_bytes: st.active_bytes,
+            active_buffers: st.active_buffers,
+            cache_bytes: st.cache_bytes,
+            cached_buffers: st.cached_buffers,
+            peak_active_bytes: st.peak_active,
+            peak_total_bytes: st.peak_total,
+            cache_limit: st.cache_limit,
+            gc_limit: st.gc_limit,
+            heap_bytes: st.heap_bytes.iter().sum(),
+            hits: st.hits,
+            misses: st.misses,
+            evictions: st.evictions,
+            heap_allocations: st.heap_allocations,
+            device_allocations: st.device_allocations,
+        }
+    }
+
+    /// Resets the peak-usage counters to the current usage.
+    pub fn reset_peak(&self) {
+        let mut st = self.shared.lock();
+        st.peak_active = st.active_bytes;
+        st.peak_total = st.active_bytes + st.cache_bytes;
+    }
+
+    /// The size, in bytes, of the block that a request of `size` bytes is rounded up to.
+    pub fn class_size(&self, size: usize) -> Option<usize> {
+        let sh = &self.shared;
+        sh.class_index(size).ok().map(|c| sh.classes[c])
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // Accounting is updated in small, non-panicking steps; a poisoned lock is still usable.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn class_index(&self, size: usize) -> Result<usize, MetalKernelError> {
+        let idx = self.classes.partition_point(|&c| c < size);
+        if idx == self.classes.len() {
+            return Err(MetalKernelError::FailedToCreateResource(format!(
+                "Buffer of {size} bytes exceeds the maximum buffer length ({} bytes)",
+                self.max_len
+            )));
+        }
+        Ok(idx)
+    }
+
+    fn wrap(
+        self: &Arc<Self>,
+        raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+        meta: BlockMeta,
+    ) -> Arc<Buffer> {
+        Arc::new(Buffer::managed(raw, self.clone(), meta))
+    }
+
+    /// Undoes the accounting of a block whose creation failed.
+    fn unreserve(&self, len: usize) {
+        let mut st = self.lock();
+        st.active_bytes -= len;
+        st.active_buffers -= 1;
+    }
+
+    fn create_device_buffer(
+        &self,
+        k: usize,
+        len: usize,
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, MetalKernelError> {
+        let create = || {
+            self.device
+                .as_ref()
+                .newBufferWithLength_options(len, self.options[k])
+        };
+        // Under memory pressure give back everything idle and try once more.
+        let raw = create()
+            .or_else(|| {
+                self.trim_all();
+                create()
+            })
+            .ok_or_else(|| MetalKernelError::FailedToCreateResource("Buffer".to_string()))?;
+        self.register_device_buffer(&raw);
+        Ok(raw)
+    }
+
+    fn create_device_buffer_with_data(
+        &self,
+        data: &[u8],
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, MetalKernelError> {
+        let k = StorageKind::Shared as usize;
+        let ptr = std::ptr::NonNull::new(data.as_ptr() as *mut std::ffi::c_void)
+            .ok_or_else(|| MetalKernelError::InvalidInput("Null pointer".to_string()))?;
+        let create = || unsafe {
+            self.device
+                .as_ref()
+                .newBufferWithBytes_length_options(ptr, data.len(), self.options[k])
+        };
+        let raw = create()
+            .or_else(|| {
+                self.trim_all();
+                create()
+            })
+            .ok_or_else(|| MetalKernelError::FailedToCreateResource("Buffer".to_string()))?;
+        self.register_device_buffer(&raw);
+        Ok(raw)
+    }
+
+    fn register_device_buffer(&self, raw: &Retained<ProtocolObject<dyn MTLBuffer>>) {
+        self.residency.stage_insert_buffer(raw);
+        self.lock().device_allocations += 1;
+    }
+
+    fn trim_all(&self) {
+        let mut victims = Vec::new();
+        {
+            let mut st = self.lock();
+            self.evict_to(&mut st, 0, &mut victims);
+        }
+        self.release_victims(victims);
+    }
+
+    /// Evicts idle buffers until at most `target` bytes remain cached.
+    fn evict_to(&self, st: &mut State, target: usize, victims: &mut Vec<Victim>) {
+        while st.cache_bytes > target {
+            let Some(cached) = st.pop_lru() else {
+                break;
+            };
+            st.cache_bytes -= cached.len;
+            st.cached_buffers -= 1;
+            st.evictions += 1;
+            victims.push(Victim {
+                raw: cached.raw,
+                heap: cached.heap,
+            });
+        }
+    }
+
+    /// Makes room, by evicting idle buffers, for creating `len` more bytes.
+    fn evict_for_growth(&self, st: &mut State, len: usize, victims: &mut Vec<Victim>) {
+        let projected = st.active_bytes + st.cache_bytes + len;
+        if projected > st.gc_limit {
+            let target = st.cache_bytes.saturating_sub(projected - st.gc_limit);
+            self.evict_to(st, target, victims);
+        }
+    }
+
+    /// Releases evicted buffers. Must be called without holding the state lock.
+    fn release_victims(&self, victims: Vec<Victim>) {
+        if victims.is_empty() {
+            return;
+        }
+        let mut removed = false;
+        for victim in &victims {
+            // Heap blocks are covered by their heap's entry.
+            if !victim.heap {
+                self.residency.stage_remove_buffer(&victim.raw);
+                removed = true;
+            }
+        }
+        drop(victims);
+        if removed {
+            // The residency set retains its allocations: commit the removals so that the memory
+            // is actually freed rather than lingering until the next submission.
+            self.residency.flush();
+        }
+    }
+
+    /// Finds room for `len` bytes in a heap of kind `k`, growing the heap list if allowed.
+    fn heap_alloc(
+        &self,
+        st: &mut State,
+        k: usize,
+        len: usize,
+    ) -> Option<Retained<ProtocolObject<dyn MTLBuffer>>> {
+        for slot in st.heaps[k].iter().rev() {
+            if let Some(buffer) = slot.heap.newBufferWithLength_options(len, self.options[k]) {
+                return Some(buffer);
+            }
+        }
+        if st.heap_bytes[k] + self.heap_chunk_size > self.max_heap_bytes {
+            return None;
+        }
+        let descriptor = MTLHeapDescriptor::new();
+        descriptor.setSize(self.heap_chunk_size);
+        descriptor.setResourceOptions(self.options[k]);
+        let heap = self.device.as_ref().newHeapWithDescriptor(&descriptor)?;
+        self.residency.stage_insert_heap(&heap);
+        let buffer = heap.newBufferWithLength_options(len, self.options[k]);
+        st.heap_bytes[k] += self.heap_chunk_size;
+        st.heaps[k].push(HeapSlot {
+            heap,
+            size: self.heap_chunk_size,
+        });
+        buffer
+    }
+
+    /// Releases heaps that do not hold any block any more.
+    fn release_idle_heaps(&self) {
+        let mut released = Vec::new();
+        {
+            let mut st = self.lock();
+            for k in 0..KINDS {
+                let mut kept = Vec::new();
+                for slot in std::mem::take(&mut st.heaps[k]) {
+                    if slot.heap.usedSize() == 0 {
+                        st.heap_bytes[k] -= slot.size;
+                        released.push(slot);
+                    } else {
+                        kept.push(slot);
+                    }
+                }
+                st.heaps[k] = kept;
+            }
+        }
+        if released.is_empty() {
+            return;
+        }
+        for slot in &released {
+            self.residency.stage_remove_heap(&slot.heap);
+        }
+        drop(released);
+        self.residency.flush();
+    }
+
+    /// Called when the last reference to a managed buffer goes away.
+    pub(crate) fn release_block(
+        &self,
+        raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+        meta: BlockMeta,
+        recyclable: bool,
+    ) {
+        let mut victims = Vec::new();
+        let mut st = self.lock();
+        st.active_bytes = st.active_bytes.saturating_sub(meta.len);
+        st.active_buffers = st.active_buffers.saturating_sub(1);
+        if meta.recycle && recyclable && meta.len <= st.cache_limit {
+            st.tick += 1;
+            let tick = st.tick;
+            st.free[meta.kind as usize][meta.class as usize].push_back(Cached {
+                raw,
+                len: meta.len,
+                tick,
+                heap: meta.heap,
+            });
+            st.cache_bytes += meta.len;
+            st.cached_buffers += 1;
+            let limit = st.cache_limit;
+            self.evict_to(&mut st, limit, &mut victims);
+        } else {
+            victims.push(Victim {
+                raw,
+                heap: meta.heap,
+            });
+        }
+        drop(st);
+        self.release_victims(victims);
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Hand the cached memory back: the residency set (which outlives us when the queue still
+        // references it) retains whatever is registered in it.
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        for lists in st.free.iter_mut() {
+            for list in lists.iter_mut() {
+                for cached in list.drain(..) {
+                    if !cached.heap {
+                        self.residency.stage_remove_buffer(&cached.raw);
+                    }
+                }
+            }
+        }
+        for heaps in st.heaps.iter_mut() {
+            for slot in heaps.drain(..) {
+                self.residency.stage_remove_heap(&slot.heap);
+            }
+        }
+        self.residency.flush();
+    }
+}
+
+/// The size classes of an allocator, ascending: powers of two from `MIN_BLOCK` to `page`, then
+/// four classes per octave, always page multiples, ending with `max_len`.
+fn build_classes(page: usize, max_len: usize) -> Vec<usize> {
+    let mut classes = Vec::new();
+    let mut size = MIN_BLOCK;
+    while size <= page {
+        classes.push(size);
+        size *= 2;
+    }
+    let mut base = page;
+    'octaves: loop {
+        let step = (base / 4).max(page);
+        let mut class = base + step;
+        while class <= 2 * base {
+            if class >= max_len {
+                classes.push(max_len);
+                break 'octaves;
+            }
+            classes.push(class);
+            class += step;
+        }
+        base *= 2;
+    }
+    classes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_table_is_monotonic_and_bounded_waste() {
+        let page = 16384;
+        let classes = build_classes(page, 40 << 30);
+        assert_eq!(classes[0], MIN_BLOCK);
+        assert_eq!(*classes.last().unwrap(), 40 << 30);
+        assert!(classes.windows(2).all(|w| w[0] < w[1]));
+        // Powers of two up to one page...
+        for w in classes.windows(2).take_while(|w| w[1] <= page) {
+            assert_eq!(w[1], 2 * w[0]);
+        }
+        // ...then page multiples. Beyond the page rounding that Metal applies anyway, a request
+        // wastes at most 25% of its class.
+        for w in classes.windows(2).filter(|w| w[0] >= page) {
+            assert_eq!(w[1] % page, 0);
+            assert!(
+                (w[1] - w[0]) * 4 <= w[0] || w[1] - w[0] == page,
+                "{} -> {}",
+                w[0],
+                w[1]
+            );
+        }
+        assert!(classes.len() < 200);
+    }
+
+    #[test]
+    fn class_table_examples() {
+        let classes = build_classes(16384, 1 << 40);
+        let class = |size: usize| classes[classes.partition_point(|&c| c < size)];
+        assert_eq!(class(0), 256);
+        assert_eq!(class(1), 256);
+        assert_eq!(class(256), 256);
+        assert_eq!(class(257), 512);
+        assert_eq!(class(16384), 16384);
+        assert_eq!(class(16385), 32768);
+        assert_eq!(class(32769), 49152);
+        assert_eq!(class(65537), 81920);
+        assert_eq!(class(70000), 81920);
+        assert_eq!(class(100_000), 114_688);
+        assert_eq!(class(131_072), 131_072);
+        assert_eq!(class(131_073), 163_840);
+        assert_eq!(class(12_615_000), 14 << 20);
+    }
+
+    #[test]
+    fn class_table_truncates_at_max_len() {
+        let classes = build_classes(16384, 100_000);
+        assert_eq!(*classes.last().unwrap(), 100_000);
+        assert!(classes[classes.len() - 2] < 100_000);
+    }
+}

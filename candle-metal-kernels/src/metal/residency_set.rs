@@ -1,7 +1,7 @@
 use super::{Buffer, Device};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLAllocation, MTLBuffer, MTLDevice as _, MTLResidencySet, MTLResidencySetDescriptor,
+    MTLAllocation, MTLBuffer, MTLDevice as _, MTLHeap, MTLResidencySet, MTLResidencySetDescriptor,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -132,6 +132,14 @@ impl ResidencySet {
         self.stage(as_allocation(buf), false);
     }
 
+    pub(crate) fn stage_insert_heap(&self, heap: &ProtocolObject<dyn MTLHeap>) {
+        self.stage(heap_as_allocation(heap), true);
+    }
+
+    pub(crate) fn stage_remove_heap(&self, heap: &ProtocolObject<dyn MTLHeap>) {
+        self.stage(heap_as_allocation(heap), false);
+    }
+
     fn stage(&self, alloc: &ProtocolObject<dyn MTLAllocation>, add: bool) {
         if let Some(set) = &self.inner.raw {
             let _g = self.guard();
@@ -174,5 +182,12 @@ impl ResidencySet {
 fn as_allocation(buf: &ProtocolObject<dyn MTLBuffer>) -> &ProtocolObject<dyn MTLAllocation> {
     unsafe {
         &*(buf as *const ProtocolObject<dyn MTLBuffer> as *const ProtocolObject<dyn MTLAllocation>)
+    }
+}
+
+/// Same as [`as_allocation`] for heaps (`MTLHeap: MTLAllocation`).
+fn heap_as_allocation(heap: &ProtocolObject<dyn MTLHeap>) -> &ProtocolObject<dyn MTLAllocation> {
+    unsafe {
+        &*(heap as *const ProtocolObject<dyn MTLHeap> as *const ProtocolObject<dyn MTLAllocation>)
     }
 }

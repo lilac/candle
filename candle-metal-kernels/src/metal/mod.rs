@@ -1,3 +1,4 @@
+pub mod allocator;
 pub mod buffer;
 pub mod command_buffer;
 pub mod commands;
@@ -8,6 +9,7 @@ pub mod fence;
 pub mod library;
 pub mod residency_set;
 
+pub use allocator::*;
 pub use buffer::*;
 pub use command_buffer::*;
 pub use commands::*;
