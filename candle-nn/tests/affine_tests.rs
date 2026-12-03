@@ -1569,6 +1569,40 @@ fn from_tensors_consumes_the_three_entries() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn to_device_moves_the_quantized_tensors() -> Result<()> {
+    let metal = Device::new_metal(0)?;
+    let mut rng = Rng(36);
+    let q = random_q(&mut rng, 16, 128, 3, 32, DType::BF16, &Device::Cpu)?;
+    let on_metal = q.to_device(&metal)?;
+    assert!(on_metal.device().is_metal());
+    assert_eq!(on_metal.dims(), q.dims());
+    assert_eq!(
+        (
+            on_metal.bits(),
+            on_metal.group_size(),
+            on_metal.scale_dtype()
+        ),
+        (3, 32, DType::BF16)
+    );
+    for t in [on_metal.weight(), on_metal.scales(), on_metal.biases()] {
+        assert!(t.device().is_metal());
+    }
+    let want = q.dequantize(DType::F32)?;
+    assert_bits_eq(
+        "cpu -> metal",
+        &on_metal.dequantize(DType::F32)?.to_device(&Device::Cpu)?,
+        &want,
+    )?;
+    let back = on_metal.to_device(&Device::Cpu)?;
+    assert!(back.device().is_cpu());
+    assert_bits_eq("metal -> cpu", &back.dequantize(DType::F32)?, &want)?;
+    // Moving to the device it is already on is a cheap clone.
+    assert!(q.to_device(&Device::Cpu)?.device().is_cpu());
+    Ok(())
+}
+
 #[test]
 fn clones_and_debug() -> Result<()> {
     let dev = Device::Cpu;

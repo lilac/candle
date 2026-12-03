@@ -38,20 +38,30 @@
 //!   multiply-add, its CPU backend rounds the product first), then converted to the requested dtype.
 //! * [`AffineQTensor::matmul_t`] accumulates in f32 like MLX and returns the activation dtype. The
 //!   exact rounding of intermediate sums differs from MLX's GPU kernels (different summation order),
-//!   so results agree to within the usual f32 accumulation error, not bit for bit. Results are
-//!   deterministic: independent of the number of threads and of the batch size of the call.
+//!   so results agree to within the usual f32 accumulation error, not bit for bit. With a given
+//!   kernel, results are deterministic: independent of the number of threads and of the batch size
+//!   of the call (the SIMD and portable kernels differ in the last bits).
 //!
-//! # Devices
+//! # Devices and kernels
 //!
-//! CPU tensors use dedicated multi-threaded kernels that decode the packed weights group by group
-//! and never materialize the dequantized matrix. Other devices (Metal, CUDA) currently use a
-//! correct generic path: the weights are dequantized once on the CPU, uploaded and cached per
-//! activation dtype, and ordinary dense matmuls run on the device (see the `generic` module
-//! sources); expect that path to use `n * k` extra elements of device memory and to be slow for
-//! one-off products. Dedicated device kernels can replace it without changing this API.
+//! CPU tensors use dedicated multi-threaded kernels (rayon) that decode the packed weights one
+//! quantization group at a time and never materialize the dequantized matrix: portable Rust
+//! everywhere, NEON on aarch64 and AVX2 + FMA on x86_64 (selected at run time). Setting the
+//! environment variable `CANDLE_AFFINE_PORTABLE=1` forces the portable kernel, and
+//! `CANDLE_AFFINE_ASSUME_AVX2=1` assumes AVX2 and FMA on x86_64 without asking the CPU (Rosetta 2
+//! executes AVX2 code but does not report it).
 //!
-//! The quantization logic and some kernel design choices are derived from MLX, which is distributed
-//! under the MIT license (Copyright (c) 2023-2026 Apple Inc.).
+//! Other devices (Metal, CUDA) currently use a correct but unoptimized generic path: the weights
+//! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements
+//! of device memory per dtype), and ordinary dense matmuls run on the device; embedding lookups and
+//! candidate-row products gather the packed rows on the device and dequantize only those on the
+//! CPU. Dedicated device kernels can replace it without changing this API.
+//!
+//! # Attribution
+//!
+//! The quantization logic and some kernel design choices are derived from MLX
+//! (<https://github.com/ml-explore/mlx>), which is distributed under the MIT license
+//! (Copyright (c) 2023-2026 Apple Inc.).
 //!
 //! # Example
 //!
@@ -272,17 +282,17 @@ impl AffineQTensor {
         group_size: usize,
     ) -> Result<Self> {
         let names = ["weight", "scales", "biases"].map(|s| format!("{prefix}.{s}"));
-        let mut tensors = Vec::with_capacity(3);
-        for name in &names {
-            match map.get(name) {
-                Some(t) => tensors.push(t.clone()),
-                None => bail!("affine quantization: tensor `{name}` not found"),
-            }
-        }
-        let biases = tensors.pop().expect("three tensors");
-        let scales = tensors.pop().expect("three tensors");
-        let w = tensors.pop().expect("three tensors");
-        let q = Self::new(w, scales, biases, bits, group_size)?;
+        let get = |name: &String| match map.get(name) {
+            Some(t) => Ok(t.clone()),
+            None => bail!("affine quantization: tensor `{name}` not found"),
+        };
+        let q = Self::new(
+            get(&names[0])?,
+            get(&names[1])?,
+            get(&names[2])?,
+            bits,
+            group_size,
+        )?;
         for name in &names {
             map.remove(name);
         }
@@ -348,6 +358,20 @@ impl AffineQTensor {
         &self.biases
     }
 
+    /// Moves the quantized tensors to `device` (a cheap clone when already there).
+    pub fn to_device(&self, device: &Device) -> Result<Self> {
+        if self.device().same_device(device) {
+            return Ok(self.clone());
+        }
+        Ok(Self {
+            w: self.w.to_device(device)?,
+            scales: self.scales.to_device(device)?,
+            biases: self.biases.to_device(device)?,
+            dense: Arc::new(generic::DenseCache::default()),
+            ..*self
+        })
+    }
+
     fn is_cpu(&self) -> bool {
         self.w.device().is_cpu()
     }
@@ -369,58 +393,9 @@ impl AffineQTensor {
         f(&q)
     }
 
-    /// A copy living on the CPU (a cheap clone when already there).
-    fn to_cpu(&self) -> Result<Self> {
-        if self.is_cpu() {
-            return Ok(self.clone());
-        }
-        Ok(Self {
-            w: self.w.to_device(&Device::Cpu)?,
-            scales: self.scales.to_device(&Device::Cpu)?,
-            biases: self.biases.to_device(&Device::Cpu)?,
-            bits: self.bits,
-            group_size: self.group_size,
-            n: self.n,
-            k: self.k,
-            dense: Arc::new(generic::DenseCache::default()),
-        })
-    }
-
-    /// The rows `idx` (already validated) as a new quantized tensor on the same device.
-    fn select_rows(&self, idx: &[usize]) -> Result<Self> {
-        let ids: Vec<u32> = idx.iter().map(|&i| i as u32).collect();
-        let ids = Tensor::from_vec(ids, idx.len(), self.device())?;
-        Ok(Self {
-            w: self.w.index_select(&ids, 0)?,
-            scales: self.scales.index_select(&ids, 0)?,
-            biases: self.biases.index_select(&ids, 0)?,
-            bits: self.bits,
-            group_size: self.group_size,
-            n: idx.len(),
-            k: self.k,
-            dense: Arc::new(generic::DenseCache::default()),
-        })
-    }
-
     /// Dequantizes the CPU rows `ids` (all rows when `None`) to `dtype`, see [`Self::dequantize`].
     fn dequantize_cpu(&self, ids: Option<&[usize]>, dtype: DType) -> Result<Tensor> {
         self.with_cpu(|q| dequant::dequantize_cpu(q, ids, dtype))
-    }
-
-    /// `[n, k]` dense weights in `dtype` on the device, computed in the arithmetic of `dtype`
-    /// (scales and biases converted first). Used by the generic path.
-    pub(crate) fn dense_weights(&self, dtype: DType) -> Result<Tensor> {
-        let mut cpu = self.to_cpu()?;
-        if cpu.scales.dtype() != dtype {
-            cpu.scales = cpu.scales.to_dtype(dtype)?;
-            cpu.biases = cpu.biases.to_dtype(dtype)?;
-        }
-        let dense = cpu.dequantize_cpu(None, dtype)?;
-        if self.is_cpu() {
-            Ok(dense)
-        } else {
-            dense.to_device(self.device())
-        }
     }
 
     /// Dequantizes the whole matrix to a dense `[n, k]` tensor of `dtype` (F16, BF16 or F32).
@@ -433,9 +408,7 @@ impl AffineQTensor {
         if self.is_cpu() {
             self.dequantize_cpu(None, dtype)
         } else {
-            self.to_cpu()?
-                .dequantize_cpu(None, dtype)?
-                .to_device(self.device())
+            generic::dequantize(self, dtype)
         }
     }
 
@@ -489,15 +462,6 @@ impl AffineQTensor {
         })
     }
 
-    /// `[.., k] x [k, cols]` product with dense device weights `wt`, for the generic path.
-    fn matmul_dense(&self, x: &Tensor, wt: &Tensor, out_dims: Vec<usize>) -> Result<Tensor> {
-        let m = x.elem_count() / self.k;
-        x.contiguous()?
-            .reshape((m, self.k))?
-            .matmul(wt)?
-            .reshape(out_dims)
-    }
-
     /// `x[..., k] @ W^T -> [..., n]`: multiplies by the transposed dequantized matrix.
     ///
     /// `x` may have any number of leading dimensions (including none) and be non-contiguous; it
@@ -513,8 +477,7 @@ impl AffineQTensor {
         if self.is_cpu() {
             self.matmul_cpu(x, None, out_dims)
         } else {
-            let wt = self.dense.get_or_build(self, x.dtype())?;
-            self.matmul_dense(x, &wt, out_dims)
+            generic::matmul_t(self, x, out_dims)
         }
     }
 
@@ -535,8 +498,7 @@ impl AffineQTensor {
         if self.is_cpu() {
             self.matmul_cpu(x, Some(&idx), out_dims)
         } else {
-            let wt = self.select_rows(&idx)?.dense_weights(x.dtype())?.t()?;
-            self.matmul_dense(x, &wt, out_dims)
+            generic::matmul_t_rows(self, x, &idx, out_dims)
         }
     }
 
@@ -561,11 +523,7 @@ impl AffineQTensor {
         if self.is_cpu() {
             self.dequantize_cpu(Some(&idx), dtype)?.reshape(out_dims)
         } else {
-            self.select_rows(&idx)?
-                .to_cpu()?
-                .dequantize_cpu(None, dtype)?
-                .to_device(self.device())?
-                .reshape(out_dims)
+            generic::gather_dequantize(self, &idx, dtype, out_dims)
         }
     }
 
