@@ -5,7 +5,7 @@ use crate::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D, ParamsConvT
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
 use crate::{CpuStorage, CpuStorageRef, DType, Error, Layout, Result, Shape};
 use candle_metal_kernels::{
-    metal::{Buffer, Commands, Device, ResidencySet},
+    metal::{Allocator, Buffer, Commands, Device, ResidencySet},
     BufferOffset, CallConvTranspose2dCfg, Kernels, RESOURCE_OPTIONS,
 };
 use objc2_foundation::NSRange;
@@ -13,7 +13,6 @@ use objc2_foundation::NSRange;
 use objc2_foundation::NSString;
 #[cfg(feature = "metal-debug-labels")]
 use objc2_metal::MTLCommandQueue;
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
@@ -2040,12 +2039,12 @@ impl BackendDevice for MetalDevice {
         residency_set.insert(&seed_buf);
         let seed = Arc::new(Mutex::new(seed_buf));
         let commands = Commands::new(command_queue, &residency_set).map_err(MetalError::from)?;
+        let allocator = Allocator::new(&device, &residency_set);
         Ok(Self {
             id: DeviceId::new(),
             device,
             commands: Arc::new(commands),
-            buffers: Arc::new(RwLock::new(HashMap::new())),
-            private_buffers: Arc::new(RwLock::new(HashMap::new())),
+            allocator,
             kernels,
             seed,
             seed_value: Arc::new(RwLock::new(299792458)),
