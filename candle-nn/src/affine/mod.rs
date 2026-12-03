@@ -36,11 +36,37 @@
 //! * [`AffineQTensor::dequantize`] reproduces `mx.dequantize` bit for bit: `q * scale + bias` is
 //!   evaluated with a single rounding in the dtype of the scales (MLX's Metal kernels fuse the
 //!   multiply-add, its CPU backend rounds the product first), then converted to the requested dtype.
-//! * [`AffineQTensor::matmul_t`] accumulates in f32 like MLX and returns the activation dtype. The
-//!   exact rounding of intermediate sums differs from MLX's GPU kernels (different summation order),
-//!   so results agree to within the usual f32 accumulation error, not bit for bit. With a given
-//!   kernel, results are deterministic: independent of the number of threads and of the batch size
-//!   of the call (the SIMD and portable kernels differ in the last bits).
+//! * [`AffineQTensor::matmul_t`] accumulates in f32 and returns the activation dtype. Every output
+//!   element is within `(group_size / 8 + k / group_size + 8) * 2^-24 * B` of the exact product, plus
+//!   the rounding of the output to the activation dtype, where `B = sum_i |x_i| (|scale| q_i + |bias|)`
+//!   is the sum of the magnitudes of all the terms (the tests check this against an f64 reference for
+//!   every bit width, group size and dtype, up to a `36864 x 1024` matrix). With a given kernel,
+//!   results are deterministic: independent of the number of threads and of the batch size of the
+//!   call (the SIMD and portable kernels differ in the last bits). They are not those of MLX bit for
+//!   bit, and not always within the same distance of MLX's, see below.
+//!
+//! # Comparing with MLX
+//!
+//! MLX does not compute `mx.quantized_matmul` with one accuracy: it picks a kernel from the number of
+//! rows, the shape, the dtype, the GPU generation and the MLX version. What was measured (Apple M5 Max,
+//! MLX 0.32.2 and 0.32.5, `|MLX - exact|` relative to the bound above):
+//!
+//! * The vector kernels, used for the first few rows, accumulate in f32 like this module and meet the
+//!   same bound (apart from the defect below), so the two agree to within the sum of their bounds.
+//! * The matrix kernels (4 to 6 rows and more with the NAX units of the M5, 13 to 33 rows and more
+//!   otherwise, depending on the shape) round the dequantized weights to the activation dtype before the
+//!   products, which adds up to `2 * u_w * B` (`u_w` is 2^-11 for F16, 2^-8 for BF16). At the sizes of
+//!   real models MLX is then 2 to 4 times beyond the bound above for F16 and 12 to 20 times for BF16,
+//!   for a few percent resp. a fifth of the elements. For F32 activations the NAX kernels compute in
+//!   TF32 unless `MLX_ENABLE_TF32=0`, 12 to 17 times beyond the bound.
+//! * MLX up to 0.32.2 sums `x` in the activation dtype in its single-row kernel for 2 to 6 bits (0.32.5
+//!   still does for 1 bit): one row is then up to 85 times beyond the bound (2 to 14 times for F16).
+//! * An MLX result row can depend on the number of rows of the call; the result of `matmul_t` does not.
+//!
+//! Compare with MLX using `allowed_ours + allowed_mlx`, where `allowed_mlx` is the bound above plus
+//! `2 * u_w * B` for F16 and BF16 (all the measurements, 1 to 8 bits, 1 to 40 rows, random and real
+//! weights, were below 5% of that); `matmul_matches_mlx_production_shapes` in
+//! `tests/affine_tests.rs` does this on production sizes and lists the measurements.
 //!
 //! # Devices and kernels
 //!
@@ -55,7 +81,9 @@
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements
 //! of device memory per dtype), and ordinary dense matmuls run on the device; embedding lookups and
 //! candidate-row products gather the packed rows on the device and dequantize only those on the
-//! CPU. Dedicated device kernels can replace it without changing this API.
+//! CPU. Rounding the weights to the activation dtype adds `2 * u_w * B` to the error bound of
+//! [`AffineQTensor::matmul_t`] there. Dedicated device kernels can replace this path without changing
+//! this API.
 //!
 //! # Attribution
 //!
