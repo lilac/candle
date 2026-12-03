@@ -20,7 +20,7 @@ use anyhow::{bail, Result};
 use candle::{DType, Device, Tensor};
 use candle_nn::affine::AffineQTensor;
 use clap::Parser;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 struct Args {
@@ -49,6 +49,20 @@ struct Args {
     rows: String,
     #[arg(long, default_value = "candle")]
     tag: String,
+    /// Milliseconds of warm-up of every measurement (the GPU lowers its clocks when it idles).
+    #[arg(long, default_value_t = 300)]
+    warmup_ms: u64,
+}
+
+/// Runs `f` at least `min` times and for at least `ms` milliseconds.
+fn warm(ms: u64, min: usize, mut f: impl FnMut() -> Result<()>) -> Result<()> {
+    let until = Instant::now() + Duration::from_millis(ms);
+    let mut n = 0;
+    while n < min || Instant::now() < until {
+        f()?;
+        n += 1;
+    }
+    Ok(())
 }
 
 fn med(v: &mut [f64]) -> f64 {
@@ -132,10 +146,10 @@ fn main() -> Result<()> {
                         }
                         Ok(x)
                     };
-                    for _ in 0..10 {
+                    warm(args.warmup_ms, 10, || {
                         run()?;
-                        device.synchronize()?;
-                    }
+                        Ok(device.synchronize()?)
+                    })?;
                     let (mut tot, mut enc) = (Vec::new(), Vec::new());
                     for _ in 0..args.reps {
                         let t0 = Instant::now();
@@ -174,10 +188,10 @@ fn main() -> Result<()> {
                             .map(|w| w.matmul_t(&x).map_err(Into::into))
                             .collect()
                     };
-                    for _ in 0..5 {
+                    warm(args.warmup_ms, 5, || {
                         run()?;
-                        device.synchronize()?;
-                    }
+                        Ok(device.synchronize()?)
+                    })?;
                     let mut tot = Vec::new();
                     for _ in 0..args.reps {
                         let t0 = Instant::now();
@@ -225,10 +239,10 @@ fn main() -> Result<()> {
                                 })
                                 .collect()
                         };
-                        for _ in 0..5 {
+                        warm(args.warmup_ms, 5, || {
                             run()?;
-                            device.synchronize()?;
-                        }
+                            Ok(device.synchronize()?)
+                        })?;
                         let mut tot = Vec::new();
                         for _ in 0..args.reps {
                             let t0 = Instant::now();
@@ -257,10 +271,10 @@ fn main() -> Result<()> {
                         .map(|_| w.dequantize(dtype).map_err(Into::into))
                         .collect()
                 };
-                for _ in 0..3 {
+                warm(args.warmup_ms, 3, || {
                     run()?;
-                    device.synchronize()?;
-                }
+                    Ok(device.synchronize()?)
+                })?;
                 let mut tot = Vec::new();
                 for _ in 0..args.reps {
                     let t0 = Instant::now();

@@ -13,7 +13,8 @@
 //!
 //! Shapes are `NxK` (`N` output rows, `K` inputs). One JSON line per measurement is printed with
 //! the median and the 10th percentile of the time per product, and the weight bytes per second.
-//! Run it on a quiet machine: other GPU work makes the numbers meaningless.
+//! Run it on a quiet machine: other GPU work makes the numbers meaningless. The GPU lowers its
+//! clocks when it idles, so every configuration runs for `--warmup-ms` before the samples are taken.
 //!
 //! `--op dequantize`, `--op gather` and `--op rows` time the other kernels instead (independent
 //! operations on distinct weights, `--chain` of them per command buffer):
@@ -38,7 +39,7 @@ use candle_metal_kernels::{
 };
 use clap::Parser;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 struct Args {
@@ -71,6 +72,10 @@ struct Args {
     /// Numbers of rows looked up by `gather` and scored by `rows`.
     #[arg(long, default_value = "1,16,64,512,2000")]
     ids: String,
+    /// Milliseconds to run every configuration before the samples are taken (the GPU clocks
+    /// are low after idling).
+    #[arg(long, default_value_t = 300)]
+    warmup_ms: u64,
 }
 
 struct Rng(u64);
@@ -197,7 +202,13 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            for rep in 0..args.reps + 20 {
+            // The GPU lowers its clocks when it idles (a first run can be several times slower):
+            // run for `--warmup-ms` before taking the samples.
+            let warm_until = Instant::now() + Duration::from_millis(args.warmup_ms);
+            let mut rep = 0usize;
+            while gpu.len() < args.reps {
+                let measuring = rep >= 20 && Instant::now() >= warm_until;
+                rep += 1;
                 let cb = CommandBuffer::new(queue.commandBuffer().expect("command buffer"));
                 let encoder = cb.compute_command_encoder_no_fence();
                 let start = Instant::now();
@@ -227,7 +238,7 @@ fn main() -> Result<()> {
                     bail!("command buffer failed: {e}");
                 }
                 let gpu_us = (cb.as_ref().GPUEndTime() - cb.as_ref().GPUStartTime()) * 1e6;
-                if rep >= 20 {
+                if measuring {
                     gpu.push(gpu_us / args.chain as f64);
                     wall.push(wall_us / args.chain as f64);
                 }
@@ -335,7 +346,11 @@ fn run_other_op(
                 None
             };
             let mut gpu = Vec::new();
-            for rep in 0..args.reps + 20 {
+            let warm_until = Instant::now() + Duration::from_millis(args.warmup_ms);
+            let mut rep = 0usize;
+            while gpu.len() < args.reps {
+                let measuring = rep >= 20 && Instant::now() >= warm_until;
+                rep += 1;
                 let draw = ids_buf.contents() as *mut u32;
                 for j in 0..args.chain * count {
                     // SAFETY: the buffer holds `chain * count` u32 values and no command buffer
@@ -398,7 +413,7 @@ fn run_other_op(
                 if let Some(e) = cb.error() {
                     bail!("command buffer failed: {e}");
                 }
-                if rep >= 20 {
+                if measuring {
                     gpu.push(
                         (cb.as_ref().GPUEndTime() - cb.as_ref().GPUStartTime()) * 1e6
                             / args.chain as f64,
