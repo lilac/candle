@@ -1,3 +1,4 @@
+use crate::pipeline_cache::{self, PipelineCache, PipelineCacheStats};
 use crate::pipeline_spec::{write_manifest, PipelineSpec};
 use crate::source::{
     AFFINE, AFFINE_QUANTIZED, BINARY, CAST, CONV, FILL, GEMV, INDEXING, MLX_GEMM, MLX_SORT,
@@ -12,8 +13,9 @@ use objc2::available;
 use objc2::rc::Retained;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -229,6 +231,26 @@ pub struct Kernels {
     use_aot: bool,
     /// The pipelines in the order in which they were created, for the manifest.
     created: Mutex<Vec<PipelineKey>>,
+    /// The file that keeps the compiled pipelines between runs, if there is one.
+    pipeline_cache: RwLock<Option<PipelineCache>>,
+    /// `CANDLE_METAL_PIPELINE_CACHE` is looked at once, when the first pipeline is created.
+    pipeline_cache_env: Once,
+}
+
+impl Drop for Kernels {
+    fn drop(&mut self) {
+        // The archive of compiled pipelines is written while the libraries are still alive.
+        let cache = self
+            .pipeline_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(cache) = cache {
+            if let Err(e) = cache.close() {
+                eprintln!("candle-metal: {e}");
+            }
+        }
+    }
 }
 
 impl Default for Kernels {
@@ -255,6 +277,8 @@ impl Kernels {
             counters: Counters::default(),
             use_aot,
             created: Mutex::new(Vec::new()),
+            pipeline_cache: RwLock::new(None),
+            pipeline_cache_env: Once::new(),
         }
     }
 
@@ -430,9 +454,11 @@ impl Kernels {
                 let library = self.load_library_with_defines(device, *source, *defines)?;
                 let start = Instant::now();
                 let func = library.get_function(name.as_ref(), constants.as_ref())?;
-                let pipeline = device
-                    .new_compute_pipeline_state_with_function(&func)
-                    .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
+                let pipeline = match self.pipeline_cache(device) {
+                    Some(cache) => cache.pipeline(device, &func),
+                    None => device.new_compute_pipeline_state_with_function(&func),
+                }
+                .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
                 let elapsed = start.elapsed();
                 Counters::add(
                     &self.counters.pipelines,
@@ -454,6 +480,79 @@ impl Kernels {
                 Ok(pipeline)
             },
         )
+    }
+
+    /// Keeps the compiled pipelines in a file in `directory` (by default `candle-metal` in the
+    /// user's caches directory), so that the next run of the program finds them there instead
+    /// of having the system compile them again; see [`PipelineCache`] for what it does and
+    /// does not do. Call it before the first pipeline is created, the ones that exist are not
+    /// added. `CANDLE_METAL_PIPELINE_CACHE` (`1` or a directory) does this when nothing else
+    /// did. Returns the file.
+    pub fn enable_pipeline_cache(
+        &self,
+        device: &Device,
+        directory: Option<&Path>,
+    ) -> Result<PathBuf, MetalKernelError> {
+        let path = self.open_pipeline_cache(device, directory)?;
+        // an explicit choice wins over the environment (which is not looked at after this)
+        self.pipeline_cache_env.call_once(|| ());
+        Ok(path)
+    }
+
+    fn open_pipeline_cache(
+        &self,
+        device: &Device,
+        directory: Option<&Path>,
+    ) -> Result<PathBuf, MetalKernelError> {
+        let directory = match directory {
+            Some(d) => d.to_path_buf(),
+            None => pipeline_cache::default_directory().ok_or_else(|| {
+                MetalKernelError::LoadLibraryError(
+                    "pipeline cache: the system has no caches directory".to_string(),
+                )
+            })?,
+        };
+        let cache = PipelineCache::open(device, &directory, crate::aot::KERNELS_ID)?;
+        let path = cache.path().to_path_buf();
+        *self.pipeline_cache.write()? = Some(cache);
+        Ok(path)
+    }
+
+    /// The cache of the pipelines, if there is one, see [`Kernels::enable_pipeline_cache`].
+    fn pipeline_cache(&self, device: &Device) -> Option<PipelineCache> {
+        self.pipeline_cache_env.call_once(|| {
+            if let Some(directory) = pipeline_cache::directory_from_env() {
+                if let Err(e) = self.open_pipeline_cache(device, Some(&directory)) {
+                    eprintln!("candle-metal: no pipeline cache: {e}");
+                }
+            }
+        });
+        self.pipeline_cache.read().ok()?.clone()
+    }
+
+    /// The file of the pipeline cache, if it is on.
+    pub fn pipeline_cache_path(&self) -> Option<PathBuf> {
+        Some(
+            self.pipeline_cache
+                .read()
+                .ok()?
+                .as_ref()?
+                .path()
+                .to_path_buf(),
+        )
+    }
+
+    /// What the pipeline cache found and added so far.
+    pub fn pipeline_cache_stats(&self) -> Option<PipelineCacheStats> {
+        Some(self.pipeline_cache.read().ok()?.as_ref()?.stats())
+    }
+
+    /// Writes the pipeline cache to its file now, if there is anything to write (this is done
+    /// anyway a moment after the last pipeline was added, and when the cache goes away).
+    /// Returns whether it wrote.
+    pub fn flush_pipeline_cache(&self) -> Result<bool, MetalKernelError> {
+        let cache = self.pipeline_cache.read()?.clone();
+        cache.map_or(Ok(false), |c| c.flush())
     }
 
     /// The pipelines that were created so far, in the order of their creation.

@@ -4,6 +4,7 @@ pub mod err;
 pub mod kernel;
 pub mod kernels;
 pub mod metal;
+pub mod pipeline_cache;
 pub mod pipeline_spec;
 pub mod source;
 pub mod utils;
