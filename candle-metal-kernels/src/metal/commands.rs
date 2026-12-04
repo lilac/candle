@@ -1,17 +1,14 @@
 use crate::metal::{
     BlitCommandEncoder, Buffer, CommandBuffer, ComputeCommandEncoder, ComputePipeline, Device,
-    Fence, PrevCeOutputs, ResidencySet,
+    EncoderState, Fence, ResidencySet,
 };
 use crate::MetalKernelError;
-use block2::RcBlock;
 use objc2::{
     rc::{autoreleasepool, Retained},
     runtime::ProtocolObject,
 };
-use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue};
-use std::collections::HashMap;
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use objc2_metal::{MTLCommandBufferStatus, MTLCommandQueue};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 // Use Retained when appropriate. Gives us a more elegant way of handling memory (peaks) than autoreleasepool.
@@ -19,6 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub type CommandQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
 
 const DEFAULT_CANDLE_METAL_COMPUTE_PER_BUFFER: usize = 50;
+/// Dispatches of a command buffer that is started while the GPU has nothing to do (see
+/// [`Commands`]).
+const DEFAULT_CANDLE_METAL_COMPUTE_FIRST_BUFFER: usize = 4;
 
 fn create_command_buffer(command_queue: &CommandQueue) -> Result<CommandBuffer, MetalKernelError> {
     // `commandBuffer` returns an autoreleased object: do not leave it to a pool that may never
@@ -162,29 +162,115 @@ struct EntryState {
     current: CommandBuffer,
     in_flight: Vec<InFlight>,
     current_encoder: Option<ComputeCommandEncoder>,
+    /// The hazard tracking state of the last compute encoder that ended, reset: the next encoder
+    /// reuses its tables instead of allocating new ones.
+    spare_state: Option<EncoderState>,
+    /// Encoders acquired for the current command buffer.
+    in_buffer: usize,
+    /// The command buffer is committed when it has this many encoders.
+    limit: usize,
+    /// Orders the encoders one after the other, see [`FenceChain`].
+    chain: FenceChain,
+}
+
+/// Chains the encoders of a queue with a fence.
+///
+/// The buffers are `HazardTrackingModeUntracked`, so Metal does not order the encoders that
+/// touch them: an encoder may start before the previous one has finished, with the writes of that
+/// one still in a cache. Every encoder therefore waits at its start for the fence that the
+/// previous encoder updated at its end, and updates the same fence at its own end: encoder `n`
+/// starts after encoder `n - 1` has finished, hence after all the earlier ones. (Within an
+/// encoder it is the barriers of [`EncoderState`] that order the dispatches.) A fence belongs to
+/// the queue's stream of encoders, at most one update of it is not yet waited for.
+///
+/// A fence that has been updated many times is replaced by a new one, whose first update is
+/// waited for by the next encoder, so that no counter of the driver is ever asked to run for
+/// ever.
+struct FenceChain {
+    current: Arc<Fence>,
+    /// Updates of `current` encoded so far.
+    updates: usize,
+    /// Updates after which `current` is replaced.
+    max_updates: usize,
+    /// How many times a fence was replaced.
+    #[cfg(test)]
+    rotations: usize,
+}
+
+impl FenceChain {
+    /// Updates after which a fence is retired.
+    const MAX_UPDATES: usize = 1 << 20;
+
+    fn new(device: &Device) -> Self {
+        FenceChain {
+            current: Arc::new(Fence::new(device)),
+            updates: 0,
+            max_updates: Self::MAX_UPDATES,
+            #[cfg(test)]
+            rotations: 0,
+        }
+    }
+
+    /// For a new encoder: the fence to update when it ends, and the fence to wait for before it
+    /// starts (none for the very first encoder: waiting for a fence that nobody updated would
+    /// never return). [`FenceChain::created`] must follow once the encoder exists.
+    fn begin(&mut self, device: &Device) -> (Arc<Fence>, Option<Arc<Fence>>) {
+        let wait = if self.updates == 0 {
+            None
+        } else if self.updates >= self.max_updates {
+            let retired = std::mem::replace(&mut self.current, Arc::new(Fence::new(device)));
+            self.updates = 0;
+            #[cfg(test)]
+            {
+                self.rotations += 1;
+            }
+            Some(retired)
+        } else {
+            Some(Arc::clone(&self.current))
+        };
+        (Arc::clone(&self.current), wait)
+    }
+
+    /// The encoder of [`FenceChain::begin`] exists: it is certain to end, and to update the
+    /// fence, before the next one is created (the lock of [`Commands`] is held until then, or
+    /// the encoder stays the current one until it is ended).
+    fn created(&mut self) {
+        self.updates += 1;
+    }
 }
 
 impl EntryState {
-    pub fn new(cb: CommandBuffer) -> EntryState {
+    pub fn new(cb: CommandBuffer, device: &Device) -> EntryState {
         EntryState {
             current: cb,
             in_flight: vec![],
             current_encoder: None,
+            spare_state: None,
+            in_buffer: 0,
+            limit: DEFAULT_CANDLE_METAL_COMPUTE_PER_BUFFER,
+            chain: FenceChain::new(device),
         }
     }
 }
 
+/// The queue of a device: the shared compute encoder that dispatches are encoded on, and the
+/// command buffers they are committed in.
+///
+/// A command buffer is committed after `CANDLE_METAL_COMPUTE_PER_BUFFER` dispatches (50 by
+/// default), which lets the GPU work on the first ones while the CPU encodes the next. The GPU
+/// cannot start before the first commit, so a command buffer that is *started while the GPU has
+/// nothing to do* (after a synchronization, or when it ran dry) is committed after only
+/// `CANDLE_METAL_COMPUTE_FIRST_BUFFER` dispatches (4 by default): the GPU starts a few tens of
+/// microseconds earlier, which is a few percent of a decode step of a small model.
 pub struct Commands {
     state: Mutex<EntryState>,
-    compute_count: AtomicUsize,
     command_queue: CommandQueue,
     /// The maximum amount of [compute command encoder](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder?language=objc)
     /// per [command buffer](https://developer.apple.com/documentation/metal/mtlcommandbuffer?language=objc)
     compute_per_buffer: usize,
+    /// The same for a command buffer that is started while the GPU is idle.
+    first_per_buffer: usize,
     device: Device,
-    /// Global cross-encoder output map. Maps buffer pointer to the fence of the last encoder
-    /// that wrote it, enabling cross-command-buffer ordering for HazardTrackingModeUntracked.
-    prev_ce_outputs: PrevCeOutputs,
     /// Residency set attached to the queue. Allocation changes staged on it are committed right
     /// before every command buffer is committed, so allocations made before a kernel was encoded
     /// are resident before that kernel runs, while a burst of allocations pays for one commit.
@@ -207,7 +293,30 @@ impl Commands {
                 .unwrap_or(DEFAULT_CANDLE_METAL_COMPUTE_PER_BUFFER),
             _ => DEFAULT_CANDLE_METAL_COMPUTE_PER_BUFFER,
         };
+        let first_per_buffer = match std::env::var("CANDLE_METAL_COMPUTE_FIRST_BUFFER") {
+            Ok(val) => val
+                .parse()
+                .unwrap_or(DEFAULT_CANDLE_METAL_COMPUTE_FIRST_BUFFER),
+            _ => DEFAULT_CANDLE_METAL_COMPUTE_FIRST_BUFFER,
+        }
+        .clamp(1, compute_per_buffer.max(1));
+        Self::with_limits(
+            command_queue,
+            residency_set,
+            compute_per_buffer,
+            first_per_buffer,
+        )
+    }
 
+    /// Like [`Commands::new`] with the number of dispatches of the command buffers given instead
+    /// of read from the environment: `per_buffer` for the usual ones and `first_per_buffer`
+    /// (at most `per_buffer`) for the one that is started while the GPU is idle.
+    pub fn with_limits(
+        command_queue: CommandQueue,
+        residency_set: &ResidencySet,
+        compute_per_buffer: usize,
+        first_per_buffer: usize,
+    ) -> Result<Self, MetalKernelError> {
         if let Some(raw) = residency_set.raw() {
             command_queue.addResidencySet(raw);
         }
@@ -216,12 +325,11 @@ impl Commands {
         let cb = create_command_buffer(&command_queue)?;
 
         Ok(Self {
-            state: Mutex::new(EntryState::new(cb)),
-            compute_count: AtomicUsize::new(0),
+            state: Mutex::new(EntryState::new(cb, &device)),
             command_queue,
             compute_per_buffer,
+            first_per_buffer: first_per_buffer.clamp(1, compute_per_buffer.max(1)),
             device,
-            prev_ce_outputs: Arc::new(Mutex::new(HashMap::new())),
             residency_set: residency_set.clone(),
             clock: SubmissionClock::new(),
         })
@@ -234,32 +342,21 @@ impl Commands {
 
     pub fn command_encoder(&self) -> Result<CommandsGuard<'_>, MetalKernelError> {
         let mut state_guard = self.state.lock().unwrap();
-        let count = self.compute_count.fetch_add(1, Ordering::Relaxed);
-        let flush = count >= self.compute_per_buffer;
-
-        if flush {
-            self.commit_swap_locked(&mut state_guard, 1)?;
-        }
-        // After a possible flush: this encoder belongs to the command buffer that is now current.
-        self.clock.begin_encoding();
+        self.start_acquisition(&mut state_guard)?;
 
         if state_guard.current_encoder.is_none() {
-            let fence = Arc::new(Fence::new(&self.device));
-            let enc = state_guard.current.compute_command_encoder(&fence);
-            // Wait for all prior encoder fences before the first dispatch.
+            let (fence, wait) = state_guard.chain.begin(&self.device);
+            let spare = state_guard.spare_state.take().unwrap_or_default();
+            let enc = state_guard
+                .current
+                .compute_command_encoder_with_state(&fence, spare);
+            // Wait for the previous encoder to finish before the first dispatch.
             // Using HazardTrackingModeUntracked implies that Metal does not automatically flush GPU caches
             // at encoder or command buffer boundaries.
-            {
-                use std::collections::HashSet;
-                let map = self.prev_ce_outputs.lock().unwrap();
-                let mut seen = HashSet::new();
-                for f in map.values() {
-                    let ptr = Arc::as_ptr(f) as usize;
-                    if seen.insert(ptr) {
-                        enc.wait_for_fence(f);
-                    }
-                }
+            if let Some(wait) = wait {
+                enc.wait_for_fence(&wait);
             }
+            state_guard.chain.created();
             state_guard.current_encoder = Some(enc);
         }
 
@@ -268,37 +365,22 @@ impl Commands {
 
     pub fn blit_command_encoder(&self) -> Result<BlitCommandsGuard<'_>, MetalKernelError> {
         let mut state_guard = self.state.lock().unwrap();
-        let count = self.compute_count.fetch_add(1, Ordering::Relaxed);
-        let flush = count >= self.compute_per_buffer;
-
-        if flush {
-            self.commit_swap_locked(&mut state_guard, 1)?;
-        }
-        self.clock.begin_encoding();
+        self.start_acquisition(&mut state_guard)?;
 
         // End compute encoder before starting blit.
         if let Some(enc) = state_guard.current_encoder.take() {
-            self.end_encoding(enc);
+            state_guard.spare_state = Some(self.end_encoding(enc));
         }
 
-        let fence = Arc::new(Fence::new(&self.device));
-        let encoder = state_guard
-            .current
-            .blit_command_encoder(&fence, &self.prev_ce_outputs);
+        let (fence, wait) = state_guard.chain.begin(&self.device);
+        let encoder = state_guard.current.blit_command_encoder(&fence);
 
-        // Wait for all prior encoder fences before any blit commands execute.
+        // Wait for the previous encoder to finish before any blit command executes.
         // Required for HazardTrackingModeUntracked: GPU caches are not auto-flushed.
-        {
-            use std::collections::HashSet;
-            let map = self.prev_ce_outputs.lock().unwrap();
-            let mut seen = HashSet::new();
-            for f in map.values() {
-                let ptr = Arc::as_ptr(f) as usize;
-                if seen.insert(ptr) {
-                    encoder.wait_for_fence(f);
-                }
-            }
+        if let Some(wait) = wait {
+            encoder.wait_for_fence(&wait);
         }
+        state_guard.chain.created();
 
         Ok(BlitCommandsGuard {
             _guard: state_guard,
@@ -306,11 +388,46 @@ impl Commands {
         })
     }
 
-    /// Number of buffers whose last writer has not been seen to complete yet (see
-    /// `PrevCeOutputs`). Only meant for tests.
+    /// Encoders acquired for the command buffer being filled, and the number at which it is
+    /// committed. Only meant for tests.
     #[cfg(test)]
-    pub(crate) fn tracked_outputs(&self) -> usize {
-        self.prev_ce_outputs.lock().unwrap().len()
+    pub(crate) fn buffer_fill(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap();
+        (state.in_buffer, state.limit)
+    }
+
+    /// Replaces the fence that orders the encoders after `max_updates` updates instead of after
+    /// 2^20. Only meant for tests.
+    #[cfg(test)]
+    pub(crate) fn set_fence_rotation(&self, max_updates: usize) {
+        self.state.lock().unwrap().chain.max_updates = max_updates;
+    }
+
+    /// How many times the fence that orders the encoders was replaced. Only meant for tests.
+    #[cfg(test)]
+    pub(crate) fn fence_rotations(&self) -> usize {
+        self.state.lock().unwrap().chain.rotations
+    }
+
+    /// Counts an acquisition of an encoder for the current command buffer: commits the buffer if
+    /// it is full, and decides how big a buffer that is starting is going to be.
+    fn start_acquisition(&self, state: &mut EntryState) -> Result<(), MetalKernelError> {
+        if state.in_buffer >= state.limit {
+            self.commit_swap_locked(state)?;
+        }
+        if state.in_buffer == 0 {
+            // `encoded` includes every encoder acquired so far: when all of it has completed the
+            // GPU has nothing to do and waits for this buffer.
+            state.limit = if self.clock.is_idle() {
+                self.first_per_buffer
+            } else {
+                self.compute_per_buffer
+            };
+        }
+        state.in_buffer += 1;
+        // This encoder belongs to the command buffer that is now current.
+        self.clock.begin_encoding();
+        Ok(())
     }
 
     pub fn wait_until_completed(&self) -> Result<(), MetalKernelError> {
@@ -320,8 +437,8 @@ impl Commands {
     pub fn flush_and_wait(&self) -> Result<(), MetalKernelError> {
         let to_wait = {
             let mut state = self.state.lock()?;
-            if self.compute_count.load(Ordering::Acquire) > 0 {
-                self.commit_swap_locked(&mut state, 0)?;
+            if state.in_buffer > 0 {
+                self.commit_swap_locked(&mut state)?;
             }
             std::mem::take(&mut state.in_flight)
         };
@@ -346,9 +463,6 @@ impl Commands {
             }
         }
 
-        // `prev_ce_outputs` is not cleared here: other threads may have submitted encoders since
-        // the snapshot above, and dropping their entries would let later encoders run concurrently
-        // with them. Every encoder removes its own entries when its command buffer completes.
         Ok(())
     }
 
@@ -358,7 +472,7 @@ impl Commands {
     pub fn flush_and_wait_current(&self) -> Result<(), MetalKernelError> {
         let last = {
             let mut state = self.state.lock()?;
-            self.commit_swap_locked(&mut state, 0)?;
+            self.commit_swap_locked(&mut state)?;
             state.in_flight.last().map(|f| (f.cb.clone(), f.seq))
         };
         if let Some((cb, seq)) = last {
@@ -375,19 +489,15 @@ impl Commands {
 
     pub fn flush(&self) -> Result<(), MetalKernelError> {
         let mut state = self.state.lock()?;
-        if self.compute_count.load(Ordering::Acquire) > 0 {
-            self.commit_swap_locked(&mut state, 0)?;
+        if state.in_buffer > 0 {
+            self.commit_swap_locked(&mut state)?;
         }
         Ok(())
     }
 
-    fn commit_swap_locked(
-        &self,
-        state: &mut EntryState,
-        reset_to: usize,
-    ) -> Result<(), MetalKernelError> {
+    fn commit_swap_locked(&self, state: &mut EntryState) -> Result<(), MetalKernelError> {
         if let Some(enc) = state.current_encoder.take() {
-            self.end_encoding(enc);
+            state.spare_state = Some(self.end_encoding(enc));
         }
 
         // Everything encoded so far is in this command buffer or in one committed before it.
@@ -407,7 +517,7 @@ impl Commands {
         let new_cb = create_command_buffer(&self.command_queue)?;
         let old_cb = std::mem::replace(&mut state.current, new_cb);
         state.in_flight.push(InFlight { cb: old_cb, seq });
-        self.compute_count.store(reset_to, Ordering::Release);
+        state.in_buffer = 0;
 
         Ok(())
     }
@@ -442,48 +552,18 @@ impl Commands {
         MetalKernelError::CommandBufferError(msg)
     }
 
-    fn end_encoding(&self, encoder: ComputeCommandEncoder) {
+    /// Ends the encoder, updating the fence that the next one waits for, and returns its hazard
+    /// tracking state, reset for reuse.
+    fn end_encoding(&self, encoder: ComputeCommandEncoder) -> EncoderState {
         use objc2_metal::MTLCommandEncoder as _;
         use objc2_metal::MTLComputeCommandEncoder as _;
 
-        let all_outputs = {
-            let s = encoder.state.lock().unwrap();
-            s.all_outputs.clone()
-        };
-
-        {
-            let mut prev_ce_outputs = self.prev_ce_outputs.lock().unwrap();
-            // Register our outputs so subsequent encoders can wait for us.
-            for output in all_outputs.iter() {
-                let _ = prev_ce_outputs.insert(*output, encoder.fence.clone());
-            }
-        }
-
-        // Signal this encoder's completion fence and end encoding.
-        encoder.raw.updateFence(encoder.fence.raw());
-
-        // Schedule cleanup of our output entries once the GPU completes.
-        if !all_outputs.is_empty() {
-            let fence_for_cleanup = Arc::clone(&encoder.fence);
-            let map_for_cleanup = Arc::clone(&self.prev_ce_outputs);
-            let block = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                let mut map = map_for_cleanup.lock().unwrap();
-                for &buf in &all_outputs {
-                    if let Some(f) = map.get(&buf) {
-                        if Arc::ptr_eq(f, &fence_for_cleanup) {
-                            map.remove(&buf);
-                        }
-                    }
-                }
-            });
-            unsafe {
-                encoder
-                    .command_buffer
-                    .addCompletedHandler(RcBlock::as_ptr(&block))
-            };
-        }
-
-        encoder.raw.endEncoding();
+        let ComputeCommandEncoder { raw, fence, state } = encoder;
+        let mut state = state.into_inner();
+        state.reset();
+        raw.updateFence(fence.raw());
+        raw.endEncoding();
+        state
     }
 }
 

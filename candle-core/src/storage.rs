@@ -1,4 +1,4 @@
-use crate::backend::BackendStorage;
+use crate::backend::{BackendDevice, BackendStorage};
 use crate::custom_op::{all_distinct, InplaceOpN, Src};
 use crate::op::{self, CmpOp, ReduceOp};
 use crate::scalar::Scalar;
@@ -50,22 +50,26 @@ impl Storage {
     }
 
     pub(crate) fn same_device(&self, rhs: &Self, op: &'static str) -> Result<()> {
-        let lhs_device = self.device();
-        let rhs_device = rhs.device();
-        let lhs = lhs_device.location();
-        let rhs = rhs_device.location();
-        let same_device = if self.device().is_metal() {
+        // The devices are compared where they are: `device()` clones the device (on Metal a
+        // handful of reference counts, taken and released three times here), which costs more
+        // than the comparison and happens for every binary operation.
+        let same_device = match (self, rhs) {
+            (Self::Cpu(_), Self::Cpu(_)) => true,
+            (Self::Cuda(lhs), Self::Cuda(rhs)) => {
+                lhs.device().location() == rhs.device().location()
+            }
             // On metal, we require the device to be exactly the same rather than
             // having the same location. In cuda this is not necessary as all CudaDevice on the
             // same GPU will use the same cuda stream.
-            lhs_device.same_device(&rhs_device)
-        } else {
-            lhs == rhs
+            (Self::Metal(lhs), Self::Metal(rhs)) => lhs.device().same_device(rhs.device()),
+            _ => false,
         };
-        if !same_device {
-            Err(Error::DeviceMismatchBinaryOp { lhs, rhs, op }.bt())
-        } else {
+        if same_device {
             Ok(())
+        } else {
+            let lhs = self.device().location();
+            let rhs = rhs.device().location();
+            Err(Error::DeviceMismatchBinaryOp { lhs, rhs, op }.bt())
         }
     }
 

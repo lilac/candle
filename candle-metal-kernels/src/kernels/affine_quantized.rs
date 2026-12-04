@@ -53,8 +53,7 @@ use crate::{
     MetalKernelError, Output, Source, Value,
 };
 use objc2_metal::MTLSize;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// The format of a quantized matrix and the data types it is used with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,39 +81,48 @@ impl AffineQuantSpec {
     /// Checks the specification and returns the preprocessor definitions that specialize the
     /// source (one leaked string per distinct specification, there are at most a few hundred).
     fn defines(&self) -> Result<&'static str, MetalKernelError> {
-        static CACHE: Mutex<Option<HashMap<AffineQuantSpec, &'static str>>> = Mutex::new(None);
-        let mut cache = CACHE.lock()?;
-        let cache = cache.get_or_insert_with(HashMap::new);
-        if let Some(d) = cache.get(self) {
-            return Ok(d);
-        }
-        if ![1, 2, 3, 4, 5, 6, 8].contains(&self.bits) {
+        // One slot per valid (bits, group size, dtype, scale dtype): this is looked up for every
+        // product, so no lock and no hashing.
+        const BITS: [usize; 7] = [1, 2, 3, 4, 5, 6, 8];
+        const GROUPS: [usize; 3] = [32, 64, 128];
+        const DTYPES: [DType; 3] = [DType::F16, DType::BF16, DType::F32];
+        static CACHE: [OnceLock<&'static str>; BITS.len() * GROUPS.len() * 9] =
+            [const { OnceLock::new() }; BITS.len() * GROUPS.len() * 9];
+        let Some(bits) = BITS.iter().position(|&b| b == self.bits) else {
             return Err(MetalKernelError::InvalidInput(format!(
                 "affine quantization: unsupported bits {} (supported: 1, 2, 3, 4, 5, 6, 8)",
                 self.bits
             )));
-        }
-        if ![32, 64, 128].contains(&self.group_size) {
+        };
+        let Some(group) = GROUPS.iter().position(|&g| g == self.group_size) else {
             return Err(MetalKernelError::InvalidInput(format!(
                 "affine quantization: unsupported group size {} (supported: 32, 64, 128)",
                 self.group_size
             )));
-        }
-        let (Some(t), Some(s)) = (msl_type(self.dtype), msl_type(self.scale_dtype)) else {
+        };
+        let (Some(dtype), Some(scale_dtype)) = (
+            DTYPES.iter().position(|&d| d == self.dtype),
+            DTYPES.iter().position(|&d| d == self.scale_dtype),
+        ) else {
             return Err(MetalKernelError::InvalidInput(format!(
                 "affine quantization: unsupported dtypes {:?} / {:?} (supported: F16, BF16, F32)",
                 self.dtype, self.scale_dtype
             )));
         };
-        let defines: &'static str = Box::leak(
-            format!(
-                "#define AFFINE_BITS {}\n#define AFFINE_GROUP {}\n#define AFFINE_T {t}\n#define AFFINE_S {s}\n",
-                self.bits, self.group_size
+        let slot = &CACHE[((bits * GROUPS.len() + group) * 3 + dtype) * 3 + scale_dtype];
+        Ok(slot.get_or_init(|| {
+            let (t, s) = (
+                msl_type(self.dtype).expect("checked above"),
+                msl_type(self.scale_dtype).expect("checked above"),
+            );
+            Box::leak(
+                format!(
+                    "#define AFFINE_BITS {}\n#define AFFINE_GROUP {}\n#define AFFINE_T {t}\n#define AFFINE_S {s}\n",
+                    self.bits, self.group_size
+                )
+                .into_boxed_str(),
             )
-            .into_boxed_str(),
-        );
-        cache.insert(*self, defines);
-        Ok(defines)
+        }))
     }
 
     /// Bytes of one row of `k` packed values.
@@ -437,7 +445,7 @@ pub fn call_affine_dequantize(
         )));
     }
     let defines = spec.defines()?;
-    let pipeline = kernels.load_pipeline_with_defines(
+    let pipeline = kernels.load_pipeline_with_defines_ref(
         device,
         Source::AffineQuantized,
         Some(defines),
@@ -493,7 +501,7 @@ pub fn call_affine_gather_dequantize(
         )));
     }
     let defines = spec.defines()?;
-    let pipeline = kernels.load_pipeline_with_defines(
+    let pipeline = kernels.load_pipeline_with_defines_ref(
         device,
         Source::AffineQuantized,
         Some(defines),
@@ -677,6 +685,12 @@ pub fn call_affine_matmul_t_rows(
     )
 }
 
+/// The function constants of the kernels that can select rows (`use_rows` in the source).
+fn rows_constants(select: bool) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 2] = [const { OnceLock::new() }; 2];
+    CONSTANTS[select as usize].get_or_init(|| ConstantValues::new(vec![(0, Value::Bool(select))]))
+}
+
 /// A selection of rows of the matrix a product uses: `ids` holds a `u32` row number per output
 /// column, `n_src` is the number of rows of the matrix.
 pub(crate) struct Rows<'a> {
@@ -713,7 +727,7 @@ pub(crate) fn dispatch_matmul(
     // The kernels that can select rows are specialized by the function constant 0 (see
     // `use_rows` in the source), the others have none.
     let load = |name: &'static str| {
-        kernels.load_pipeline_with_defines(
+        kernels.load_pipeline_with_defines_ref(
             device,
             Source::AffineQuantized,
             Some(defines),
@@ -722,12 +736,12 @@ pub(crate) fn dispatch_matmul(
         )
     };
     let load_selecting = |name: &'static str| {
-        kernels.load_pipeline_with_defines(
+        kernels.load_pipeline_with_defines_ref(
             device,
             Source::AffineQuantized,
             Some(defines),
             name,
-            Some(ConstantValues::new(vec![(0, Value::Bool(rows.is_some()))])),
+            Some(rows_constants(rows.is_some())),
         )
     };
     let set_rows = |encoder: &ComputeCommandEncoder| {

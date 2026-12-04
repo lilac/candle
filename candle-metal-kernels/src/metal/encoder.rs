@@ -1,66 +1,27 @@
+use super::hazard::EncoderState;
 use crate::metal::{Buffer, ComputePipeline, Fence};
-use block2::RcBlock;
 use objc2::{
     rc::{autoreleasepool, Retained},
     runtime::ProtocolObject,
 };
 use objc2_foundation::{NSRange, NSString};
-use objc2_metal::{
-    MTLBarrierScope, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder,
-    MTLComputeCommandEncoder, MTLSize,
-};
-use std::{
-    collections::{HashMap, HashSet},
-    ffi::c_void,
-    ptr::{self, NonNull},
-    sync::{Arc, Mutex},
-};
+#[cfg(feature = "debug-labels")]
+use objc2_metal::MTLCommandEncoder as _;
+use objc2_metal::{MTLBarrierScope, MTLBlitCommandEncoder, MTLComputeCommandEncoder, MTLSize};
+use std::{cell::RefCell, ffi::c_void, ptr, sync::Arc};
 
-/// Shared cross-encoder output map: maps buffer pointer -> fence of the last encoder that wrote it.
-/// Used by subsequent encoders to call waitForFence before reading those buffers.
-pub type PrevCeOutputs = Arc<Mutex<HashMap<usize, Arc<Fence>>>>;
-
-/// Barrier tracking state for one encoder session.
-/// Owned by ComputeCommandEncoder via Arc<Mutex<>> so clones share state.
-pub struct EncoderState {
-    /// Buffer ptrs written since last barrier (RAW/WAW detection).
-    pub prev_outputs: HashSet<usize>,
-    pub next_outputs: HashSet<usize>,
-    /// Buffer ptrs read since last barrier (WAR detection).
-    pub prev_inputs: HashSet<usize>,
-    pub next_inputs: HashSet<usize>,
-    pub needs_barrier: bool,
-    /// All inputs seen this encoder session (cross-encoder fence coordination).
-    pub all_inputs: HashSet<usize>,
-    /// All outputs seen this encoder session (registered in global map at end_encoding).
-    pub all_outputs: HashSet<usize>,
-}
-
-impl EncoderState {
-    pub fn new() -> Self {
-        EncoderState {
-            prev_outputs: HashSet::new(),
-            next_outputs: HashSet::new(),
-            prev_inputs: HashSet::new(),
-            next_inputs: HashSet::new(),
-            needs_barrier: false,
-            all_inputs: HashSet::new(),
-            all_outputs: HashSet::new(),
-        }
-    }
-}
-
-#[derive(Clone)]
+/// A concurrent compute encoder that tracks which buffers its dispatches read and write and
+/// inserts a memory barrier before a dispatch that depends on an earlier one of the same encoder
+/// (see [`EncoderState`]).
+///
+/// The tracking state is not synchronized: an encoder is used by one thread at a time, which in
+/// practice means while its owner holds the lock of [`Commands`](super::Commands).
 pub struct ComputeCommandEncoder {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
-    /// Retained so we can register completion handlers on this CB.
-    pub(crate) command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     /// Per-encoder-session fence. Updated at end_encoding.
     pub(crate) fence: Arc<Fence>,
-    /// Hazard tracking state. Arc shared between the canonical encoder in EntryState
-    /// and the clone held by CommandsGuard. Uncontended in practice (CommandsGuard
-    /// holds the outer Commands mutex for the entire kernel dispatch).
-    pub(crate) state: Arc<Mutex<EncoderState>>,
+    /// Hazard tracking state.
+    pub(crate) state: RefCell<EncoderState>,
 }
 
 impl AsRef<ComputeCommandEncoder> for ComputeCommandEncoder {
@@ -72,14 +33,22 @@ impl AsRef<ComputeCommandEncoder> for ComputeCommandEncoder {
 impl ComputeCommandEncoder {
     pub fn new(
         raw: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
-        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         fence: Arc<Fence>,
+    ) -> ComputeCommandEncoder {
+        Self::with_state(raw, fence, EncoderState::new())
+    }
+
+    /// Like [`ComputeCommandEncoder::new`] with the (reset) hazard tracking state of an encoder
+    /// that has ended, so that its tables are reused.
+    pub(crate) fn with_state(
+        raw: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+        fence: Arc<Fence>,
+        state: EncoderState,
     ) -> ComputeCommandEncoder {
         ComputeCommandEncoder {
             raw,
-            command_buffer,
             fence,
-            state: Arc::new(Mutex::new(EncoderState::new())),
+            state: RefCell::new(state),
         }
     }
 
@@ -105,30 +74,17 @@ impl ComputeCommandEncoder {
         )
     }
 
+    #[inline]
     fn auto_barrier(&self) {
-        let mut s = self.state.lock().unwrap();
-        if s.needs_barrier {
+        if self.state.borrow_mut().dispatch() {
             self.raw.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            s.needs_barrier = false;
-            s.prev_outputs = std::mem::take(&mut s.next_outputs);
-            s.prev_inputs = std::mem::take(&mut s.next_inputs);
-        } else {
-            let next_out = std::mem::take(&mut s.next_outputs);
-            s.prev_outputs.extend(next_out);
-            let next_in = std::mem::take(&mut s.next_inputs);
-            s.prev_inputs.extend(next_in);
         }
     }
 
+    #[inline]
     pub fn set_input_buffer(&self, index: usize, buffer: Option<&Buffer>, offset: usize) {
         if let Some(buf) = buffer {
-            let ptr = buf.raw_ptr() as usize;
-            let mut s = self.state.lock().unwrap();
-            if s.prev_outputs.contains(&ptr) {
-                s.needs_barrier = true;
-            }
-            s.next_inputs.insert(ptr);
-            s.all_inputs.insert(ptr);
+            self.state.borrow_mut().read(buf.raw_ptr() as usize);
         }
         unsafe {
             self.raw
@@ -136,15 +92,10 @@ impl ComputeCommandEncoder {
         }
     }
 
+    #[inline]
     pub fn set_output_buffer(&self, index: usize, buffer: Option<&Buffer>, offset: usize) {
         if let Some(buf) = buffer {
-            let ptr = buf.raw_ptr() as usize;
-            let mut s = self.state.lock().unwrap();
-            if s.prev_outputs.contains(&ptr) || s.prev_inputs.contains(&ptr) {
-                s.needs_barrier = true;
-            }
-            s.next_outputs.insert(ptr);
-            s.all_outputs.insert(ptr);
+            self.state.borrow_mut().write(buf.raw_ptr() as usize);
         }
         unsafe {
             self.raw
@@ -193,10 +144,19 @@ impl ComputeCommandEncoder {
         self.raw.setComputePipelineState(pipeline.as_ref());
     }
 
+    /// Labels the encoder (shown in Xcode captures and Instruments).
+    ///
+    /// The encoder is shared by every dispatch of a command buffer (50 by default), so the label
+    /// of one operation names all of them, and setting it (an `NSString`, an autorelease pool and
+    /// a driver call) is host time spent on every operation. It therefore only takes effect with
+    /// the `debug-labels` feature, which also scopes a debug group around every dispatch, a label
+    /// that is attributed correctly.
     pub fn set_label(&self, label: &str) {
-        // The driver may turn the label into a C string, which is autoreleased: scope a pool,
-        // this is called for every op.
-        autoreleasepool(|_| self.raw.setLabel(Some(&NSString::from_str(label))))
+        #[cfg(feature = "debug-labels")]
+        // The driver may turn the label into a C string, which is autoreleased: scope a pool.
+        autoreleasepool(|_| self.raw.setLabel(Some(&NSString::from_str(label))));
+        #[cfg(not(feature = "debug-labels"))]
+        let _ = label;
     }
 }
 
@@ -227,14 +187,8 @@ impl ComputeCommandEncoder {
 
 pub struct BlitCommandEncoder {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>,
-    /// Retained so we can register a completion handler on this CB (see `end_encoding`).
-    command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
-    /// Per-encoder fence, updated at end_encoding.
+    /// Updated at end_encoding.
     fence: Arc<Fence>,
-    /// Shared global cross-encoder output map.
-    prev_ce_outputs: PrevCeOutputs,
-    /// Buffer pointers written by this blit encoder (registered in global map at end_encoding).
-    tracked_outputs: Vec<usize>,
 }
 
 impl AsRef<BlitCommandEncoder> for BlitCommandEncoder {
@@ -247,25 +201,8 @@ impl BlitCommandEncoder {
     pub fn new(
         raw: Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>,
         fence: Arc<Fence>,
-        prev_ce_outputs: PrevCeOutputs,
     ) -> BlitCommandEncoder {
-        BlitCommandEncoder {
-            raw,
-            command_buffer: None,
-            fence,
-            prev_ce_outputs,
-            tracked_outputs: Vec::new(),
-        }
-    }
-
-    /// Lets the encoder remove its entries from the cross-encoder output map once its command
-    /// buffer has completed.
-    pub(crate) fn with_command_buffer(
-        mut self,
-        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    ) -> Self {
-        self.command_buffer = Some(command_buffer);
-        self
+        BlitCommandEncoder { raw, fence }
     }
 
     /// Wait for a fence before continuing execution.
@@ -284,33 +221,6 @@ impl BlitCommandEncoder {
         // Signal this blit encoder's fence after all blit commands complete
         self.update_fence(&self.fence);
         self.raw.endEncoding();
-
-        // Register outputs so subsequent encoders can wait.
-        {
-            let mut map = self.prev_ce_outputs.lock().unwrap();
-            for &out in &self.tracked_outputs {
-                map.insert(out, Arc::clone(&self.fence));
-            }
-        }
-
-        // Forget them again once the GPU is done with this encoder, like compute encoders do.
-        if let Some(command_buffer) = &self.command_buffer {
-            if !self.tracked_outputs.is_empty() {
-                let outputs = self.tracked_outputs.clone();
-                let fence = Arc::clone(&self.fence);
-                let map = Arc::clone(&self.prev_ce_outputs);
-                let block =
-                    RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                        let mut map = map.lock().unwrap();
-                        for out in &outputs {
-                            if map.get(out).is_some_and(|f| Arc::ptr_eq(f, &fence)) {
-                                map.remove(out);
-                            }
-                        }
-                    });
-                unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
-            }
-        }
     }
 
     pub fn set_label(&self, label: &str) {
@@ -318,8 +228,8 @@ impl BlitCommandEncoder {
         autoreleasepool(|_| self.raw.setLabel(Some(&NSString::from_str(label))))
     }
 
-    /// Copy bytes from src to dst. Waits on any fence that wrote to src_buffer to ensure
-    /// correct ordering for HazardTrackingModeUntracked buffers.
+    /// Copy bytes from src to dst. The encoder started after the previous one had finished (see
+    /// [`Commands`](super::Commands)), so the source holds what earlier work wrote.
     pub fn copy_from_buffer(
         &mut self,
         src_buffer: &Buffer,
@@ -328,18 +238,6 @@ impl BlitCommandEncoder {
         dst_offset: usize,
         size: usize,
     ) {
-        let src_ptr = src_buffer.raw_ptr() as usize;
-        let fence_to_wait = {
-            let map = self.prev_ce_outputs.lock().unwrap();
-            map.get(&src_ptr).cloned()
-        };
-        if let Some(fence) = fence_to_wait {
-            use objc2_metal::MTLBlitCommandEncoder as _;
-            self.raw.waitForFence(fence.raw());
-        }
-
-        self.tracked_outputs.push(dst_buffer.raw_ptr() as usize);
-
         unsafe {
             self.raw
                 .copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
@@ -353,17 +251,6 @@ impl BlitCommandEncoder {
     }
 
     pub fn fill_buffer(&mut self, buffer: &Buffer, range: (usize, usize), value: u8) {
-        let ptr = buffer.raw_ptr() as usize;
-        let fence_to_wait = {
-            let map = self.prev_ce_outputs.lock().unwrap();
-            map.get(&ptr).cloned()
-        };
-        if let Some(fence) = fence_to_wait {
-            use objc2_metal::MTLBlitCommandEncoder as _;
-            self.raw.waitForFence(fence.raw());
-        }
-        self.tracked_outputs.push(ptr);
-
         self.raw.fillBuffer_range_value(
             buffer.as_ref(),
             NSRange {

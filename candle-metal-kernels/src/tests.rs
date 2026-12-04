@@ -102,7 +102,7 @@ fn run<T: Clone>(v: &[T], name: unary::contiguous::Kernel) -> Vec<T> {
     read_to_vec(&output, v.len())
 }
 
-fn run_binary<T: Clone, S: ToString>(x: &[T], y: &[T], name: S) -> Vec<T> {
+fn run_binary<T: Clone, S: AsRef<str>>(x: &[T], y: &[T], name: S) -> Vec<T> {
     let device = device();
     let kernels = Kernels::new();
     let commands = commands(&device);
@@ -3047,39 +3047,6 @@ fn reuse_after_queued_work(poison: Option<u8>) -> (usize, AllocatorStats) {
     (iterations, alloc.stats())
 }
 
-/// Encoders forget the buffers they wrote once their command buffer has completed (compute and
-/// blit alike), without anything having to clear the map from the outside.
-#[test]
-fn commands_forget_outputs_of_completed_encoders() {
-    let dev = device();
-    let kernels = Kernels::new();
-    let commands = commands(&dev);
-    let len = 1024;
-    let a = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
-    let b = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
-    {
-        let encoder = commands.command_encoder().unwrap();
-        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &a, 3f32).unwrap();
-    }
-    {
-        let mut blit = commands.blit_command_encoder().unwrap();
-        blit.copy_from_buffer(&a, 0, &b, 0, len * 4);
-    }
-    assert!(commands.tracked_outputs() >= 2);
-    commands.wait_until_completed().unwrap();
-    assert!(read_to_vec::<f32>(&b, len).iter().all(|&v| v == 3.0));
-    // The completion handlers run on a Metal thread shortly after the command buffer completes.
-    let start = std::time::Instant::now();
-    while commands.tracked_outputs() != 0 {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "{} outputs are still tracked",
-            commands.tracked_outputs()
-        );
-        thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
 #[test]
 fn submission_clock_follows_encoded_and_completed_work() {
     let dev = device();
@@ -3346,4 +3313,267 @@ fn allocator_poison_recycles_only_blocks_that_queued_work_cannot_use() {
         let stats = alloc.stats();
         assert_eq!(stats.hits, if poison.is_some() { 1 } else { 2 });
     }
+}
+
+/// One step of a random program for [`run_random_program`].
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// `buffers[out] = op(buffers[lhs], buffers[rhs])`, element by element; `out` may be `lhs`
+    /// or `rhs`.
+    Binary {
+        op: &'static str,
+        lhs: usize,
+        rhs: usize,
+        out: usize,
+    },
+    /// `buffers[dst] = buffers[src]` with a blit (which ends the compute encoder).
+    Copy { src: usize, dst: usize },
+}
+
+/// A random program over `buffers` buffers of `len` `u32`: mostly dispatches, so that every kind
+/// of hazard (read after write, write after read, write after write, in place, independent
+/// siblings) shows up, and from time to time a blit.
+fn random_program(rng: &mut impl Rng, buffers: usize, steps: usize) -> Vec<Step> {
+    const OPS: [&str; 5] = [
+        "badd_u32",
+        "bsub_u32",
+        "bmul_u32",
+        "bminimum_u32",
+        "bmaximum_u32",
+    ];
+    (0..steps)
+        .map(|_| {
+            if rng.random_range(0..40) == 0 {
+                let src = rng.random_range(0..buffers);
+                let dst = (src + rng.random_range(1..buffers)) % buffers;
+                Step::Copy { src, dst }
+            } else {
+                Step::Binary {
+                    op: OPS[rng.random_range(0..OPS.len())],
+                    lhs: rng.random_range(0..buffers),
+                    rhs: rng.random_range(0..buffers),
+                    out: rng.random_range(0..buffers),
+                }
+            }
+        })
+        .collect()
+}
+
+fn run_reference(program: &[Step], data: &mut [Vec<u32>]) {
+    for step in program {
+        match *step {
+            Step::Binary { op, lhs, rhs, out } => {
+                let f: fn(u32, u32) -> u32 = match op {
+                    "badd_u32" => u32::wrapping_add,
+                    "bsub_u32" => u32::wrapping_sub,
+                    "bmul_u32" => u32::wrapping_mul,
+                    "bminimum_u32" => u32::min,
+                    "bmaximum_u32" => u32::max,
+                    _ => unreachable!(),
+                };
+                let res: Vec<u32> = data[lhs]
+                    .iter()
+                    .zip(&data[rhs])
+                    .map(|(&a, &b)| f(a, b))
+                    .collect();
+                data[out] = res;
+            }
+            Step::Copy { src, dst } => {
+                let copy = data[src].clone();
+                data[dst] = copy;
+            }
+        }
+    }
+}
+
+/// Executes `program` on the GPU, every step through the shared encoder (a new acquisition per
+/// step, like `candle-core` does), and returns the buffers.
+fn run_random_program(
+    dev: &Device,
+    kernels: &Kernels,
+    commands: &Commands,
+    program: &[Step],
+    initial: &[Vec<u32>],
+) -> Vec<Vec<u32>> {
+    let len = initial[0].len();
+    let buffers: Vec<Buffer> = initial.iter().map(|d| new_buffer(dev, d)).collect();
+    for step in program {
+        match *step {
+            Step::Binary { op, lhs, rhs, out } => {
+                let encoder = commands.command_encoder().unwrap();
+                call_binary_contiguous(
+                    dev,
+                    &encoder,
+                    kernels,
+                    op,
+                    4,
+                    len,
+                    BufferOffset::zero_offset(&buffers[lhs]),
+                    BufferOffset::zero_offset(&buffers[rhs]),
+                    &buffers[out],
+                )
+                .unwrap();
+            }
+            Step::Copy { src, dst } => {
+                let mut blit = commands.blit_command_encoder().unwrap();
+                blit.copy_from_buffer(&buffers[src], 0, &buffers[dst], 0, len * 4);
+            }
+        }
+    }
+    commands.wait_until_completed().unwrap();
+    buffers.iter().map(|b| read_to_vec::<u32>(b, len)).collect()
+}
+
+/// Random programs of dependent and independent dispatches (and blits), executed by the
+/// concurrent encoder with its hazard tracking, give exactly what a serial execution on the CPU
+/// gives. The dispatches are big enough (a million `u32`) for consecutive ones to overlap on the
+/// GPU when nothing orders them, and the programs are long enough to cross command buffers
+/// and encoders (50 dispatches each by default).
+#[test]
+fn random_dependency_programs_match_a_serial_reference() {
+    random_dependency_programs(1 << 20, 24, 3, None, None);
+}
+
+/// The same with small dispatches, many programs and a few buffers, where hazards are dense.
+#[test]
+fn random_dependency_programs_over_few_small_buffers() {
+    random_dependency_programs(4096, 60, 4, None, None);
+}
+
+/// The same with a command buffer, and so an encoder, for every dispatch (and for every two):
+/// the order of the encoders then depends on nothing but the fences between them.
+#[test]
+fn random_dependency_programs_with_tiny_command_buffers() {
+    random_dependency_programs(1 << 18, 12, 3, Some((1, 1)), None);
+    random_dependency_programs(4096, 40, 4, Some((2, 1)), None);
+    random_dependency_programs(1 << 16, 20, 5, Some((5, 3)), None);
+}
+
+/// The same while the fence that orders the encoders is replaced by a new one every few
+/// encoders (it is after 2^20 updates, a few minutes of decoding): the first encoder after a
+/// replacement must still wait for the last update of the old fence.
+#[test]
+fn random_dependency_programs_across_fence_rotations() {
+    random_dependency_programs(1 << 18, 12, 3, Some((1, 1)), Some(3));
+    random_dependency_programs(4096, 40, 4, Some((2, 1)), Some(1));
+    random_dependency_programs(1 << 16, 20, 5, Some((5, 3)), Some(2));
+}
+
+fn random_dependency_programs(
+    len: usize,
+    programs: usize,
+    max_buffers: usize,
+    limits: Option<(usize, usize)>,
+    rotate_fence_every: Option<usize>,
+) {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = match limits {
+        None => commands(&dev),
+        Some((per_buffer, first)) => {
+            let queue = dev.new_command_queue().unwrap();
+            let residency_set = ResidencySet::new(&dev);
+            Commands::with_limits(queue, &residency_set, per_buffer, first).unwrap()
+        }
+    };
+    if let Some(every) = rotate_fence_every {
+        commands.set_fence_rotation(every);
+    }
+    let mut rng = rng();
+    for p in 0..programs {
+        let buffers = rng.random_range(max_buffers.min(2)..=max_buffers + 3);
+        let steps = rng.random_range(10..260);
+        let program = random_program(&mut rng, buffers, steps);
+        let initial: Vec<Vec<u32>> = (0..buffers)
+            .map(|_| (0..len).map(|_| rng.random_range(0..1000u32)).collect())
+            .collect();
+        let mut expected = initial.clone();
+        run_reference(&program, &mut expected);
+        let got = run_random_program(&dev, &kernels, &commands, &program, &initial);
+        for (b, (g, e)) in got.iter().zip(&expected).enumerate() {
+            if let Some(i) = g.iter().zip(e).position(|(x, y)| x != y) {
+                panic!(
+                    "program {p} ({buffers} buffers, {steps} steps, limits {limits:?}): buffer {b} differs at element {i}: \
+                     got {} expected {}\n{program:?}",
+                    g[i], e[i]
+                );
+            }
+        }
+    }
+    if rotate_fence_every.is_some() {
+        assert!(
+            commands.fence_rotations() > 100,
+            "{}",
+            commands.fence_rotations()
+        );
+    }
+}
+
+/// A command buffer that is started while the GPU has nothing to do is committed after a few
+/// dispatches, so that the GPU starts early: after a synchronization, and at the very start.
+#[test]
+fn a_command_buffer_started_on_an_idle_gpu_is_short() {
+    let dev = device();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 10, 3).unwrap();
+    // Nothing was encoded yet: the first buffer is short.
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (1, 3));
+    drop(commands.command_encoder().unwrap());
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (3, 3));
+    // After a synchronization the GPU is idle again, the next buffer is short as well.
+    commands.wait_until_completed().unwrap();
+    assert_eq!(commands.buffer_fill().0, 0);
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (1, 3));
+    // Blits count like compute encoders.
+    drop(commands.blit_command_encoder().unwrap());
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (3, 3));
+    commands.wait_until_completed().unwrap();
+}
+
+/// A buffer that is started while earlier work still runs has the usual size.
+#[test]
+fn a_command_buffer_started_while_the_gpu_is_busy_has_the_usual_size() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 10, 3).unwrap();
+    // A product of two 4096 x 4096 matrices (137 GFLOP, tens of milliseconds) keeps the GPU
+    // busy while the next buffer is started.
+    let n = 4096;
+    let lhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let rhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let out = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_gemm(
+            &dev,
+            &encoder,
+            &kernels,
+            GemmDType::F32,
+            (1, n, n, n),
+            &[n * n, n, 1],
+            0,
+            &lhs,
+            &[n * n, n, 1],
+            0,
+            &rhs,
+            &out,
+        )
+        .unwrap();
+    }
+    assert_eq!(commands.buffer_fill(), (1, 3));
+    drop(commands.command_encoder().unwrap());
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (3, 3));
+    // The fourth encoder commits the full buffer and starts the next one while the product
+    // runs: not short.
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (1, 10));
+    commands.wait_until_completed().unwrap();
 }
