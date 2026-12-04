@@ -20,6 +20,7 @@ pub mod affine;
 pub mod attention;
 pub mod batch_norm;
 pub mod conv;
+mod cpu;
 pub mod cpu_flash_attention;
 pub mod embedding;
 pub mod encoding;

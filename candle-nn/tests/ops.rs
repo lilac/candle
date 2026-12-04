@@ -4,7 +4,7 @@ extern crate intel_mkl_src;
 #[cfg(feature = "accelerate")]
 extern crate accelerate_src;
 
-use candle::{test_device, test_utils::to_vec3_round, Device, IndexOp, Result, Tensor};
+use candle::{test_device, test_utils::to_vec3_round, DType, Device, IndexOp, Result, Tensor, D};
 
 fn softmax(device: &Device) -> Result<()> {
     let data = &[[[3f32, 1., 4.], [1., 5., 9.]], [[2., 1., 7.], [8., 2., 8.]]];
@@ -365,6 +365,44 @@ fn sigmoid(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn max_abs_diff(a: &Tensor, b: &Tensor) -> Result<f32> {
+    let (a, b) = (a.to_dtype(DType::F32)?, b.to_dtype(DType::F32)?);
+    (a - b)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()
+}
+
+fn silu_mul(device: &Device) -> Result<()> {
+    for (dtype, tol) in [(DType::F32, 1e-5), (DType::F16, 0.01), (DType::BF16, 0.05)] {
+        // the two halves of a fused gate/up projection, as views of one tensor
+        for (rows, n) in [(1usize, 1usize), (3, 100), (8, 1024), (37, 70)] {
+            let fused = Tensor::randn(0f32, 3f32, (rows, 2 * n), device)?.to_dtype(dtype)?;
+            let gate = fused.narrow(D::Minus1, 0, n)?;
+            let up = fused.narrow(D::Minus1, n, n)?;
+            let got = candle_nn::ops::silu_mul(&gate, &up)?;
+            let want = gate.silu()?.mul(&up)?;
+            assert_eq!((got.dims(), got.dtype()), (&[rows, n][..], dtype));
+            let diff = max_abs_diff(&got, &want)?;
+            let scale = want
+                .to_dtype(DType::F32)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()?;
+            assert!(diff <= tol * scale.max(1.), "{dtype:?} {rows}x{n}: {diff}");
+        }
+    }
+    // three dimensions, a gate that is not a view of the same tensor as the up
+    let gate = Tensor::randn(0f32, 3f32, (2, 5, 17), device)?.to_dtype(DType::F16)?;
+    let up = Tensor::randn(0f32, 3f32, (2, 5, 17), device)?.to_dtype(DType::F16)?;
+    let got = candle_nn::ops::silu_mul(&gate, &up)?;
+    assert!(max_abs_diff(&got, &gate.silu()?.mul(&up)?)? <= 0.1);
+    // a transposed input is made of columns, not rows: the generic operations run
+    let gate = Tensor::randn(0f32, 3f32, (17, 5), device)?.t()?;
+    let up = Tensor::randn(0f32, 3f32, (5, 17), device)?;
+    let got = candle_nn::ops::silu_mul(&gate, &up)?;
+    assert!(max_abs_diff(&got, &gate.silu()?.mul(&up)?)? <= 1e-5);
+    Ok(())
+}
+
 test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal);
 test_device!(rope, rope_cpu, rope_gpu, rope_metal);
 test_device!(rope_thd, rope_thd_cpu, rope_thd_gpu, rope_thd_metal);
@@ -380,3 +418,4 @@ test_device!(
 test_device!(layer_norm, ln_cpu, ln_gpu, ln_metal);
 test_device!(layer_norml, lnl_cpu, lnl_gpu, lnl_metal);
 test_device!(sigmoid, sigmoid_cpu, sigmoid_gpu, sigmoid_metal);
+test_device!(silu_mul, silu_mul_cpu, silu_mul_gpu, silu_mul_metal);

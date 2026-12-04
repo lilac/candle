@@ -861,36 +861,6 @@ struct RopeRows {
     pos: Tensor,
 }
 
-/// f32 <-> activation conversions of the CPU implementation of [`RopeRows`].
-trait RopeElem: candle::WithDType + Copy + Send + Sync {
-    fn to_f32(self) -> f32;
-    fn from_f32(v: f32) -> Self;
-}
-impl RopeElem for f32 {
-    fn to_f32(self) -> f32 {
-        self
-    }
-    fn from_f32(v: f32) -> Self {
-        v
-    }
-}
-impl RopeElem for half::f16 {
-    fn to_f32(self) -> f32 {
-        self.to_f32()
-    }
-    fn from_f32(v: f32) -> Self {
-        half::f16::from_f32(v)
-    }
-}
-impl RopeElem for half::bf16 {
-    fn to_f32(self) -> f32 {
-        self.to_f32()
-    }
-    fn from_f32(v: f32) -> Self {
-        half::bf16::from_f32(v)
-    }
-}
-
 impl RopeRows {
     /// The `b` start positions as `i64`, whatever the (u32 / i32) dtype of `pos`.
     fn cpu_positions(&self, b: usize) -> Result<Vec<i64>> {
@@ -929,7 +899,7 @@ impl candle::CustomOp3 for RopeRows {
         l3: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
         #[allow(clippy::too_many_arguments)]
-        fn inner<T: RopeElem, S: RopeElem>(
+        fn inner<T: crate::cpu::Elem + candle::WithDType, S: crate::cpu::Elem>(
             src: &[T],
             l_src: &Layout,
             cos: &[S],
@@ -950,34 +920,17 @@ impl candle::CustomOp3 for RopeRows {
             let (o1, o2) = contiguous(l_sin, "sin")?;
             let sin = &sin[o1..o2];
             let (b, h, t, d) = l_src.shape().dims4()?;
-            let half_d = d / 2;
             let max_pos = l_cos.dim(0)?;
-            let mut dst = vec![T::from_f32(0.); b * h * t * d];
-            dst.par_chunks_mut(t * d)
-                .zip(src.par_chunks(t * d))
-                .enumerate()
-                .for_each(|(bh_i, (dst, src))| {
-                    let start = pos[bh_i / h];
-                    for i_t in 0..t {
-                        let p = start + i_t as i64;
-                        let (dst, src) = (
-                            &mut dst[i_t * d..(i_t + 1) * d],
-                            &src[i_t * d..(i_t + 1) * d],
-                        );
-                        if p < 0 || p >= max_pos as i64 {
-                            dst.fill(T::from_f32(f32::NAN));
-                            continue;
-                        }
-                        let tab = p as usize * half_d;
-                        for i in 0..half_d {
-                            let (c, s) = (cos[tab + i].to_f32(), sin[tab + i].to_f32());
-                            let (x1, x2) = (src[i].to_f32(), src[i + half_d].to_f32());
-                            dst[i] = T::from_f32(x1 * c - x2 * s);
-                            dst[i + half_d] = T::from_f32(x1 * s + x2 * c);
-                        }
-                    }
-                });
-            let (b, h, t, d) = l_src.shape().dims4()?;
+            let mut dst = vec![<T as crate::cpu::Elem>::zero(); b * h * t * d];
+            if !dst.is_empty() {
+                crate::cpu::rope::rope_rows(
+                    src,
+                    crate::cpu::rope::Tables { cos, sin, max_pos },
+                    pos,
+                    &mut dst,
+                    (h, t, d),
+                );
+            }
             Ok((
                 candle::WithDType::to_cpu_storage_owned(dst),
                 (b, h, t, d).into(),
