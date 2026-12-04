@@ -230,6 +230,22 @@ fn rope_rows_out_of_range(device: &Device) -> Result<()> {
     Ok(())
 }
 
+fn rope_rows_empty(device: &Device) -> Result<()> {
+    // No tokens, no heads or no batch rows: an empty tensor (the CPU implementation used to
+    // panic splitting it into chunks of 0 elements).
+    let (cos, sin) = tables(10, 64, device)?;
+    for (b, h, t) in [(2, 4, 0), (0, 4, 3), (2, 0, 3), (0, 0, 0)] {
+        for dtype in [DType::F32, DType::F16] {
+            let xs = Tensor::zeros((b, h, t, 64), dtype, device)?;
+            let pos = Tensor::zeros(b, DType::U32, device)?;
+            let out = rope_rows(&xs, &pos, &cos, &sin)?;
+            assert_eq!(out.dims(), [b, h, t, 64]);
+            assert_eq!(out.dtype(), dtype);
+        }
+    }
+    Ok(())
+}
+
 fn rope_rows_errors(device: &Device) -> Result<()> {
     let (b, h, t, d, max_pos) = (2, 2, 3, 64, 10);
     let mut seed = 11u64;
@@ -271,6 +287,12 @@ test_device!(
     rope_rows_out_of_range_cpu,
     rope_rows_out_of_range_gpu,
     rope_rows_out_of_range_metal
+);
+test_device!(
+    rope_rows_empty,
+    rope_rows_empty_cpu,
+    rope_rows_empty_gpu,
+    rope_rows_empty_metal
 );
 test_device!(
     rope_rows_errors,

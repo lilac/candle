@@ -46,6 +46,18 @@ fn pipeline_cache_distinguishes_sources() {
     ));
 }
 
+#[test]
+fn sdpa_full_supported_head_sizes() {
+    for d in SDPA_FULL_HEAD_DIMS {
+        // f16 and bf16 have a tiled kernel for every head size
+        assert!(sdpa_full_supported(d, SdpaDType::F16), "{d}");
+        assert!(sdpa_full_supported(d, SdpaDType::BF16), "{d}");
+        // the f32 tiles of the head sizes 256 and 512 do not fit the 32KB of threadgroup memory
+        assert_eq!(sdpa_full_supported(d, SdpaDType::F32), d <= 128, "{d}");
+    }
+    assert!(!sdpa_full_supported(100, SdpaDType::F16));
+}
+
 fn approx(v: Vec<f32>, digits: i32) -> Vec<f32> {
     let b = 10f32.powi(digits);
     v.iter().map(|t| f32::round(t * b) / b).collect()

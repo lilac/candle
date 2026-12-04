@@ -1090,9 +1090,16 @@ impl candle::CustomOp3 for Sdpa {
             );
         }
 
+        let itype = match q.dtype() {
+            DType::BF16 => SdpaDType::BF16,
+            DType::F16 => SdpaDType::F16,
+            DType::F32 => SdpaDType::F32,
+            other => candle::bail!("unsupported sdpa type {other:?}"),
+        };
         let supports_sdpa_full_mask = self.mask.is_none() || q_seq <= k_seq;
-        // F32 full attention at head_dim=512 exceeds 32KB Metal threadgroup memory
-        let supports_sdpa_full_dtype = !(q_head == 512 && q.dtype() == DType::F32);
+        // The tiles of the f32 tiled kernel do not fit the 32KB of threadgroup memory from the
+        // head size 256 on.
+        let supports_sdpa_full_dtype = candle_metal_kernels::sdpa_full_supported(q_head, itype);
         let vector_head_dim = candle_metal_kernels::SDPA_VECTOR_HEAD_DIMS.contains(&q_head);
         // The vector kernels run one threadgroup per (batch, head, query). For a handful of
         // queries they beat the tiled kernel, which only launches `batch * heads` threadgroups
@@ -1103,7 +1110,9 @@ impl candle::CustomOp3 for Sdpa {
         let few_queries = q_seq <= candle_metal_kernels::SDPA_VECTOR_MAX_QUERIES && q_seq <= k_seq;
         let prefer_vector = q_seq == 1
             || (few_queries
-                && (b * n_heads * q_seq <= VECTOR_MAX_THREADGROUPS || self.softcapping != 1.));
+                && (b * n_heads * q_seq <= VECTOR_MAX_THREADGROUPS
+                    || self.softcapping != 1.
+                    || !supports_sdpa_full_dtype));
         let supports_sdpa_vector = prefer_vector && vector_head_dim && k_seq >= 1;
         // The tiled kernel handles the rest, including the single queries of the head sizes
         // that have no vector kernel (72, 80).
@@ -1114,6 +1123,19 @@ impl candle::CustomOp3 for Sdpa {
             && !supports_sdpa_vector;
 
         if !(supports_sdpa_full || supports_sdpa_vector) {
+            if !supports_sdpa_full_dtype {
+                candle::bail!(
+                    "Meta SDPA: {:?} with the head size {q_head} only runs on the vector kernels \
+                     (at most {} queries, not more than the keys), the tiled kernel needs more \
+                     than 32KB of threadgroup memory; use f16 / bf16 or fewer queries: q dims \
+                     {:?}, k dims {:?}, v dims {:?}.",
+                    q.dtype(),
+                    candle_metal_kernels::SDPA_VECTOR_MAX_QUERIES,
+                    q_l.dims(),
+                    k_l.dims(),
+                    v_l.dims()
+                );
+            }
             candle::bail!(
                 "Meta SDPA does not support q dims {:?}, k dims {:?}, v dims {:?}.",
                 q_l.dims(),
@@ -1128,12 +1150,6 @@ impl candle::CustomOp3 for Sdpa {
             }
         }
 
-        let itype = match q.dtype() {
-            DType::BF16 => SdpaDType::BF16,
-            DType::F16 => SdpaDType::F16,
-            DType::F32 => SdpaDType::F32,
-            other => candle::bail!("unsupported sdpa type {other:?}"),
-        };
         let dtype_size = q.dtype().size_in_bytes();
 
         // The additive mask, broadcast over the batch / heads / queries when their size is 1.
@@ -1319,9 +1335,10 @@ impl candle::CustomOp3 for Sdpa {
 ///   multiplies a finite entry by log2(e) before adding it, so the smallest `f32` / `bf16`
 ///   values overflow to `-inf` there (a query whose keys all have such an entry gets zeros on the
 ///   tiled kernel, the mean of V on the vector kernels).
-/// - `do_causal`: Apply causal masking, aligned on the bottom right (the last query sees every
-///   key). If this is true, the mask does not need to be provided. When a mask is provided it
-///   already encodes causality and `do_causal` is ignored.
+/// - `do_causal`: Apply causal masking, aligned on the bottom right: the query `i` sees the keys
+///   `j <= i + kv_seq - seq` (the last query sees every key, which is what a prefill with a past
+///   of `kv_seq - seq` keys needs). If this is true, the mask does not need to be provided. When
+///   a mask is provided it already encodes causality and `do_causal` is ignored.
 /// - `scale` is applied before softmax.
 /// - If `softcapping` != 1.0:
 ///      - Computation is: softmax(tanh(qk^T*scale/cap)*cap)v
@@ -1329,13 +1346,15 @@ impl candle::CustomOp3 for Sdpa {
 /// **Output shape:** (bs, qhead, seq, hidden)
 ///
 /// Note: For Grouped Query Attention and Multi-Query Attention, the k and v inputs should not be pre-tiled to match q.
-/// `k` and `v` can be arbitrarily strided views (for instance `narrow`ed from a preallocated KV
-/// cache) as long as the last (hidden) dimension is contiguous.
+/// `q`, `k` and `v` can be arbitrarily strided views (for instance `narrow`ed from a
+/// preallocated KV cache, a cache that is longer than `kv_seq`: the kernels never read the rows
+/// after the first `kv_seq` of it, they can hold anything). A tensor whose last (hidden)
+/// dimension is not contiguous is copied first.
 ///
 /// ## On Metal:
 /// - The vector kernels are used when `hidden` is 32, 64, 96, 128, 256 or 512 and either
-///   `seq` == 1, or `seq` <= 8 with `seq` <= `kv_seq` and either `bs * qhead * seq` <= 128 or
-///   softcapping requested:
+///   `seq` == 1, or `seq` <= 8 with `seq` <= `kv_seq` and either `bs * qhead * seq` <= 128,
+///   softcapping requested, or no tiled kernel for the dtype and `hidden` (see below):
 ///     - Use a vectorized kernel (a 2 pass kernel when `kv_seq` is large)
 ///     - Supports `seq` != `kv_seq` (cross attn. support)
 ///     - Supports GQA when `qhead` is a multiple of `kv_head`
@@ -1344,7 +1363,11 @@ impl candle::CustomOp3 for Sdpa {
 ///     - Masking is supported (when `seq` <= `kv_seq`)
 ///     - Supports `seq` != `kv_seq` (cross attn. support)
 ///     - Supports GQA when `qhead` is a multiple of `kv_head`
-///     - Softcapping is not supported.
+///     - Softcapping is not supported
+///     - `hidden` is 32, 64, 72, 80, 96, 128, 256 or 512, but not 256 and 512 for `f32` (the
+///       tiles do not fit the 32KB of threadgroup memory of the GPU): `f32` with these head
+///       sizes only runs on the vector kernels, so with more than 8 queries (or more queries
+///       than keys) it is an error.
 ///
 /// Apart from rounding and from the cases described for `mask` (the K / V rows of the removed
 /// keys, the smallest `f32` / `bf16` mask values), the two kinds of kernels give the same
@@ -1376,7 +1399,7 @@ pub fn sdpa(
             Some(unit_last_stride(&m)?)
         }
     };
-    q.apply_op3_no_bwd(
+    unit_last_stride(q)?.apply_op3_no_bwd(
         &unit_last_stride(k)?,
         &unit_last_stride(v)?,
         &Sdpa {
