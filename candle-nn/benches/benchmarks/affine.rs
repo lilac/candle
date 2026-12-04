@@ -83,7 +83,22 @@ fn criterion_benchmark(c: &mut Criterion) {
             .to_dtype(DType::F16)
             .unwrap();
         let mut group = c.benchmark_group(device.bench_name("affine_8bit_36864x1024"));
+        // The row numbers live on the device: unchecked, they are not read back (no waiting for
+        // the GPU), checked they are.
         group.bench_function("rows256_m12_F16", |b| {
+            b.iter_custom(|iters| {
+                let start = Instant::now();
+                for _ in 0..iters {
+                    black_box(
+                        q8.matmul_t_rows_unchecked(black_box(&x), black_box(&rows))
+                            .unwrap(),
+                    );
+                }
+                device.sync().unwrap();
+                start.elapsed()
+            })
+        });
+        group.bench_function("rows256_m12_F16_checked", |b| {
             b.iter_custom(|iters| {
                 let start = Instant::now();
                 for _ in 0..iters {
@@ -98,6 +113,16 @@ fn criterion_benchmark(c: &mut Criterion) {
         let ids = Tensor::new(&[5u32, 30000, 123, 7, 36863, 1, 2, 3, 4, 5, 6, 7], &device).unwrap();
         let mut group = c.benchmark_group(device.bench_name("affine_8bit_36864x1024"));
         group.bench_function("gather12", |b| {
+            b.iter_custom(|iters| {
+                let start = Instant::now();
+                for _ in 0..iters {
+                    black_box(q8.gather_dequantize_unchecked(black_box(&ids)).unwrap());
+                }
+                device.sync().unwrap();
+                start.elapsed()
+            })
+        });
+        group.bench_function("gather12_checked", |b| {
             b.iter_custom(|iters| {
                 let start = Instant::now();
                 for _ in 0..iters {

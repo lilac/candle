@@ -1,4 +1,5 @@
 pub mod affine;
+pub mod affine_quantized;
 pub mod binary;
 pub mod cast;
 pub mod convolution;
@@ -16,6 +17,7 @@ pub mod ternary;
 pub mod unary;
 
 pub use affine::*;
+pub use affine_quantized::*;
 pub use binary::{call_binary_contiguous, call_binary_strided};
 pub use cast::{call_cast_contiguous, call_cast_strided};
 pub use convolution::*;

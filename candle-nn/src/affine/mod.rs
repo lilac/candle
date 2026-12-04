@@ -42,8 +42,11 @@
 //!   is the sum of the magnitudes of all the terms (the tests check this against an f64 reference for
 //!   every bit width, group size and dtype, up to a `36864 x 1024` matrix). With a given kernel,
 //!   results are deterministic: independent of the number of threads and of the batch size of the
-//!   call (the SIMD and portable kernels differ in the last bits). They are not those of MLX bit for
-//!   bit, and not always within the same distance of MLX's, see below.
+//!   call (the SIMD and portable kernels differ in the last bits). The Metal kernels are chosen by
+//!   the number of rows of the call, the shape and the GPU, and add up in different orders: there
+//!   the last bits of a row can depend on the number of rows (and columns) of the call, within the
+//!   bound above. The results are not those of MLX bit for bit, and not always within the same
+//!   distance of MLX's, see below.
 //!
 //! # Comparing with MLX
 //!
@@ -61,12 +64,43 @@
 //!   TF32 unless `MLX_ENABLE_TF32=0`, 12 to 17 times beyond the bound.
 //! * MLX up to 0.32.2 sums `x` in the activation dtype in its single-row kernel for 2 to 6 bits (0.32.5
 //!   still does for 1 bit): one row is then up to 85 times beyond the bound (2 to 14 times for F16).
-//! * An MLX result row can depend on the number of rows of the call; the result of `matmul_t` does not.
+//! * An MLX result row can depend on the number of rows of the call; the result of `matmul_t` does
+//!   not on the CPU, and on Metal only in the last bits (within the bound above).
 //!
 //! Compare with MLX using `allowed_ours + allowed_mlx`, where `allowed_mlx` is the bound above plus
 //! `2 * u_w * B` for F16 and BF16 (all the measurements, 1 to 8 bits, 1 to 40 rows, random and real
 //! weights, were below 5% of that); `matmul_matches_mlx_production_shapes` in
 //! `tests/affine_tests.rs` does this on production sizes and lists the measurements.
+//!
+//! # Row numbers
+//!
+//! [`AffineQTensor::gather_dequantize`], [`AffineQTensor::gather_dequantize_to`] and
+//! [`AffineQTensor::matmul_t_rows`] take row numbers (`U8`, `U32` or `I64`, any shape, any device)
+//! and check them on every device: a number that is negative or not smaller than the number of
+//! rows `n` is an error, even when all the other numbers are fine. The check needs the numbers on
+//! the host. Numbers that live on a GPU are therefore read back first, which waits until the GPU
+//! has finished everything that was queued before (the round trip of a command buffer, about
+//! 0.16 ms per call on an Apple M5 Max, where a call without it takes 5 to 15 us); numbers on the
+//! CPU are checked and uploaded without waiting.
+//!
+//! The `_unchecked` variants, [`AffineQTensor::gather_dequantize_unchecked`],
+//! [`AffineQTensor::gather_dequantize_to_unchecked`] and
+//! [`AffineQTensor::matmul_t_rows_unchecked`], are for row numbers that were computed on the GPU
+//! and should stay there (the argmax of a step is the embedding lookup of the next one). On Metal
+//! they never read the values of numbers that live on the GPU and do not wait for it (the generic
+//! path of the devices without kernels of their own, CUDA at the moment, reads the numbers back
+//! in any case). In exchange a number that is not a row is no error: it selects a row of zeros
+//! (`gather_dequantize_unchecked` returns a row of zeros for it, `matmul_t_rows_unchecked` a
+//! column of zeros), the same on every device, so that a padding id such as `u32::MAX` can mark
+//! the unused entries of a batch. "Unchecked" only concerns the values: the calls are safe (no
+//! number makes a kernel read out of bounds) and still return an error for a wrong dtype, shape or
+//! device.
+//!
+//! `I64` numbers are never wrapped to 32 bits: every number outside `0..2^32` is a number that is
+//! not a row (`2^32 + 3` is not row 3), also on the GPU. The GPU kernels read `u32` numbers: `U32`
+//! numbers on the GPU are used as they are, `U8` and `I64` numbers are converted by a few small
+//! extra kernels first (the `I64` numbers outside the range become `u32::MAX`, a number that is
+//! not a row, and the rest is unchanged).
 //!
 //! # Devices and kernels
 //!
@@ -77,7 +111,21 @@
 //! `CANDLE_AFFINE_ASSUME_AVX2=1` assumes AVX2 and FMA on x86_64 without asking the CPU (Rosetta 2
 //! executes AVX2 code but does not report it).
 //!
-//! Other devices (Metal, CUDA) currently use a correct but unoptimized generic path: the weights
+//! Metal tensors (feature `metal`) use dedicated GPU kernels (`candle_metal_kernels`) for every
+//! operation: matrix-vector kernels for one activation row and for a few (the weights are read once
+//! for all the rows, with simdgroup matrices up to 48 rows), a tiled matrix-matrix kernel for more
+//! (split along the inner dimension when the product is too small to fill the GPU), an embedding
+//! gather and a dequantization kernel. `matmul_t_rows` runs the same product kernels on the
+//! selected rows of the matrix, which they read in place (one dispatch, no copy). Nothing is
+//! dequantized on the CPU and the packed weights are read directly, so for up to a dozen rows a
+//! call costs about the time of streaming the quantized weights once.
+//! [`AffineQTensor::quantize`] is the one exception, it runs on the CPU (it is meant for load
+//! time). The scales and biases may have a different float dtype than the activations. Row numbers
+//! (`gather_dequantize`, `matmul_t_rows`) are checked on the host by default, see
+//! [Row numbers](#row-numbers) for the cost of that when they live on the GPU and for the calls
+//! that skip it.
+//!
+//! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements
 //! of device memory per dtype), and ordinary dense matmuls run on the device; embedding lookups and
 //! candidate-row products gather the packed rows on the device and dequantize only those on the
@@ -115,6 +163,8 @@ mod cpu;
 mod dequant;
 mod format;
 mod generic;
+#[cfg(feature = "metal")]
+mod metal;
 mod qmm;
 #[cfg(target_arch = "x86_64")]
 mod qmm_avx2;
@@ -171,40 +221,93 @@ impl std::fmt::Debug for AffineQTensor {
     }
 }
 
-/// Converts an index tensor (U8, U32 or non-negative I64, any shape, any device) to validated
-/// row numbers.
-fn parse_indices(ids: &Tensor, bound: usize) -> Result<Vec<usize>> {
+/// What a call does with a row number that is not the number of a row of the matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutOfRange {
+    /// Return an error. Every number is checked on the host, numbers on a GPU are read back.
+    Error,
+    /// Select a row of zeros (the `_unchecked` calls). Numbers that live on a Metal GPU are not
+    /// read.
+    Zeros,
+}
+
+/// The values of an index tensor (U8, U32 or I64, any shape, any device) as `i64`s on the host,
+/// in the order of the flattened tensor. Reads the numbers back from a device (which waits for it).
+fn host_row_numbers(ids: &Tensor) -> Result<Vec<i64>> {
     let flat = ids.flatten_all()?.to_device(&Device::Cpu)?;
-    let check = |i: usize| -> Result<usize> {
-        if i >= bound {
-            bail!(
-                "affine quantization: row index {i} is out of range for a matrix with {bound} rows"
-            )
-        }
-        Ok(i)
-    };
     match flat.dtype() {
-        DType::U32 => flat
-            .to_vec1::<u32>()?
-            .into_iter()
-            .map(|i| check(i as usize))
-            .collect(),
-        DType::U8 => flat
-            .to_vec1::<u8>()?
-            .into_iter()
-            .map(|i| check(i as usize))
-            .collect(),
-        DType::I64 => flat
-            .to_vec1::<i64>()?
-            .into_iter()
-            .map(|i| {
-                if i < 0 {
-                    bail!("affine quantization: negative row index {i}")
-                }
-                check(i as usize)
-            })
-            .collect(),
+        DType::U32 => Ok(flat.to_vec1::<u32>()?.into_iter().map(i64::from).collect()),
+        DType::U8 => Ok(flat.to_vec1::<u8>()?.into_iter().map(i64::from).collect()),
+        DType::I64 => flat.to_vec1::<i64>(),
         other => bail!("affine quantization: row indices must be U8, U32 or I64, got {other:?}"),
+    }
+}
+
+/// Converts an index tensor (U8, U32 or non-negative I64, any shape, any device) to validated
+/// row numbers: every number must be smaller than `bound`.
+fn parse_indices(ids: &Tensor, bound: usize) -> Result<Vec<usize>> {
+    host_row_numbers(ids)?
+        .into_iter()
+        .map(|i| {
+            if i < 0 {
+                bail!("affine quantization: negative row index {i}")
+            }
+            match usize::try_from(i) {
+                Ok(i) if i < bound => Ok(i),
+                _ => bail!(
+                    "affine quantization: row index {i} is out of range for a matrix with {bound} rows"
+                ),
+            }
+        })
+        .collect()
+}
+
+/// The row numbers of an index tensor like [`parse_indices`], with `None` for the numbers that are
+/// not a row (negative or not smaller than `bound`) instead of an error.
+fn lenient_indices(ids: &Tensor, bound: usize) -> Result<Vec<Option<usize>>> {
+    Ok(host_row_numbers(ids)?
+        .into_iter()
+        .map(|i| usize::try_from(i).ok().filter(|&i| i < bound))
+        .collect())
+}
+
+/// Row numbers for the paths that run on the host (the CPU kernels and the generic device path):
+/// the number to read for every entry, and the entries that are rows of zeros.
+struct HostRows {
+    /// The row to read for every entry (row 0 for the entries that are not rows).
+    idx: Vec<usize>,
+    /// `Some` when some entry is not a row: 1 for the entries that are, 0 for the others.
+    keep: Option<Vec<u8>>,
+}
+
+impl HostRows {
+    fn new(ids: &Tensor, bound: usize, out_of_range: OutOfRange) -> Result<Self> {
+        if out_of_range == OutOfRange::Error {
+            return Ok(Self {
+                idx: parse_indices(ids, bound)?,
+                keep: None,
+            });
+        }
+        let rows = lenient_indices(ids, bound)?;
+        let keep = rows
+            .iter()
+            .any(Option::is_none)
+            .then(|| rows.iter().map(|r| u8::from(r.is_some())).collect());
+        Ok(Self {
+            idx: rows.into_iter().map(|r| r.unwrap_or(0)).collect(),
+            keep,
+        })
+    }
+
+    /// `t` with the entries that are no rows replaced by zeros. `dims` is the shape of the entries
+    /// (one per row number, size 1 along the others), broadcast to the shape of `t`.
+    fn zero_missing(&self, t: Tensor, dims: Vec<usize>) -> Result<Tensor> {
+        let Some(keep) = &self.keep else {
+            return Ok(t);
+        };
+        let keep = Tensor::from_slice(keep, dims, t.device())?.broadcast_as(t.shape())?;
+        let zeros = Tensor::zeros((), t.dtype(), t.device())?.broadcast_as(t.shape())?;
+        keep.where_cond(&t, &zeros)
     }
 }
 
@@ -244,7 +347,8 @@ impl AffineQTensor {
     ///
     /// `k` is derived from the shape of `w`; it must be a multiple of `group_size` and
     /// `k * bits` a multiple of 32. All tensors must be on the same device. Tensors that are not
-    /// contiguous are made contiguous.
+    /// contiguous are made contiguous (and packed weights on a Metal device that are a view
+    /// starting inside a 16-byte unit of their buffer are copied).
     pub fn new(
         w: Tensor,
         scales: Tensor,
@@ -295,8 +399,14 @@ impl AffineQTensor {
                 biases.shape()
             )
         }
+        let mut w = w.contiguous()?;
+        if w.device().is_metal() && !(w.layout().start_offset() * 4).is_multiple_of(16) {
+            // The Metal kernels read the packed words 16 bytes at a time: a view that starts
+            // inside a 16-byte unit of its buffer is copied.
+            w = w.force_contiguous()?;
+        }
         Ok(Self {
-            w: w.contiguous()?,
+            w,
             scales: scales.contiguous()?,
             biases: biases.contiguous()?,
             bits,
@@ -412,6 +522,12 @@ impl AffineQTensor {
         self.w.device().is_cpu()
     }
 
+    /// Whether the dedicated Metal kernels handle this tensor.
+    #[cfg(feature = "metal")]
+    fn is_metal(&self) -> bool {
+        self.w.device().is_metal()
+    }
+
     /// Runs `f` on a borrowed CPU view. The tensors must be on the CPU.
     fn with_cpu<R>(&self, f: impl FnOnce(&CpuQ<'_>) -> Result<R>) -> Result<R> {
         let (ws, wl) = self.w.storage_and_layout();
@@ -444,6 +560,10 @@ impl AffineQTensor {
         if self.is_cpu() {
             self.dequantize_cpu(None, dtype)
         } else {
+            #[cfg(feature = "metal")]
+            if self.is_metal() {
+                return metal::dequantize(self, dtype);
+            }
             generic::dequantize(self, dtype)
         }
     }
@@ -513,6 +633,10 @@ impl AffineQTensor {
         if self.is_cpu() {
             self.matmul_cpu(x, None, out_dims)
         } else {
+            #[cfg(feature = "metal")]
+            if self.is_metal() {
+                return metal::matmul_t(self, x, out_dims);
+            }
             generic::matmul_t(self, x, out_dims)
         }
     }
@@ -521,21 +645,50 @@ impl AffineQTensor {
     /// as used by self-normalized language model heads that score a handful of candidates.
     ///
     /// `rows` holds row numbers (`U8`, `U32` or `I64`, any shape, flattened); every number must be
-    /// smaller than `n`, otherwise an error is returned. Like [`Self::matmul_t`], `x` may have any
-    /// leading dimensions, which are preserved: the result has shape `[.., rows.len()]`.
+    /// smaller than `n` (and not negative), otherwise an error is returned, wherever the numbers
+    /// live. Numbers on a GPU are read back for the check, which waits for the GPU; use
+    /// [`Self::matmul_t_rows_unchecked`] to avoid that (see [Row numbers](self#row-numbers)).
+    /// Like [`Self::matmul_t`], `x` may have any leading dimensions, which are preserved: the result
+    /// has shape `[.., rows.len()]`.
     pub fn matmul_t_rows(&self, x: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        self.matmul_t_rows_with(x, rows, OutOfRange::Error)
+    }
+
+    /// Like [`Self::matmul_t_rows`] without the check of the row numbers: a number that is not a
+    /// row (negative, or not smaller than `n`, such as the padding id `u32::MAX`) gives a column
+    /// of zeros instead of an error, on every device. On Metal, row numbers that live on the GPU
+    /// stay there: nothing is read back and the call does not wait for the GPU. The call is safe,
+    /// only the handling of such numbers differs, see [Row numbers](self#row-numbers).
+    pub fn matmul_t_rows_unchecked(&self, x: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        self.matmul_t_rows_with(x, rows, OutOfRange::Zeros)
+    }
+
+    fn matmul_t_rows_with(
+        &self,
+        x: &Tensor,
+        rows: &Tensor,
+        out_of_range: OutOfRange,
+    ) -> Result<Tensor> {
         let m = self.check_x(x)?;
-        let idx = parse_indices(rows, self.n)?;
+        let count = rows.elem_count();
         let mut out_dims = x.dims().to_vec();
-        *out_dims.last_mut().expect("rank >= 1") = idx.len();
-        if m == 0 || idx.is_empty() {
+        *out_dims.last_mut().expect("rank >= 1") = count;
+        if m == 0 || count == 0 {
             return Tensor::zeros(out_dims, x.dtype(), x.device());
         }
-        if self.is_cpu() {
-            self.matmul_cpu(x, Some(&idx), out_dims)
-        } else {
-            generic::matmul_t_rows(self, x, &idx, out_dims)
+        #[cfg(feature = "metal")]
+        if self.is_metal() {
+            return metal::matmul_t_rows(self, x, rows, out_dims, out_of_range);
         }
+        let rows = HostRows::new(rows, self.n, out_of_range)?;
+        let y = if self.is_cpu() {
+            self.matmul_cpu(x, Some(&rows.idx), out_dims.clone())?
+        } else {
+            generic::matmul_t_rows(self, x, &rows.idx, out_dims.clone())?
+        };
+        let mut keep_dims = vec![1; out_dims.len()];
+        *keep_dims.last_mut().expect("rank >= 1") = count;
+        rows.zero_missing(y, keep_dims)
     }
 
     /// Embedding lookup: dequantizes the rows `ids[...]` into `[..., k]`, with the dtype of the
@@ -547,20 +700,53 @@ impl AffineQTensor {
     /// Like [`Self::gather_dequantize`] with an explicit output dtype (F16, BF16 or F32).
     ///
     /// `ids` may be `U8`, `U32` or non-negative `I64` of any shape (including scalars); an id that
-    /// is not smaller than `n` yields an error.
+    /// is negative or not smaller than `n` yields an error, wherever the ids live. Ids on a GPU
+    /// are read back for the check, which waits for the GPU; use
+    /// [`Self::gather_dequantize_to_unchecked`] to avoid that (see [Row numbers](self#row-numbers)).
     pub fn gather_dequantize_to(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        self.gather_dequantize_with(ids, dtype, OutOfRange::Error)
+    }
+
+    /// Like [`Self::gather_dequantize`] without the check of the ids: an id that is not a row
+    /// (negative, or not smaller than `n`, such as the padding id `u32::MAX`) gives a row of
+    /// zeros instead of an error, on every device. On Metal, ids that live on the GPU stay there:
+    /// nothing is read back and the call does not wait for the GPU. The call is safe, only the
+    /// handling of such ids differs, see [Row numbers](self#row-numbers).
+    pub fn gather_dequantize_unchecked(&self, ids: &Tensor) -> Result<Tensor> {
+        self.gather_dequantize_to_unchecked(ids, self.scale_dtype())
+    }
+
+    /// [`Self::gather_dequantize_unchecked`] with an explicit output dtype (F16, BF16 or F32).
+    pub fn gather_dequantize_to_unchecked(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        self.gather_dequantize_with(ids, dtype, OutOfRange::Zeros)
+    }
+
+    fn gather_dequantize_with(
+        &self,
+        ids: &Tensor,
+        dtype: DType,
+        out_of_range: OutOfRange,
+    ) -> Result<Tensor> {
         check_float_dtype("dtype", dtype)?;
-        let idx = parse_indices(ids, self.n)?;
         let mut out_dims = ids.dims().to_vec();
         out_dims.push(self.k);
-        if idx.is_empty() {
+        if ids.elem_count() == 0 {
             return Tensor::zeros(out_dims, dtype, self.device());
         }
-        if self.is_cpu() {
-            self.dequantize_cpu(Some(&idx), dtype)?.reshape(out_dims)
-        } else {
-            generic::gather_dequantize(self, &idx, dtype, out_dims)
+        #[cfg(feature = "metal")]
+        if self.is_metal() {
+            return metal::gather_dequantize(self, ids, dtype, out_dims, out_of_range);
         }
+        let rows = HostRows::new(ids, self.n, out_of_range)?;
+        let out = if self.is_cpu() {
+            self.dequantize_cpu(Some(&rows.idx), dtype)?
+                .reshape(out_dims)?
+        } else {
+            generic::gather_dequantize(self, &rows.idx, dtype, out_dims)?
+        };
+        let mut keep_dims = ids.dims().to_vec();
+        keep_dims.push(1);
+        rows.zero_missing(out, keep_dims)
     }
 
     /// Concatenates the rows of several matrices with the same `k`, bits, group size, scale dtype
