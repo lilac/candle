@@ -1,3 +1,4 @@
+use crate::metal::FastBuildHasher;
 use crate::source::{
     AFFINE, AFFINE_QUANTIZED, BINARY, CAST, CONV, FILL, GEMV, INDEXING, MLX_GEMM, MLX_SORT,
     QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
@@ -9,7 +10,9 @@ use crate::{
 };
 use objc2::available;
 use objc2::rc::Retained;
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::RwLock;
 
 #[derive(Debug, Clone)]
@@ -62,8 +65,86 @@ impl From<String> for KernelName {
 /// before it is compiled. Libraries compiled with different definitions are distinct.
 pub type Defines = Option<&'static str>;
 
-type Libraries = HashMap<(Source, Defines), Library>;
-type Pipelines = HashMap<(Source, Defines, KernelName, Option<ConstantValues>), ComputePipeline>;
+type Libraries = HashMap<(Source, Defines), Library, FastBuildHasher>;
+type Pipelines = HashMap<PipelineKey, ComputePipeline, FastBuildHasher>;
+
+/// Identifies a pipeline: the library (source and definitions), the function and the values of
+/// its function constants.
+#[derive(Debug)]
+struct PipelineKey {
+    source: Source,
+    defines: Defines,
+    name: KernelName,
+    constants: Option<ConstantValues>,
+}
+
+/// The parts of a [`PipelineKey`], so that a pipeline can be looked up with borrowed parts (a
+/// name that is a `&str`, constants that live elsewhere) without building, and allocating, an
+/// owned key for every dispatch.
+trait KeyView {
+    fn view(&self) -> (Source, Defines, &str, Option<&ConstantValues>);
+}
+
+impl KeyView for PipelineKey {
+    fn view(&self) -> (Source, Defines, &str, Option<&ConstantValues>) {
+        (
+            self.source,
+            self.defines,
+            self.name.as_ref(),
+            self.constants.as_ref(),
+        )
+    }
+}
+
+/// A key made of borrowed parts.
+struct Probe<'a> {
+    source: Source,
+    defines: Defines,
+    name: &'a str,
+    constants: Option<&'a ConstantValues>,
+}
+
+impl KeyView for Probe<'_> {
+    fn view(&self) -> (Source, Defines, &str, Option<&ConstantValues>) {
+        (self.source, self.defines, self.name, self.constants)
+    }
+}
+
+// The hash and the equality of an owned key and of a probe are the same function of the parts,
+// as `Borrow` requires.
+impl Hash for dyn KeyView + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.view().hash(state)
+    }
+}
+
+impl PartialEq for dyn KeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+
+impl Eq for dyn KeyView + '_ {}
+
+impl Hash for PipelineKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        <dyn KeyView as Hash>::hash(self, state)
+    }
+}
+
+impl PartialEq for PipelineKey {
+    fn eq(&self, other: &Self) -> bool {
+        <dyn KeyView as PartialEq>::eq(self, other)
+    }
+}
+
+impl Eq for PipelineKey {}
+
+impl<'a> Borrow<dyn KeyView + 'a> for PipelineKey {
+    fn borrow(&self) -> &(dyn KeyView + 'a) {
+        self
+    }
+}
 
 #[derive(Debug)]
 pub struct Kernels {
@@ -79,8 +160,8 @@ impl Default for Kernels {
 
 impl Kernels {
     pub fn new() -> Self {
-        let libraries = RwLock::new(Libraries::new());
-        let pipelines = RwLock::new(Pipelines::new());
+        let libraries = RwLock::new(Libraries::default());
+        let pipelines = RwLock::new(Pipelines::default());
         Self {
             libraries,
             pipelines,
@@ -194,26 +275,86 @@ impl Kernels {
         name: impl Into<KernelName>,
         constants: Option<ConstantValues>,
     ) -> Result<ComputePipeline, MetalKernelError> {
-        let key = (source, defines, name.into(), constants);
-        if let Some(pipeline) = self.pipelines.read()?.get(&key) {
-            return Ok(pipeline.clone());
+        let name = name.into();
+        if let Some(pipeline) =
+            self.cached_pipeline(source, defines, name.as_ref(), constants.as_ref())?
+        {
+            return Ok(pipeline);
         }
+        self.create_pipeline(
+            device,
+            PipelineKey {
+                source,
+                defines,
+                name,
+                constants,
+            },
+        )
+    }
 
+    /// [`Self::load_pipeline_with_defines`] for a name and constants that are only borrowed:
+    /// nothing is allocated or copied when the pipeline is already loaded, which is the case for
+    /// every dispatch but the first of a kernel.
+    pub fn load_pipeline_with_defines_ref(
+        &self,
+        device: &Device,
+        source: Source,
+        defines: Defines,
+        name: &str,
+        constants: Option<&ConstantValues>,
+    ) -> Result<ComputePipeline, MetalKernelError> {
+        if let Some(pipeline) = self.cached_pipeline(source, defines, name, constants)? {
+            return Ok(pipeline);
+        }
+        self.create_pipeline(
+            device,
+            PipelineKey {
+                source,
+                defines,
+                name: KernelName::Value(name.to_string()),
+                constants: constants.cloned(),
+            },
+        )
+    }
+
+    fn cached_pipeline(
+        &self,
+        source: Source,
+        defines: Defines,
+        name: &str,
+        constants: Option<&ConstantValues>,
+    ) -> Result<Option<ComputePipeline>, MetalKernelError> {
+        let probe = Probe {
+            source,
+            defines,
+            name,
+            constants,
+        };
+        Ok(self.pipelines.read()?.get(&probe as &dyn KeyView).cloned())
+    }
+
+    fn create_pipeline(
+        &self,
+        device: &Device,
+        key: PipelineKey,
+    ) -> Result<ComputePipeline, MetalKernelError> {
         let mut pipelines = self.pipelines.write()?;
         // Recheck after acquiring the write lock in case another thread inserted it.
-        if let Some(pipeline) = pipelines.get(&key) {
-            Ok(pipeline.clone())
-        } else {
-            let (source, defines, name, constants) = key;
-            let func =
-                self.load_function(device, source, defines, name.as_ref(), constants.as_ref())?;
-            let pipeline = device
-                .new_compute_pipeline_state_with_function(&func)
-                .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
-            pipelines.insert((source, defines, name, constants), pipeline.clone());
-
-            Ok(pipeline)
+        if let Some(pipeline) = pipelines.get(&key as &dyn KeyView) {
+            return Ok(pipeline.clone());
         }
+        let func = self.load_function(
+            device,
+            key.source,
+            key.defines,
+            key.name.as_ref(),
+            key.constants.as_ref(),
+        )?;
+        let pipeline = device
+            .new_compute_pipeline_state_with_function(&func)
+            .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
+        pipelines.insert(key, pipeline.clone());
+        Ok(pipeline)
     }
 
     /// Load the give pipeline

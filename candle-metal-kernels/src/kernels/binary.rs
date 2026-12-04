@@ -9,7 +9,7 @@ use crate::{get_tile_size, linear_split};
 ops!(badd, bsub, bmul, bdiv, bminimum, bmaximum, eq, ne, le, lt, ge, gt);
 
 #[allow(clippy::too_many_arguments)]
-pub fn call_binary_contiguous<S: ToString>(
+pub fn call_binary_contiguous<S: AsRef<str>>(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
@@ -20,8 +20,9 @@ pub fn call_binary_contiguous<S: ToString>(
     right: BufferOffset,
     output: &Buffer,
 ) -> Result<(), MetalKernelError> {
-    let kernel_name = kernel_name.to_string();
-    let pipeline = kernels.load_pipeline(device, Source::Binary, kernel_name.clone())?;
+    let kernel_name = kernel_name.as_ref();
+    let pipeline =
+        kernels.load_pipeline_with_defines_ref(device, Source::Binary, None, kernel_name, None)?;
 
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
@@ -39,7 +40,7 @@ pub fn call_binary_contiguous<S: ToString>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn call_binary_strided<S: ToString>(
+pub fn call_binary_strided<S: AsRef<str>>(
     device: &Device,
     ep: impl EncoderProvider,
     kernels: &Kernels,
@@ -52,8 +53,9 @@ pub fn call_binary_strided<S: ToString>(
     right_strides: &[usize],
     output: &Buffer,
 ) -> Result<(), MetalKernelError> {
-    let kernel_name = kernel_name.to_string();
-    let pipeline = kernels.load_pipeline(device, Source::Binary, kernel_name.clone())?;
+    let kernel_name = kernel_name.as_ref();
+    let pipeline =
+        kernels.load_pipeline_with_defines_ref(device, Source::Binary, None, kernel_name, None)?;
 
     let num_dims: usize = shape.len();
     let encoder = ep.encoder();
