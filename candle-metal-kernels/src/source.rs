@@ -16,6 +16,7 @@ pub const TERNARY: &str = include_str!("metal_src/ternary.metal");
 pub const UNARY: &str = include_str!("metal_src/unary.metal");
 pub const SDPA: &str = include_str!("metal_src/scaled_dot_product_attention.metal");
 pub const SDPA_RAGGED: &str = include_str!("metal_src/sdpa_ragged.metal");
+pub const QK_NORM_ROPE: &str = include_str!("metal_src/qk_norm_rope.metal");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -37,4 +38,5 @@ pub enum Source {
     Unary,
     Sdpa,
     SdpaRagged,
+    QkNormRope,
 }

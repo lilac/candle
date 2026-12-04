@@ -9,8 +9,9 @@ pub use err::MetalKernelError;
 pub use kernel::Kernels;
 pub use kernels::{
     affine::*, affine_quantized::*, call_binary_contiguous, call_binary_strided, call_mlx_gemm,
-    cast::*, convolution::*, fill::*, indexing::*, quantized::*, quantized_moe::*, random::*,
-    reduce::*, sdpa::*, sdpa_ragged::*, sort::*, ternary::*, unary, unary::*, GemmDType, GgmlDType,
+    cast::*, convolution::*, fill::*, indexing::*, qk_norm_rope::*, quantized::*, quantized_moe::*,
+    random::*, reduce::*, sdpa::*, sdpa_ragged::*, sort::*, ternary::*, unary, unary::*, GemmDType,
+    GgmlDType,
 };
 use metal::{
     Buffer, CommandQueue, ComputeCommandEncoder, ComputePipeline, ConstantValues, Device, Function,

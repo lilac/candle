@@ -7,6 +7,7 @@ pub mod fill;
 pub mod indexing;
 mod macros;
 pub mod mlx_gemm;
+pub mod qk_norm_rope;
 pub mod quantized;
 pub mod quantized_moe;
 pub mod random;
@@ -25,6 +26,9 @@ pub use convolution::*;
 pub use fill::*;
 pub use indexing::*;
 pub use mlx_gemm::{call_mlx_gemm, call_mlx_gemv, GemmDType};
+pub use qk_norm_rope::{
+    call_qk_norm_rope_kv_append, QkRopeCache, QkRopeInput, QK_NORM_ROPE_HEAD_DIMS,
+};
 pub use quantized::{
     call_quantized_get_rows, call_quantized_matmul_mm_t, call_quantized_matmul_mv_t, GgmlDType,
 };
