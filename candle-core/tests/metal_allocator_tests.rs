@@ -2,7 +2,9 @@
 //! Tests of the Metal buffer allocator: recycling, bounded cache, trimming, and a multi-threaded
 //! stress test that checks data integrity while buffers are recycled under queued GPU work.
 
-use candle_core::{DType, Device, MetalDevice, Result, Tensor};
+use candle_core::{
+    op::BackpropOp, DType, Device, MetalDevice, MetalStorage, Result, Storage, Tensor,
+};
 
 fn metal() -> Result<(Device, MetalDevice)> {
     let device = Device::new_metal(0)?;
@@ -138,6 +140,41 @@ fn cache_is_bounded_trimmed_and_reclaimed() -> Result<()> {
     drop((t, u));
     device.synchronize()?;
     assert_eq!(metal.allocator_stats().cache_bytes, 0);
+    Ok(())
+}
+
+/// The poison mode (`CANDLE_METAL_POISON`, see `metal_poison_tests.rs`) is opt in: otherwise
+/// memory that nobody wrote holds whatever the block held, and nothing is filled. When the whole
+/// suite is run with the variable set, this checks that the devices pick it up.
+#[test]
+fn poison_mode_follows_the_environment() -> Result<()> {
+    let (device, metal) = metal()?;
+    match std::env::var("CANDLE_METAL_POISON").ok().as_deref() {
+        None => {}
+        Some("nan") => {
+            assert_eq!(metal.allocator().poison(), Some(0xFF));
+            return Ok(());
+        }
+        Some(_) => return Ok(()), // Parsing is covered by the unit tests of the allocator.
+    }
+    assert_eq!(metal.allocator().poison(), None);
+    let n = 100_000;
+    let old = (Tensor::ones(n, DType::F32, &device)? * 7.0)?;
+    assert_eq!(old.sum_all()?.to_scalar::<f32>()?, 7.0 * n as f32);
+    drop(old);
+    device.synchronize()?;
+    let hits = metal.allocator_stats().hits;
+    let buffer = metal
+        .new_buffer_builder()
+        .with_size_for(n, DType::F32)
+        .build()?;
+    let storage = MetalStorage::new(buffer, metal.clone(), n, DType::F32);
+    let t = Tensor::from_storage(Storage::Metal(storage), n, BackpropOp::none(), false);
+    let stats = metal.allocator_stats();
+    assert!(stats.hits > hits, "the block should have been recycled");
+    assert_eq!(stats.poison_fills, 0);
+    // What the previous tensor left behind, not NaN.
+    assert!(t.to_vec1::<f32>()?.iter().all(|v| v.is_finite()));
     Ok(())
 }
 

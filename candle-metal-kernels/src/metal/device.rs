@@ -32,6 +32,12 @@ pub enum MetalDeviceType {
     Medium,
 }
 
+/// `CANDLE_METAL_POISON`, read once per process, for [`Device::new_buffer`].
+fn process_poison() -> Option<u8> {
+    static POISON: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *POISON.get_or_init(super::allocator::poison_from_env)
+}
+
 #[derive(Clone, Debug)]
 pub struct Device {
     raw: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -73,17 +79,29 @@ impl Device {
             .or_else(|| Device::all().first().cloned())
     }
 
+    /// Creates a buffer outside of any [`Allocator`](super::Allocator). Its contents are
+    /// unspecified (zeros in practice), in poison mode (see the allocator's module documentation)
+    /// the poison byte when the buffer is CPU accessible.
     pub fn new_buffer(
         &self,
         length: usize,
         options: MTLResourceOptions,
     ) -> Result<Buffer, MetalKernelError> {
-        self.as_ref()
+        let buffer = self
+            .as_ref()
             .newBufferWithLength_options(length, options)
             .map(Buffer::new)
             .ok_or(MetalKernelError::FailedToCreateResource(
                 "Buffer".to_string(),
-            ))
+            ))?;
+        if let Some(byte) = process_poison() {
+            use objc2_metal::{MTLResource as _, MTLStorageMode};
+            if buffer.as_ref().storageMode() == MTLStorageMode::Shared {
+                // SAFETY: shared storage is CPU accessible and a new buffer has no users yet.
+                unsafe { ptr::write_bytes(buffer.contents(), byte, buffer.length()) };
+            }
+        }
+        Ok(buffer)
     }
 
     pub fn new_buffer_with_data(

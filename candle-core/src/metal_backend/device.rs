@@ -45,6 +45,10 @@ pub struct MetalDevice {
     /// Whether a recycled buffer may be handed out again while earlier kernels that use it are
     /// still queued is settled by the encoder's hazard tracking (barriers within an encoder,
     /// fences across encoders), as it always was; the CPU never writes into a recycled buffer.
+    ///
+    /// With the environment variable `CANDLE_METAL_POISON` set when the device is created, every
+    /// buffer that is handed out uninitialized is filled with a pattern first, to find kernels
+    /// that read memory they did not write: see the allocator's module documentation.
     pub(crate) allocator: Allocator,
 
     /// Simple keeper struct to keep track of the already compiled kernels so we can reuse them.
@@ -144,7 +148,8 @@ impl MetalDevice {
         BufferBuilder::new(self)
     }
 
-    /// Creates a new buffer (not necessarily zeroed).
+    /// Creates a new buffer (not necessarily zeroed; in poison mode it is filled with the poison
+    /// pattern).
     ///
     /// Uses StorageModePrivate on macOS for faster GPU access (no CPU coherency overhead).
     /// Falls back to StorageModeShared on iOS where Private is not always available.
@@ -164,7 +169,8 @@ impl MetalDevice {
             .map_err(MetalError::from)?)
     }
 
-    /// Creates a new private buffer (not necessarily zeroed).
+    /// Creates a new private buffer (not necessarily zeroed; in poison mode it is filled with the
+    /// poison pattern).
     ///
     /// This is intentionally not in the Metal buffer pool to allow the efficient implementation of persistent buffers:
     /// the buffer has exactly the requested size and is released, not recycled, when dropped.
@@ -201,6 +207,8 @@ impl MetalDevice {
     }
 
     pub fn allocate_zeros(&self, size_in_bytes: usize) -> Result<Arc<Buffer>> {
+        // In poison mode the buffer holds the poison pattern, which was written before this
+        // fill is encoded, so the zeros always win.
         let buffer = self.allocate_buffer(size_in_bytes)?;
         let mut blit = self.blit_command_encoder()?;
         blit.set_label("zeros");
@@ -225,7 +233,8 @@ impl MetalDevice {
     }
 
     /// Allocates a shared (CPU and GPU accessible) buffer of at least `size` bytes, not
-    /// necessarily zeroed. Served from the allocator's cache when possible.
+    /// necessarily zeroed (in poison mode: filled with the poison pattern). Served from the
+    /// allocator's cache when possible.
     pub fn allocate_buffer(&self, size: usize) -> Result<Arc<Buffer>> {
         Ok(self
             .allocator
@@ -340,14 +349,14 @@ impl<'a> BufferBuilder<'a> {
         }
     }
 
-    /// Allocate elem_count * dtype size bytes, uninitialized, private storage. The block is
-    /// rounded up to a size class and recycled when dropped.
+    /// Allocate elem_count * dtype size bytes, uninitialized (poisoned in poison mode), private
+    /// storage. The block is rounded up to a size class and recycled when dropped.
     pub fn with_size_for(self, elem_count: usize, dtype: DType) -> ReadyBufferBuilder<'a> {
         self.ready(BufferInit::Typed { elem_count, dtype })
     }
 
-    /// Allocate size bytes, uninitialized, shared storage. The block is rounded up to a size
-    /// class and recycled when dropped.
+    /// Allocate size bytes, uninitialized (poisoned in poison mode), shared storage. The block is
+    /// rounded up to a size class and recycled when dropped.
     pub fn with_size(self, size: usize) -> ReadyBufferBuilder<'a> {
         self.ready(BufferInit::Size(size))
     }

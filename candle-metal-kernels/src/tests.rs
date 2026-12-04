@@ -1,5 +1,7 @@
 use super::*;
-use crate::metal::{Allocator, AllocatorConfig, Commands, ResidencySet, StorageKind};
+use crate::metal::{
+    Allocator, AllocatorConfig, AllocatorStats, Commands, ResidencySet, StorageKind, POISON_ENV,
+};
 use core::ffi::c_void;
 use half::{bf16, f16};
 use rand::prelude::SliceRandom;
@@ -669,6 +671,112 @@ fn run_mlx_sort<T: Clone>(v: &[T], ncols: usize) -> Vec<u32> {
     drop(encoder);
     commands.wait_until_completed().unwrap();
     read_to_vec(&output, v.len())
+}
+
+/// Sorts `nrows` rows of `ncols` values of every type with the MLX kernels (one block per row up
+/// to 4096 columns, several blocks that are merged above) and checks the indices.
+#[test]
+fn mlx_sort_dtypes() {
+    use rand::SeedableRng;
+    use rand_distr::Distribution;
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(299792458);
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    // Small integers: few distinct values, many ties.
+    let int = |v: f32| (v * 40.0 + 128.0).clamp(0.0, 255.0) as u8;
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for (nrows, ncols) in [(3usize, 100usize), (2, 1000), (3, 3000), (4, 16000)] {
+            let vals: Vec<f32> = (0..nrows * ncols)
+                .map(|_| normal.sample(&mut rng))
+                .collect();
+            // The value that each element has in its type, as an f64 to compare.
+            let keys: Vec<f64> = vals
+                .iter()
+                .map(|&v| match dtype {
+                    DType::F16 => f16::from_f32(v).to_f32() as f64,
+                    DType::BF16 => bf16::from_f32(v).to_f32() as f64,
+                    DType::U8 => int(v) as f64,
+                    DType::U32 => (v * 1000.0 + 5000.0).max(0.0) as u32 as f64,
+                    DType::I64 => (v * 1000.0) as i64 as f64,
+                    _ => v as f64,
+                })
+                .collect();
+            let input = match dtype {
+                DType::F16 => new_buffer(
+                    &device,
+                    &vals.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>(),
+                ),
+                DType::BF16 => new_buffer(
+                    &device,
+                    &vals.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>(),
+                ),
+                DType::U8 => new_buffer(&device, &vals.iter().map(|&v| int(v)).collect::<Vec<_>>()),
+                DType::U32 => new_buffer(
+                    &device,
+                    &vals
+                        .iter()
+                        .map(|&v| (v * 1000.0 + 5000.0).max(0.0) as u32)
+                        .collect::<Vec<_>>(),
+                ),
+                DType::I64 => new_buffer(
+                    &device,
+                    &vals
+                        .iter()
+                        .map(|&v| (v * 1000.0) as i64)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => new_buffer(&device, &vals),
+            };
+            // The kernels write every index: do not hand them an initialized output.
+            let output = device
+                .new_buffer(nrows * ncols * 4, RESOURCE_OPTIONS)
+                .unwrap();
+            let encoder = commands.command_encoder().unwrap();
+            call_mlx_arg_sort(
+                &device,
+                &encoder,
+                &kernels,
+                dtype,
+                nrows,
+                ncols,
+                BufferOffset::zero_offset(&input),
+                &output,
+            )
+            .unwrap();
+            drop(encoder);
+            commands.wait_until_completed().unwrap();
+            let idx = read_to_vec::<u32>(&output, nrows * ncols);
+            for row in 0..nrows {
+                let (idx, keys) = (&idx[row * ncols..][..ncols], &keys[row * ncols..][..ncols]);
+                let mut seen = vec![false; ncols];
+                for (j, &i) in idx.iter().enumerate() {
+                    let i = i as usize;
+                    assert!(
+                        i < ncols,
+                        "{dtype:?} {nrows}x{ncols}: index {i} at {j} of row {row}"
+                    );
+                    assert!(
+                        !seen[i],
+                        "{dtype:?} {nrows}x{ncols}: index {i} twice in row {row}"
+                    );
+                    seen[i] = true;
+                    assert!(
+                        j == 0 || keys[idx[j - 1] as usize] <= keys[i],
+                        "{dtype:?} {nrows}x{ncols}: row {row} is not sorted at {j}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1648,12 +1756,11 @@ fn run_scatter_add<T: Clone, I: Clone + std::fmt::Debug>(
     let kernels = Kernels::new();
     let commands = commands(&device);
     let encoder = commands.command_encoder().unwrap();
-    let options = RESOURCE_OPTIONS;
     let input_buffer = new_buffer(&device, input);
     let ids_buffer = new_buffer(&device, ids);
-    let output = device
-        .new_buffer(std::mem::size_of_val(input), options)
-        .unwrap();
+    // scatter-add accumulates into its output: start from zeros rather than from whatever a new
+    // buffer happens to hold.
+    let output = new_buffer(&device, &vec![0u8; std::mem::size_of_val(input)]);
     call_scatter(
         &device,
         &encoder,
@@ -2863,17 +2970,27 @@ fn allocator_is_consistent_under_concurrency() {
 /// hazard tracking has to order the new use after the old one.
 #[test]
 fn allocator_reuse_is_ordered_after_queued_work() {
+    let (iterations, stats) = reuse_after_queued_work(None);
+    assert!(stats.hits as usize >= iterations - 1);
+}
+
+/// The same with the poison mode: filling a block that is handed out must not disturb the
+/// queued work that used it before.
+#[test]
+fn allocator_poison_is_ordered_after_queued_work() {
+    let (_, stats) = reuse_after_queued_work(Some(0xFF));
+    assert_eq!(stats.poison_fills, stats.hits + stats.misses);
+}
+
+fn reuse_after_queued_work(poison: Option<u8>) -> (usize, AllocatorStats) {
     let dev = device();
     let kernels = Kernels::new();
     let queue = dev.new_command_queue().unwrap();
     let residency_set = ResidencySet::new(&dev);
     let commands = Commands::new(queue, &residency_set).unwrap();
-    let alloc = Allocator::with_clock(
-        &dev,
-        &residency_set,
-        AllocatorConfig::for_device(&dev),
-        commands.clock(),
-    );
+    let mut config = AllocatorConfig::for_device(&dev);
+    config.poison = poison;
+    let alloc = Allocator::with_clock(&dev, &residency_set, config, commands.clock());
 
     let n = 16 * 1024;
     let bytes = n * 4;
@@ -2927,7 +3044,7 @@ fn allocator_reuse_is_ordered_after_queued_work() {
             got[n - 1]
         );
     }
-    assert!(alloc.stats().hits as usize >= iterations - 1);
+    (iterations, alloc.stats())
 }
 
 /// Encoders forget the buffers they wrote once their command buffer has completed (compute and
@@ -3074,4 +3191,159 @@ fn allocator_counts_pending_blocks_towards_the_gc_limit() {
     commands.wait_until_completed().unwrap();
     alloc.reap();
     assert_eq!(alloc.stats().pending_bytes, 0);
+}
+
+/// What the GPU sees in `buffer`: a blit copy into shared memory (private blocks cannot be read
+/// by the CPU).
+fn read_block(dev: &Device, commands: &Commands, buffer: &Buffer) -> Vec<u8> {
+    let len = buffer.length();
+    let copy = dev.new_buffer(len, RESOURCE_OPTIONS).unwrap();
+    {
+        let mut blit = commands.blit_command_encoder().unwrap();
+        blit.copy_from_buffer(buffer, 0, &copy, 0, len);
+    }
+    commands.flush_and_wait_current().unwrap();
+    read_to_vec(&copy, len)
+}
+
+/// In poison mode every block that is handed out with unspecified contents is filled with the
+/// poison byte, all of it (not only the requested size), whether it is new or recycled.
+#[test]
+fn allocator_poison_fills_every_block_it_hands_out() {
+    let dev = device();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    let mut config = AllocatorConfig::for_device(&dev);
+    config.poison = Some(0xA5);
+    let alloc = Allocator::with_clock(&dev, &residency_set, config, commands.clock());
+    assert_eq!(alloc.poison(), Some(0xA5));
+
+    let mut fills = 0;
+    // Small blocks come from heaps, large ones are standalone buffers; the size classes are
+    // larger than most requests.
+    for kind in [StorageKind::Shared, StorageKind::Private] {
+        for size in [1usize, 100, 5000, 70_000, 300_000, 5_000_000] {
+            let block = alloc.alloc(kind, size).unwrap();
+            fills += 1;
+            assert_eq!(block.length(), alloc.class_size(size).unwrap());
+            let seen = read_block(&dev, &commands, &block);
+            assert!(
+                seen.iter().all(|&b| b == 0xA5),
+                "new {kind:?} block of {size} bytes is not poisoned"
+            );
+
+            // Dirty the block through the GPU and give it back: when it is handed out again, it
+            // is the same MTLBuffer, poisoned again.
+            {
+                let mut blit = commands.blit_command_encoder().unwrap();
+                blit.fill_buffer(&block, (0, block.length()), 0x11);
+            }
+            commands.flush_and_wait_current().unwrap();
+            let ptr = block.raw_ptr();
+            drop(block);
+            let hits = alloc.stats().hits;
+            let block = alloc.alloc(kind, size).unwrap();
+            fills += 1;
+            assert_eq!(block.raw_ptr(), ptr, "{kind:?} {size}: not recycled");
+            assert_eq!(alloc.stats().hits, hits + 1);
+            let seen = read_block(&dev, &commands, &block);
+            assert!(
+                seen.iter().all(|&b| b == 0xA5),
+                "recycled {kind:?} block of {size} bytes is not poisoned"
+            );
+        }
+    }
+
+    // Persistent blocks have unspecified contents as well; data blocks hold their data.
+    let persistent = alloc.alloc_persistent(StorageKind::Private, 12345).unwrap();
+    fills += 1;
+    assert_eq!(persistent.length(), 12345);
+    assert!(read_block(&dev, &commands, &persistent)
+        .iter()
+        .all(|&b| b == 0xA5));
+    let data = alloc.alloc_with_data(&[7u8; 1000]).unwrap();
+    assert!(read_to_vec::<u8>(&data, 1000).iter().all(|&b| b == 7));
+    assert_eq!(alloc.stats().poison_fills, fills);
+}
+
+/// Without the configuration nothing is touched: a recycled block comes back as it was left.
+#[test]
+fn allocator_poison_is_off_unless_configured() {
+    let dev = device();
+    let residency_set = ResidencySet::new(&dev);
+    let alloc = allocator_with(&dev, &residency_set, |c| c.poison = None);
+    assert_eq!(alloc.poison(), None);
+
+    let block = alloc.alloc(StorageKind::Shared, 5000).unwrap();
+    let ptr = block.raw_ptr();
+    unsafe { std::ptr::write_bytes(block.contents(), 0x5A, block.length()) };
+    drop(block);
+    let block = alloc.alloc(StorageKind::Shared, 5000).unwrap();
+    assert_eq!(block.raw_ptr(), ptr);
+    assert!(read_to_vec::<u8>(&block, block.length())
+        .iter()
+        .all(|&b| b == 0x5A));
+    assert_eq!(alloc.stats().poison_fills, 0);
+
+    // The default configuration follows the environment (and the test may run with it set).
+    if std::env::var_os(POISON_ENV).is_none() {
+        assert_eq!(AllocatorConfig::for_device(&dev).poison, None);
+    }
+}
+
+/// Buffers that bypass the allocator and that the CPU can write are poisoned too when the
+/// environment asks for it (this is what makes the other tests of this file see the poison).
+#[test]
+fn device_buffers_follow_the_poison_environment() {
+    let dev = device();
+    let shared = dev.new_buffer(5000, RESOURCE_OPTIONS).unwrap();
+    // Private buffers cannot be written by the CPU: they are left alone.
+    let private = dev
+        .new_buffer(5000, crate::metal::PRIVATE_RESOURCE_OPTIONS)
+        .unwrap();
+    assert_eq!(private.length(), 5000);
+    if let Some(byte) = crate::metal::allocator::poison_from_env() {
+        assert!(read_to_vec::<u8>(&shared, 5000).iter().all(|&b| b == byte));
+    }
+}
+
+/// The fill of a block that is handed out is not ordered with the work that is queued on the
+/// device's own stream: in poison mode blocks that such work may still use are not recycled.
+#[test]
+fn allocator_poison_recycles_only_blocks_that_queued_work_cannot_use() {
+    for poison in [None, Some(0xFF)] {
+        let dev = device();
+        let queue = dev.new_command_queue().unwrap();
+        let residency_set = ResidencySet::new(&dev);
+        let commands = Commands::new(queue, &residency_set).unwrap();
+        let mut config = AllocatorConfig::for_device(&dev);
+        config.poison = poison;
+        let alloc = Allocator::with_clock(&dev, &residency_set, config, commands.clock());
+
+        let a = alloc.alloc(StorageKind::Private, 100_000).unwrap();
+        let a_ptr = a.raw_ptr();
+        // An encoder that has not completed: kernels that use `a` could be queued on it.
+        drop(commands.command_encoder().unwrap());
+        drop(a);
+        let b = alloc.alloc(StorageKind::Private, 100_000).unwrap();
+        let b_ptr = b.raw_ptr();
+        let stats = alloc.stats();
+        if poison.is_some() {
+            assert_ne!(b_ptr, a_ptr, "{poison:?}: a block that queued work may use");
+            assert_eq!((stats.hits, stats.misses), (0, 2));
+        } else {
+            assert_eq!(b_ptr, a_ptr, "{poison:?}: reuse while work is queued");
+            assert_eq!((stats.hits, stats.misses), (1, 1));
+        }
+        drop(b);
+
+        // Once the work has completed every block can be recycled.
+        commands.wait_until_completed().unwrap();
+        let c = alloc.alloc(StorageKind::Private, 100_000).unwrap();
+        let c_ptr = c.raw_ptr();
+        assert!(c_ptr == a_ptr || c_ptr == b_ptr);
+        let stats = alloc.stats();
+        assert_eq!(stats.hits, if poison.is_some() { 1 } else { 2 });
+    }
 }
