@@ -500,11 +500,11 @@ fn gather_matches_dequantize(device: &Device) -> Result<()> {
             let ids = Tensor::zeros((0, 4), DType::U32, device)?;
             let got = q.gather_dequantize(&ids)?;
             assert_eq!(got.dims(), &[0, 4, 128]);
-            // Out of range and bad dtypes are errors, not panics. (Row numbers on the CPU are
-            // validated on every device; on the GPU the numbers are not validated on the host.)
-            let host = &Device::Cpu;
-            assert!(q.gather_dequantize(&Tensor::new(&[6u32], host)?).is_err());
-            assert!(q.gather_dequantize(&Tensor::new(&[-1i64], host)?).is_err());
+            // Out of range and bad dtypes are errors, not panics.
+            assert!(q.gather_dequantize(&Tensor::new(&[6u32], device)?).is_err());
+            assert!(q
+                .gather_dequantize(&Tensor::new(&[-1i64], device)?)
+                .is_err());
             assert!(q.gather_dequantize(&Tensor::new(&[1f32], device)?).is_err());
             assert!(q
                 .gather_dequantize_to(&Tensor::new(&[1u32], device)?, DType::U32)
@@ -1777,16 +1777,14 @@ fn construction_and_errors(device: &Device) -> Result<()> {
         q.matmul_t(&x.to_dtype(DType::U32)?).is_err(),
         "integer activations"
     );
-    // Row numbers on the CPU are validated on every device (on the GPU they are not).
     let rows = |v: Vec<u32>| Tensor::from_vec(v.clone(), v.len(), device);
-    let host_rows = |v: Vec<u32>| Tensor::from_vec(v.clone(), v.len(), &Device::Cpu);
     assert!(
-        q.matmul_t_rows(&x, &host_rows(vec![0, 8])?).is_err(),
+        q.matmul_t_rows(&x, &rows(vec![0, 8])?).is_err(),
         "row 8 of 8"
     );
-    assert!(q.matmul_t_rows(&x, &host_rows(vec![u32::MAX])?).is_err());
+    assert!(q.matmul_t_rows(&x, &rows(vec![u32::MAX])?).is_err());
     assert!(
-        q.matmul_t_rows(&x, &Tensor::new(&[-1i64], &Device::Cpu)?)
+        q.matmul_t_rows(&x, &Tensor::new(&[-1i64], device)?)
             .is_err(),
         "negative row"
     );
@@ -2293,45 +2291,386 @@ test_device!(
     views_with_unaligned_offsets_metal
 );
 
-/// Row numbers that live on the GPU are not validated (that would need a synchronization): out of
-/// range rows are zeros, valid ones are unaffected. Row numbers on the CPU are validated.
-#[cfg(feature = "metal")]
-#[test]
-fn row_numbers_on_the_gpu_are_not_validated() -> Result<()> {
-    let dev = Device::new_metal(0)?;
+// ---------------------------------------------------------------------------------------------
+// Row numbers that are not rows of the matrix
+// ---------------------------------------------------------------------------------------------
+
+/// Rows of the matrices of the tests below.
+const ID_ROWS: usize = 10;
+const ID_K: usize = 128;
+
+/// Row numbers that are not the number of a row of a matrix with `ID_ROWS` rows, as
+/// `(dtype of the row numbers, name, value)`. The I64 numbers include some whose low 32 bits are
+/// the number of a row (`2^32 + 3`, `-2^32 + 3`, `2^40 + 7`): a conversion to `u32` that wraps
+/// selects that row instead of rejecting the number.
+fn not_rows() -> Vec<(DType, String, i64)> {
+    let mut v = Vec::new();
+    for (name, i) in [
+        ("n", 10i64),
+        ("n + 1", 11),
+        ("u32::MAX", u32::MAX as i64),
+        ("2^32", 1 << 32),
+        ("2^32 + 3", (1 << 32) + 3),
+        ("2^40 + 7", (1 << 40) + 7),
+        ("-1", -1),
+        ("-2^32", -(1 << 32)),
+        ("-2^32 + 3", -(1 << 32) + 3),
+        ("i64::MIN", i64::MIN),
+        ("i64::MAX", i64::MAX),
+    ] {
+        v.push((DType::I64, format!("i64 {name}"), i));
+    }
+    for i in [10i64, 11, 1000, u32::MAX as i64] {
+        v.push((DType::U32, format!("u32 {i}"), i));
+    }
+    for i in [10i64, 11, 200, 255] {
+        v.push((DType::U8, format!("u8 {i}"), i));
+    }
+    v
+}
+
+/// Row numbers `values` (all representable in `dtype`) as a tensor of `dtype` on `device`.
+fn row_ids(values: &[i64], dtype: DType, device: &Device) -> Result<Tensor> {
+    Tensor::from_vec(values.to_vec(), values.len(), &Device::Cpu)?
+        .to_dtype(dtype)?
+        .to_device(device)
+}
+
+fn is_zero(t: &Tensor) -> Result<bool> {
+    Ok(to_f64(&t.to_device(&Device::Cpu)?)?
+        .iter()
+        .all(|&v| v == 0.0))
+}
+
+/// Where the row numbers live: on the CPU, or on the device of the matrix (which is the CPU too,
+/// or a GPU).
+fn locations(device: &Device) -> [&Device; 2] {
+    [&Device::Cpu, device]
+}
+
+/// `gather_dequantize` and `matmul_t_rows` return an error for a row number that is not a row, on
+/// every device, wherever the row numbers live and whatever their dtype.
+fn row_numbers_are_validated(device: &Device) -> Result<()> {
     let mut rng = Rng(54);
-    let q = random_q(&mut rng, 10, 128, 4, 64, DType::F16, &dev)?;
-    let ids = Tensor::from_vec(vec![3u32, 10, u32::MAX, 9, 1000], 5, &dev)?;
-    let got = q.gather_dequantize(&ids)?.to_device(&Device::Cpu)?;
-    let full = q.dequantize(DType::F16)?.to_device(&Device::Cpu)?;
-    let zero = Tensor::zeros(128, DType::F16, &Device::Cpu)?;
-    for (j, row) in [Some(3usize), None, None, Some(9), None]
-        .into_iter()
-        .enumerate()
-    {
-        let want = match row {
-            Some(r) => full.i(r)?,
-            None => zero.clone(),
+    let q = random_q(&mut rng, ID_ROWS, ID_K, 4, 64, DType::F16, device)?;
+    let x = random_tensor(&mut rng, &[3, ID_K], DType::F16, device)?;
+    for location in locations(device) {
+        for (dtype, name, bad) in not_rows() {
+            // Valid numbers around the bad one do not save the call.
+            for values in [vec![bad], vec![3, bad, 9], vec![bad, 0, bad]] {
+                let ids = row_ids(&values, dtype, location)?;
+                let what = format!("{name} {values:?} on {:?}", location.location());
+                assert!(q.gather_dequantize(&ids).is_err(), "{what}: gather");
+                assert!(
+                    q.gather_dequantize_to(&ids, DType::F32).is_err(),
+                    "{what}: gather to f32"
+                );
+                assert!(q.matmul_t_rows(&x, &ids).is_err(), "{what}: rows");
+            }
+        }
+        // The numbers of rows are rows, in every dtype and wherever they live: the same results.
+        let full = q.dequantize(DType::F16)?.to_device(&Device::Cpu)?;
+        let reference = {
+            let ids = row_ids(&[9, 0, 3, 3], DType::U32, &Device::Cpu)?;
+            q.matmul_t_rows(&x, &ids)?.to_device(&Device::Cpu)?
         };
-        assert_bits_eq(&format!("id {j}"), &got.i(j)?, &want)?;
+        for dtype in [DType::U8, DType::U32, DType::I64] {
+            let ids = row_ids(&[9, 0, 3, 3], dtype, location)?;
+            let what = format!("{dtype:?} on {:?}", location.location());
+            let got = q.gather_dequantize(&ids)?.to_device(&Device::Cpu)?;
+            for (j, r) in [9usize, 0, 3, 3].into_iter().enumerate() {
+                assert_bits_eq(&format!("{what}: gather {j}"), &got.i(j)?, &full.i(r)?)?;
+            }
+            assert_bits_eq(
+                &format!("{what}: rows"),
+                &q.matmul_t_rows(&x, &ids)?.to_device(&Device::Cpu)?,
+                &reference,
+            )?;
+        }
     }
-    let x = random_tensor(&mut rng, &[4, 128], DType::F16, &dev)?;
-    let y = q.matmul_t_rows(&x, &ids)?.to_device(&Device::Cpu)?;
-    let full_y = q.matmul_t(&x)?.to_device(&Device::Cpu)?;
-    for (j, row) in [Some(3usize), None, None, Some(9), None]
-        .into_iter()
-        .enumerate()
-    {
-        let got = to_f64(&y.narrow(1, j, 1)?)?;
-        let want = match row {
-            Some(r) => to_f64(&full_y.narrow(1, r, 1)?)?,
-            None => vec![0.0; 4],
-        };
-        assert_eq!(got, want, "column {j}");
-    }
-    // On the CPU they are errors, whatever the device of the weights.
-    let host_ids = Tensor::from_vec(vec![3u32, 10], 2, &Device::Cpu)?;
-    assert!(q.gather_dequantize(&host_ids).is_err());
-    assert!(q.matmul_t_rows(&x, &host_ids).is_err());
     Ok(())
 }
+test_device!(
+    row_numbers_are_validated,
+    row_numbers_are_validated_cpu,
+    row_numbers_are_validated_cuda,
+    row_numbers_are_validated_metal
+);
+
+/// The `_unchecked` calls give rows of zeros for the numbers that are not rows (including the
+/// padding id `u32::MAX` and the I64 numbers that a wrapping conversion to u32 would turn into
+/// rows), the same results as the checked calls for the numbers that are, on every device.
+fn unchecked_row_numbers_select_zero_rows(device: &Device) -> Result<()> {
+    let mut rng = Rng(55);
+    let mut worst = Worst::default();
+    let q = random_q(&mut rng, ID_ROWS, ID_K, 4, 64, DType::F16, device)?;
+    let host = HostQ::from_q(&q)?;
+    let full = q.dequantize(DType::F16)?.to_device(&Device::Cpu)?;
+    let full_f32 = q.dequantize(DType::F32)?.to_device(&Device::Cpu)?;
+    let x = random_tensor(&mut rng, &[4, ID_K], DType::F16, device)?;
+    let x_host = to_f64(&x.to_device(&Device::Cpu)?)?;
+    let x3 = random_tensor(&mut rng, &[2, 3, ID_K], DType::F32, device)?;
+    let x3_host = to_f64(&x3.to_device(&Device::Cpu)?)?;
+    for location in locations(device) {
+        for (dtype, name, bad) in not_rows() {
+            let what = format!("{name} on {:?}", location.location());
+            // Rows 3, 9 and 0 around two bad numbers.
+            let ids = row_ids(&[3, bad, 9, bad, 0], dtype, location)?;
+            let real = [(0usize, 3usize), (2, 9), (4, 0)];
+            let zero = [1usize, 3];
+
+            let got = q
+                .gather_dequantize_unchecked(&ids)?
+                .to_device(&Device::Cpu)?;
+            assert_eq!(
+                (got.dims(), got.dtype()),
+                (&[5, ID_K][..], DType::F16),
+                "{what}"
+            );
+            for (j, r) in real {
+                assert_bits_eq(&format!("{what}: gather {j}"), &got.i(j)?, &full.i(r)?)?;
+            }
+            for j in zero {
+                assert!(is_zero(&got.i(j)?)?, "{what}: gather {j} is not zeros");
+            }
+            let got = q.gather_dequantize_to_unchecked(&ids, DType::F32)?;
+            let got = got.to_device(&Device::Cpu)?;
+            assert_eq!(got.dtype(), DType::F32, "{what}");
+            for (j, r) in real {
+                assert_bits_eq(
+                    &format!("{what}: gather f32 {j}"),
+                    &got.i(j)?,
+                    &full_f32.i(r)?,
+                )?;
+            }
+            for j in zero {
+                assert!(is_zero(&got.i(j)?)?, "{what}: gather f32 {j} is not zeros");
+            }
+
+            // The products with the rows that exist are within the bound, the others are zeros.
+            let sel: Vec<usize> = real.iter().map(|&(_, r)| r).collect();
+            for (xt, xh, m) in [(&x, &x_host, 4usize), (&x3, &x3_host, 6)] {
+                let y = q.matmul_t_rows_unchecked(xt, &ids)?;
+                let mut dims = xt.dims().to_vec();
+                *dims.last_mut().unwrap() = 5;
+                assert_eq!((y.dims(), y.dtype()), (&dims[..], xt.dtype()), "{what}");
+                let y = to_f64(&y.to_device(&Device::Cpu)?)?;
+                let (exact, budget) = host.matmul(xh, m, &sel);
+                let mut ours = Vec::new();
+                for mi in 0..m {
+                    for (j, _) in real {
+                        ours.push(y[mi * 5 + j]);
+                    }
+                    for j in zero {
+                        assert_eq!(y[mi * 5 + j], 0.0, "{what}: rows column {j} of row {mi}");
+                    }
+                }
+                check_close(
+                    &format!("{what}: rows"),
+                    &ours,
+                    &exact,
+                    &budget,
+                    (ID_K, 64),
+                    xt.dtype(),
+                    weight_rounding(device, xt.dtype()),
+                    &mut worst,
+                );
+            }
+        }
+        // Every output dtype and activation dtype has the zeros (the host paths mask the output).
+        let ids = row_ids(&[(1 << 32) + 3, 4, u32::MAX as i64], DType::I64, location)?;
+        for dtype in [DType::F16, DType::BF16, DType::F32] {
+            let got = q.gather_dequantize_to_unchecked(&ids, dtype)?;
+            assert_eq!(got.dtype(), dtype);
+            assert!(
+                is_zero(&got.i(0)?)? && is_zero(&got.i(2)?)?,
+                "gather {dtype:?}"
+            );
+            assert!(
+                !is_zero(&got.i(1)?)?,
+                "gather {dtype:?}: row 4 is not zeros"
+            );
+            let xd = x.to_dtype(dtype)?;
+            let y = q.matmul_t_rows_unchecked(&xd, &ids)?;
+            assert_eq!(y.dtype(), dtype);
+            assert!(is_zero(&y.narrow(1, 0, 1)?)? && is_zero(&y.narrow(1, 2, 1)?)?);
+            assert!(
+                !is_zero(&y.narrow(1, 1, 1)?)?,
+                "rows {dtype:?}: row 4 is not zeros"
+            );
+        }
+        // Numbers that are all rows: the same bits as the checked calls, in every dtype.
+        for dtype in [DType::U8, DType::U32, DType::I64] {
+            let ids = row_ids(&[9, 0, 3, 3, 5], dtype, location)?;
+            let what = format!("{dtype:?} on {:?}", location.location());
+            assert_bits_eq(
+                &format!("{what}: gather"),
+                &q.gather_dequantize_unchecked(&ids)?
+                    .to_device(&Device::Cpu)?,
+                &q.gather_dequantize(&ids)?.to_device(&Device::Cpu)?,
+            )?;
+            assert_bits_eq(
+                &format!("{what}: rows"),
+                &q.matmul_t_rows_unchecked(&x, &ids)?
+                    .to_device(&Device::Cpu)?,
+                &q.matmul_t_rows(&x, &ids)?.to_device(&Device::Cpu)?,
+            )?;
+        }
+        // Scalars and several dimensions of row numbers: the shape of the result follows.
+        let scalar = Tensor::new(ID_ROWS as u32, location)?;
+        let got = q.gather_dequantize_unchecked(&scalar)?;
+        assert_eq!(got.dims(), &[ID_K]);
+        assert!(is_zero(&got)?, "scalar");
+        let wrapping = (1i64 << 32) + 2;
+        let ids =
+            row_ids(&[2, wrapping, wrapping + 5, 7], DType::I64, location)?.reshape((2, 2))?;
+        let got = q
+            .gather_dequantize_unchecked(&ids)?
+            .to_device(&Device::Cpu)?;
+        assert_eq!(got.dims(), &[2, 2, ID_K]);
+        assert_bits_eq("2-d ids [0, 0]", &got.i((0, 0))?, &full.i(2)?)?;
+        assert_bits_eq("2-d ids [1, 1]", &got.i((1, 1))?, &full.i(7)?)?;
+        assert!(
+            is_zero(&got.i((0, 1))?)? && is_zero(&got.i((1, 0))?)?,
+            "2-d ids"
+        );
+        // Every row is not a row: nothing but zeros.
+        let all_bad = row_ids(&[wrapping, -1, 10], DType::I64, location)?;
+        assert!(is_zero(&q.matmul_t_rows_unchecked(&x, &all_bad)?)?);
+        assert!(is_zero(&q.gather_dequantize_unchecked(&all_bad)?)?);
+        // Other problems of the row numbers are still errors.
+        let floats = Tensor::new(&[1f32], location)?;
+        assert!(q.gather_dequantize_unchecked(&floats).is_err(), "float ids");
+        assert!(q.matmul_t_rows_unchecked(&x, &floats).is_err(), "float ids");
+        assert!(q
+            .gather_dequantize_to_unchecked(&row_ids(&[1], DType::U32, location)?, DType::U32)
+            .is_err());
+        // Empty row numbers: an empty result.
+        let none = Tensor::zeros(0, DType::U32, location)?;
+        assert_eq!(q.matmul_t_rows_unchecked(&x, &none)?.dims(), &[4, 0]);
+        assert_eq!(q.gather_dequantize_unchecked(&none)?.dims(), &[0, ID_K]);
+    }
+    Ok(())
+}
+test_device!(
+    unchecked_row_numbers_select_zero_rows,
+    unchecked_row_numbers_select_zero_rows_cpu,
+    unchecked_row_numbers_select_zero_rows_cuda,
+    unchecked_row_numbers_select_zero_rows_metal
+);
+
+/// Row numbers that are the result of work on the device (the argmax of scores, arithmetic on
+/// them) are used by the `_unchecked` calls in order, without reading them: the lookups follow the
+/// kernels that compute the numbers.
+fn unchecked_row_numbers_computed_on_the_device(device: &Device) -> Result<()> {
+    let mut rng = Rng(57);
+    let q = random_q(&mut rng, ID_ROWS, ID_K, 4, 64, DType::F16, device)?;
+    let x = random_tensor(&mut rng, &[2, ID_K], DType::F16, device)?;
+    let full = q.dequantize(DType::F16)?.to_device(&Device::Cpu)?;
+    let picks = [7usize, 2, 9, 0, 3];
+    let mut scores = vec![0f32; picks.len() * ID_ROWS];
+    for (r, &p) in picks.iter().enumerate() {
+        scores[r * ID_ROWS + p] = 1.0;
+    }
+    let scores = Tensor::from_vec(scores, (picks.len(), ID_ROWS), device)?;
+    // U32 numbers straight from the argmax.
+    let ids = scores.argmax(1)?;
+    assert_eq!(ids.dtype(), DType::U32);
+    let got = q
+        .gather_dequantize_unchecked(&ids)?
+        .to_device(&Device::Cpu)?;
+    for (j, &r) in picks.iter().enumerate() {
+        assert_bits_eq(&format!("argmax {j}"), &got.i(j)?, &full.i(r)?)?;
+    }
+    // I64 numbers computed from them: the same rows, then the rows plus 2^32 which are no rows.
+    let ids64 = ids.to_dtype(DType::I64)?;
+    let got = q
+        .gather_dequantize_unchecked(&ids64)?
+        .to_device(&Device::Cpu)?;
+    let huge = Tensor::full(1i64 << 32, picks.len(), device)?;
+    let shifted = ids64.add(&huge)?;
+    let gone = q.gather_dequantize_unchecked(&shifted)?;
+    let negated = ids64.sub(&huge)?;
+    let gone_negative = q.gather_dequantize_unchecked(&negated)?;
+    for (j, &r) in picks.iter().enumerate() {
+        assert_bits_eq(&format!("i64 {j}"), &got.i(j)?, &full.i(r)?)?;
+        assert!(is_zero(&gone.i(j)?)?, "{r} + 2^32 is no row");
+        assert!(is_zero(&gone_negative.i(j)?)?, "{r} - 2^32 is no row");
+    }
+    // The numbers of a head: the candidate rows are the argmax of the last step and a pad.
+    let cands = Tensor::cat(
+        &[&ids.narrow(0, 0, 3)?, &Tensor::new(&[u32::MAX], device)?],
+        0,
+    )?;
+    let y = q.matmul_t_rows_unchecked(&x, &cands)?;
+    assert_eq!(y.dims(), &[2, 4]);
+    assert!(
+        is_zero(&y.narrow(1, 3, 1)?)?,
+        "the padding id is a column of zeros"
+    );
+    assert!(!is_zero(&y.narrow(1, 0, 3)?)?);
+    Ok(())
+}
+test_device!(
+    unchecked_row_numbers_computed_on_the_device,
+    unchecked_row_numbers_computed_on_the_device_cpu,
+    unchecked_row_numbers_computed_on_the_device_cuda,
+    unchecked_row_numbers_computed_on_the_device_metal
+);
+
+/// Row numbers that are views (transposed, narrowed, starting in the middle of their buffer, with
+/// numbers that are not rows in them) give the same results as contiguous ones, in both modes.
+fn row_numbers_may_be_views(device: &Device) -> Result<()> {
+    let mut rng = Rng(56);
+    let q = random_q(&mut rng, ID_ROWS, ID_K, 4, 64, DType::F16, device)?;
+    let x = random_tensor(&mut rng, &[3, ID_K], DType::F16, device)?;
+    for location in locations(device) {
+        for dtype in [DType::U8, DType::U32, DType::I64] {
+            let ids = row_ids(&[7, 1, 4, 2, 9, 0, 3, 3, 5, 8, 6, 1], dtype, location)?;
+            let ids = ids.reshape((3, 4))?;
+            let views = [
+                ids.t()?,
+                ids.narrow(1, 1, 2)?,
+                ids.narrow(0, 1, 2)?,
+                ids.flatten_all()?.narrow(0, 5, 4)?,
+            ];
+            for (v, view) in views.iter().enumerate() {
+                let what = format!("{dtype:?} on {:?}: view {v}", location.location());
+                let plain = view.force_contiguous()?;
+                assert_eq!(plain.layout().start_offset(), 0, "{what}");
+                let want = q.gather_dequantize(&plain)?.to_device(&Device::Cpu)?;
+                let want_rows = q.matmul_t_rows(&x, &plain)?.to_device(&Device::Cpu)?;
+                for (name, got, got_rows) in [
+                    (
+                        "checked",
+                        q.gather_dequantize(view)?,
+                        q.matmul_t_rows(&x, view)?,
+                    ),
+                    (
+                        "unchecked",
+                        q.gather_dequantize_unchecked(view)?,
+                        q.matmul_t_rows_unchecked(&x, view)?,
+                    ),
+                ] {
+                    assert_bits_eq(
+                        &format!("{what}: {name} gather"),
+                        &got.to_device(&Device::Cpu)?,
+                        &want,
+                    )?;
+                    assert_bits_eq(
+                        &format!("{what}: {name} rows"),
+                        &got_rows.to_device(&Device::Cpu)?,
+                        &want_rows,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+test_device!(
+    row_numbers_may_be_views,
+    row_numbers_may_be_views_cpu,
+    row_numbers_may_be_views_cuda,
+    row_numbers_may_be_views_metal
+);

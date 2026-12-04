@@ -5,12 +5,14 @@
 //! must be F16, BF16 or F32 like on the other devices; accumulation is done in f32 and the result
 //! has the dtype of the activations (the scales and biases may have another float dtype).
 //!
-//! Row numbers (`gather_dequantize`, `matmul_t_rows`) that live on the device are not checked on
-//! the host, that would force a synchronization with the GPU: a row number that is not smaller
-//! than the number of rows (such as `u32::MAX`, a conventional padding id) gives a row of zeros.
-//! Row numbers that live on the CPU are validated before they are uploaded.
+//! Row numbers (`gather_dequantize`, `matmul_t_rows`) are checked on the host like on the other
+//! devices (a number that is not a row is an error), which for numbers that live on the device
+//! means to read them back and wait for the GPU. The `_unchecked` calls do not look at the values
+//! of numbers that live on the device: a number that is not a row (negative, or not smaller than
+//! the number of rows, such as `u32::MAX`, a conventional padding id) gives a row of zeros. Row
+//! numbers that live on the CPU never wait, they are validated (or mapped) and uploaded.
 
-use super::{parse_indices, AffineQTensor};
+use super::{lenient_indices, parse_indices, AffineQTensor, OutOfRange};
 use candle::backend::BackendStorage;
 use candle::{
     bail, CustomOp1, CustomOp2, DType, Layout, MetalStorage, Result, Shape, Storage, Tensor,
@@ -318,27 +320,61 @@ impl CustomOp1 for GatherOp<'_> {
     }
 }
 
-/// Row numbers as a contiguous `U32` tensor on the device of the weights. Numbers on the CPU are
-/// validated and uploaded; numbers on the device are used as they are.
-fn device_indices(q: &AffineQTensor, ids: &Tensor) -> Result<Tensor> {
-    let flat = if ids.device().is_cpu() {
-        let idx = parse_indices(ids, q.n)?;
-        let ids: Vec<u32> = idx.into_iter().map(|i| i as u32).collect();
-        let len = ids.len();
-        Tensor::from_vec(ids, len, q.device())?
-    } else {
-        if !ids.device().same_device(q.device()) {
-            bail!("affine quantization: row numbers and weights must be on the same device")
+/// The row number of the padding id: a number that is no row (a row of zeros for the kernels).
+const NO_ROW: u32 = u32::MAX;
+
+/// Row numbers as a contiguous `U32` tensor on the device of the weights, where the kernels read
+/// them. A number that is not a row of the matrix is an error (`OutOfRange::Error`), or becomes
+/// [`NO_ROW`], which selects a row of zeros (`OutOfRange::Zeros`).
+///
+/// Errors are found on the host: numbers that live on the device are read back (waiting for the
+/// GPU) and uploaded again. Numbers on the host are uploaded after the check or the mapping, and
+/// numbers that live on the device are not read for `OutOfRange::Zeros`: they are converted to
+/// `u32` there, without wrapping (`I64` numbers outside `0..2^32` become [`NO_ROW`]).
+fn device_indices(q: &AffineQTensor, ids: &Tensor, out_of_range: OutOfRange) -> Result<Tensor> {
+    let upload = |numbers: Vec<u32>| {
+        let len = numbers.len();
+        Tensor::from_vec(numbers, len, q.device())
+    };
+    let row_number = |i: usize| {
+        u32::try_from(i).map_err(|_| {
+            candle::Error::msg(format!(
+                "affine quantization: row index {i} does not fit in 32 bits"
+            ))
+        })
+    };
+    let ids = match out_of_range {
+        OutOfRange::Error => {
+            let rows = parse_indices(ids, q.n)?;
+            upload(rows.into_iter().map(row_number).collect::<Result<_>>()?)?
         }
-        match ids.dtype() {
-            DType::U32 | DType::U8 | DType::I64 => {}
-            other => {
-                bail!("affine quantization: row indices must be U8, U32 or I64, got {other:?}")
+        OutOfRange::Zeros if ids.device().is_cpu() => {
+            let rows = lenient_indices(ids, q.n)?;
+            upload(
+                rows.into_iter()
+                    .map(|row| row.map_or(Ok(NO_ROW), row_number))
+                    .collect::<Result<_>>()?,
+            )?
+        }
+        OutOfRange::Zeros => {
+            if !ids.device().same_device(q.device()) {
+                bail!("affine quantization: row numbers and weights must be on the same device")
+            }
+            let flat = ids.flatten_all()?;
+            match flat.dtype() {
+                DType::U32 => flat,
+                DType::U8 => flat.to_dtype(DType::U32)?,
+                // Converting `I64` to `u32` wraps (2^32 + 3 would be row 3). Clamping to
+                // `-1..=u32::MAX` first maps every number outside `0..2^32` to `NO_ROW` (-1 wraps
+                // to `u32::MAX`) and leaves the others alone.
+                DType::I64 => flat.clamp(-1i64, i64::from(NO_ROW))?.to_dtype(DType::U32)?,
+                other => {
+                    bail!("affine quantization: row indices must be U8, U32 or I64, got {other:?}")
+                }
             }
         }
-        ids.flatten_all()?.to_dtype(DType::U32)?
     };
-    flat.contiguous()
+    ids.contiguous()
 }
 
 /// [`AffineQTensor::dequantize`] on Metal.
@@ -359,10 +395,11 @@ pub(super) fn matmul_t_rows(
     x: &Tensor,
     rows: &Tensor,
     out_dims: Vec<usize>,
+    out_of_range: OutOfRange,
 ) -> Result<Tensor> {
     let m = x.elem_count() / q.k;
     let x = activations(x, m, q.k)?;
-    let rows = device_indices(q, rows)?;
+    let rows = device_indices(q, rows, out_of_range)?;
     x.apply_op2_no_bwd(&rows, &MatmulRowsOp(q))?
         .reshape(out_dims)
 }
@@ -373,7 +410,8 @@ pub(super) fn gather_dequantize(
     ids: &Tensor,
     dtype: DType,
     out_dims: Vec<usize>,
+    out_of_range: OutOfRange,
 ) -> Result<Tensor> {
-    let ids = device_indices(q, ids)?;
+    let ids = device_indices(q, ids, out_of_range)?;
     ids.apply_op1_no_bwd(&GatherOp(q, dtype))?.reshape(out_dims)
 }
