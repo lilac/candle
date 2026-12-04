@@ -104,12 +104,14 @@
 //!
 //! # Devices and kernels
 //!
-//! CPU tensors use dedicated multi-threaded kernels (rayon) that decode the packed weights one
+//! CPU tensors use dedicated multi-threaded kernels that decode the packed weights one
 //! quantization group at a time and never materialize the dequantized matrix: portable Rust
 //! everywhere, NEON on aarch64 and AVX2 + FMA on x86_64 (selected at run time). Setting the
 //! environment variable `CANDLE_AFFINE_PORTABLE=1` forces the portable kernel, and
 //! `CANDLE_AFFINE_ASSUME_AVX2=1` assumes AVX2 and FMA on x86_64 without asking the CPU (Rosetta 2
-//! executes AVX2 code but does not report it).
+//! executes AVX2 code but does not report it). The threads are those of the barrier pool of
+//! candle-core (`CANDLE_NUM_THREADS`, `RAYON_NUM_THREADS`): a product of a model step takes
+//! microseconds, a fork/join through rayon pays more than that to wake its sleeping workers.
 //!
 //! Metal tensors (feature `metal`) use dedicated GPU kernels (`candle_metal_kernels`) for every
 //! operation: matrix-vector kernels for one activation row and for a few (the weights are read once
@@ -176,7 +178,6 @@ use candle::{bail, DType, Device, Result, Tensor};
 use cpu::{cpu_slice, CpuQ, FloatSlice};
 use format::{check_float_dtype, check_params, dispatch_float, FloatElem};
 use half::{bf16, f16};
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -311,31 +312,73 @@ impl HostRows {
     }
 }
 
-/// Converts the (contiguous, CPU) activations to f32, borrowing when they already are.
-fn x_as_f32<'a>(
+/// Reusable buffers of the activations of a CPU product: they are the size of the activations
+/// (a few rows) in a model step, so a fresh allocation per call would cost more than it saves.
+#[derive(Default)]
+struct Scratch {
+    x: Vec<f32>,
+    sumx: Vec<f32>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::default());
+}
+
+/// Largest scratch kept between calls (the activations of a long prefill are not).
+const KEEP_SCRATCH: usize = 1 << 22;
+
+/// Runs `f` with the thread's scratch buffers sized for `x_len` and `sumx_len` values.
+fn with_scratch<R>(
+    x_len: usize,
+    sumx_len: usize,
+    f: impl FnOnce(&mut [f32], &mut [f32]) -> R,
+) -> R {
+    SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut s) => {
+            let Scratch { x, sumx } = &mut *s;
+            // Every value is written before it is read: no need to clear the buffers.
+            x.resize(x_len, 0.0);
+            sumx.resize(sumx_len, 0.0);
+            let r = f(x, sumx);
+            if x.capacity() > KEEP_SCRATCH {
+                *x = Vec::new();
+            }
+            r
+        }
+        // Re-entered (cannot happen from the kernels, which do not call back): own buffers.
+        Err(_) => f(&mut vec![0.0; x_len], &mut vec![0.0; sumx_len]),
+    })
+}
+
+/// Converts the (contiguous, CPU) activations to f32 into `dst`.
+fn x_to_f32(
     dtype: DType,
-    storage: &'a candle::Storage,
+    storage: &candle::Storage,
     layout: &candle::Layout,
-) -> Result<Cow<'a, [f32]>> {
-    fn convert<E: FloatElem>(src: &[E]) -> Vec<f32> {
-        use rayon::prelude::*;
-        let mut out = vec![0f32; src.len()];
+    dst: &mut [f32],
+) -> Result<()> {
+    fn convert<E: FloatElem>(src: &[E], dst: &mut [f32]) {
         const CHUNK: usize = 1 << 14;
         if src.len() < 4 * CHUNK {
-            E::slice_to_f32(src, &mut out);
+            E::slice_to_f32(src, dst);
         } else {
-            out.par_chunks_mut(CHUNK)
-                .zip(src.par_chunks(CHUNK))
-                .for_each(|(dst, src)| E::slice_to_f32(src, dst));
+            let out = crate::par::SharedMut::new(dst);
+            let chunks = src.len().div_ceil(CHUNK);
+            crate::par::parallel_for(chunks, |c| {
+                let (lo, hi) = (c * CHUNK, ((c + 1) * CHUNK).min(src.len()));
+                // SAFETY: chunk `c` writes only `lo..hi`.
+                let d = unsafe { std::slice::from_raw_parts_mut(out.ptr().add(lo), hi - lo) };
+                E::slice_to_f32(&src[lo..hi], d);
+            });
         }
-        out
     }
-    Ok(match dtype {
-        DType::F32 => Cow::Borrowed(cpu_slice::<f32>(storage, layout)?),
-        DType::F16 => Cow::Owned(convert(cpu_slice::<f16>(storage, layout)?)),
-        DType::BF16 => Cow::Owned(convert(cpu_slice::<bf16>(storage, layout)?)),
+    match dtype {
+        DType::F32 => dst.copy_from_slice(cpu_slice::<f32>(storage, layout)?),
+        DType::F16 => convert(cpu_slice::<f16>(storage, layout)?, dst),
+        DType::BF16 => convert(cpu_slice::<bf16>(storage, layout)?, dst),
         other => bail!("affine quantization: activations must be F16, BF16 or F32, got {other:?}"),
-    })
+    }
+    Ok(())
 }
 
 impl AffineQTensor {
@@ -600,20 +643,27 @@ impl AffineQTensor {
         let cols = rows.map_or(self.n, |r| r.len());
         let x = x.contiguous()?;
         let (xs, xl) = x.storage_and_layout();
-        let xf = x_as_f32(x.dtype(), &xs, xl)?;
-        let sumx = qmm::group_sums(&xf, m, k, self.group_size);
-        self.with_cpu(|q| {
-            let p = qmm::Problem {
-                q,
-                x: &xf,
-                sumx: &sumx,
-                m,
-                rows,
-            };
-            dispatch_float!(x.dtype(), O => {
-                let mut out = vec![O::from_f32(0.0); m * cols];
-                qmm::qmm::<O>(&p, &mut out)?;
-                Tensor::from_vec(out, out_dims, &Device::Cpu)
+        let groups = k / self.group_size;
+        with_scratch(m * k, m * groups, |xf, sumx| {
+            x_to_f32(x.dtype(), &xs, xl, xf)?;
+            qmm::group_sums_into(xf, m, k, self.group_size, sumx);
+            self.with_cpu(|q| {
+                let p = qmm::Problem {
+                    q,
+                    x: xf,
+                    sumx,
+                    m,
+                    rows,
+                };
+                dispatch_float!(x.dtype(), O => {
+                    let mut out: Vec<O> = Vec::with_capacity(m * cols);
+                    // SAFETY: the product writes every one of the `m * cols` elements.
+                    unsafe {
+                        qmm::qmm_raw(qmm::Kernel::best(), &p, out.as_mut_ptr())?;
+                        out.set_len(m * cols);
+                    }
+                    Tensor::from_vec(out, out_dims, &Device::Cpu)
+                })
             })
         })
     }

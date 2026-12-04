@@ -15,8 +15,8 @@
 
 use super::cpu::CpuQ;
 use super::format::{dispatch_bits, unpack32, FloatElem, CHUNK};
+use crate::par::{parallel_for, parallel_ranges, threads, SharedMut};
 use candle::Result;
-use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// The implementation of the inner loops.
@@ -161,41 +161,53 @@ fn row_kernel<const BITS: usize>(
     }
 }
 
-/// A rectangular block of the output: columns `j0..j0 + rows[i].len()` of the output rows
-/// `m0 + i`. Each entry of `rows` is the disjoint slice of one output row.
-struct Tile<'a, O> {
-    j0: usize,
-    m0: usize,
-    rows: Vec<&'a mut [O]>,
-}
+/// The most groups of a weight row whose scales and biases are converted on the stack (`k` up to
+/// 8192 with groups of 32); a longer row converts into a heap buffer.
+const STACK_GROUPS: usize = 256;
 
-fn run_tile<const BITS: usize, O: FloatElem>(p: &Problem, tile: Tile<O>, kernel: Kernel) {
-    let Tile { j0, m0, mut rows } = tile;
+/// Computes the columns `j0..j1` of the output (`r` columns per row, `m` rows) written through
+/// `out`: for every weight row of the columns, its products with all the activation rows.
+///
+/// # Safety
+/// `out` must be valid for writes of `p.m * r` elements, and no other thread may write the
+/// columns `j0..j1` of any row while this runs.
+unsafe fn run_columns<const BITS: usize, O: FloatElem>(
+    p: &Problem,
+    (j0, j1): (usize, usize),
+    r: usize,
+    out: *mut O,
+    kernel: Kernel,
+) {
     let q = p.q;
     let (rw, gpr) = (q.row_words(), q.row_groups());
-    let ncols = rows[0].len();
-    let mut sc = vec![0f32; gpr];
-    let mut bi = vec![0f32; gpr];
-    for jj in 0..ncols {
-        let r = p.rows.map_or(j0 + jj, |ids| ids[j0 + jj]);
-        q.scales.load_f32(r * gpr, &mut sc);
-        q.biases.load_f32(r * gpr, &mut bi);
-        let words = &q.words[r * rw..(r + 1) * rw];
+    let mut sc_stack = [0f32; STACK_GROUPS];
+    let mut bi_stack = [0f32; STACK_GROUPS];
+    let mut heap = Vec::new();
+    let (sc, bi): (&mut [f32], &mut [f32]) = if gpr <= STACK_GROUPS {
+        (&mut sc_stack[..gpr], &mut bi_stack[..gpr])
+    } else {
+        heap.resize(2 * gpr, 0f32);
+        heap.split_at_mut(gpr)
+    };
+    for jj in j0..j1 {
+        let row = p.rows.map_or(jj, |ids| ids[jj]);
+        q.scales.load_f32(row * gpr, sc);
+        q.biases.load_f32(row * gpr, bi);
+        let words = &q.words[row * rw..(row + 1) * rw];
         let mut done = 0;
-        while done < rows.len() {
+        while done < p.m {
             let mut y = [0f32; MB];
             let mcnt = match kernel {
                 Kernel::Portable => {
-                    let mcnt = MB.min(rows.len() - done);
-                    row_kernel::<BITS>(words, &sc, &bi, q.group_size, p, m0 + done, mcnt, &mut y);
+                    let mcnt = MB.min(p.m - done);
+                    row_kernel::<BITS>(words, sc, bi, q.group_size, p, done, mcnt, &mut y);
                     mcnt
                 }
-                Kernel::Simd => {
-                    simd_block::<BITS>(words, &sc, &bi, p, m0 + done, rows.len() - done, &mut y)
-                }
+                Kernel::Simd => simd_block::<BITS>(words, sc, bi, p, done, p.m - done, &mut y),
             };
-            for i in 0..mcnt {
-                rows[done + i][jj] = O::from_f32(y[i]);
+            for (i, &v) in y[..mcnt].iter().enumerate() {
+                // SAFETY: row `done + i < m`, column `jj < r`; see the contract above.
+                unsafe { out.add((done + i) * r + jj).write(O::from_f32(v)) };
             }
             done += mcnt;
         }
@@ -272,60 +284,45 @@ fn simd_block<const BITS: usize>(
     unreachable!("the SIMD kernel is only selected where one exists")
 }
 
-/// Splits the `[m, r]` output into disjoint tiles of `nb` columns by `mt` rows.
-fn split_tiles<O>(out: &mut [O], m: usize, r: usize, nb: usize, mt: usize) -> Vec<Tile<'_, O>> {
-    let mut rest: Vec<&mut [O]> = out.chunks_mut(r).collect();
-    debug_assert_eq!(rest.len(), m);
-    let mut tiles = Vec::new();
-    let mut j0 = 0;
-    while j0 < r {
-        let len = nb.min(r - j0);
-        let mut heads: Vec<&mut [O]> = Vec::with_capacity(m);
-        for row in rest.iter_mut() {
-            let (head, tail) = std::mem::take(row).split_at_mut(len);
-            heads.push(head);
-            *row = tail;
-        }
-        let mut m0 = 0;
-        while !heads.is_empty() {
-            let take = mt.min(heads.len());
-            let remaining = heads.split_off(take);
-            tiles.push(Tile {
-                j0,
-                m0,
-                rows: heads,
-            });
-            heads = remaining;
-            m0 += take;
-        }
-        j0 += len;
+/// Time one thread needs per multiply-accumulate and per byte of packed weights, in nanoseconds
+/// (about 25 GMAC/s and 10 GB/s per thread on a recent core).
+const NS_PER_MAC: f64 = 0.04;
+const NS_PER_BYTE: f64 = 0.1;
+/// The least time of work worth a thread: the start and the end of a job on the pool cost a few
+/// microseconds.
+const MIN_THREAD_NS: f64 = 6_000.0;
+
+/// Whether the product of `[m, r]` outputs with `k` inputs of `bits` bits is worth the pool (all
+/// its threads join in): every thread must get at least [`MIN_THREAD_NS`] of work.
+fn worth_the_pool(r: usize, m: usize, k: usize, bits: usize) -> bool {
+    let t = threads();
+    if t <= 1 {
+        return false;
     }
-    tiles
+    let macs = (r * m * k) as f64;
+    let bytes = (r * k * bits / 8) as f64;
+    let one_thread_ns = (macs * NS_PER_MAC).max(bytes * NS_PER_BYTE);
+    one_thread_ns >= MIN_THREAD_NS * t as f64
 }
 
-/// Chooses the tile shape `(columns, rows)` for an `[m, r]` output.
-fn plan(r: usize, m: usize, k: usize) -> (usize, usize) {
-    let threads = rayon::current_num_threads();
-    if threads <= 1 || r * m * k < SERIAL_WORK {
-        return (r, m);
-    }
-    let nb = r.div_ceil(threads * 4).clamp(4, 256).min(r);
-    let jblocks = r.div_ceil(nb);
-    let mut mt = m;
-    if jblocks < threads * 2 && m > MB {
-        let want = (threads * 4).div_ceil(jblocks);
-        mt = (m.div_ceil(want)).next_multiple_of(MB).min(m);
-    }
-    (nb, mt)
-}
-
-/// Computes `out[m, r] = x * W[rows]^T`, converting the f32 results to `O`.
-pub(crate) fn qmm<O: FloatElem>(p: &Problem, out: &mut [O]) -> Result<()> {
-    qmm_with(Kernel::best(), p, out)
-}
-
-/// [`qmm`] with an explicit choice of the inner kernel.
+/// Computes `out[m, r] = x * W[rows]^T` with the chosen inner kernel, converting the f32 results to `O`.
+#[cfg(test)]
 pub(crate) fn qmm_with<O: FloatElem>(kernel: Kernel, p: &Problem, out: &mut [O]) -> Result<()> {
+    let r = p.rows.map_or(p.q.n, |rows| rows.len());
+    if p.m == 0 || r == 0 {
+        return Ok(());
+    }
+    assert_eq!(out.len(), p.m * r);
+    // SAFETY: `out` is a valid buffer of `m * r` elements.
+    unsafe { qmm_raw(kernel, p, out.as_mut_ptr()) }
+}
+
+/// Like [`qmm_with`] on a raw output.
+///
+/// # Safety
+/// `out` must be valid for writes of `m * r` elements (they need not be initialized; every one is
+/// written).
+pub(crate) unsafe fn qmm_raw<O: FloatElem>(kernel: Kernel, p: &Problem, out: *mut O) -> Result<()> {
     // Never run SIMD code the CPU cannot execute, whatever the caller asks for.
     let kernel = if kernel == Kernel::Simd && !Kernel::simd_available() {
         Kernel::Portable
@@ -333,30 +330,27 @@ pub(crate) fn qmm_with<O: FloatElem>(kernel: Kernel, p: &Problem, out: &mut [O])
         kernel
     };
     let r = p.rows.map_or(p.q.n, |rows| rows.len());
-    if p.m == 0 || r == 0 {
-        return Ok(());
-    }
-    debug_assert_eq!(out.len(), p.m * r);
-    let (nb, mt) = plan(r, p.m, p.q.k);
-    let tiles = split_tiles(out, p.m, r, nb, mt);
+    let pooled = worth_the_pool(r, p.m, p.q.k, p.q.bits);
+    let out = SharedMut::from_ptr(out);
     dispatch_bits!(p.q.bits, B => {
-        if tiles.len() == 1 {
-            for tile in tiles {
-                run_tile::<B, O>(p, tile, kernel);
-            }
+        if pooled {
+            parallel_ranges(r, |cols| {
+                // SAFETY: a range writes only its columns of every row, ranges are disjoint.
+                unsafe { run_columns::<B, O>(p, (cols.start, cols.end), r, out.ptr(), kernel) };
+            });
         } else {
-            tiles
-                .into_par_iter()
-                .for_each(|tile| run_tile::<B, O>(p, tile, kernel));
+            // SAFETY: the one range writes the columns of every row, nobody else writes.
+            unsafe { run_columns::<B, O>(p, (0, r), r, out.ptr(), kernel) };
         }
     });
     Ok(())
 }
 
-/// Per-group sums of `x` (`[m, k]`) as used by the factored dot product.
-pub(crate) fn group_sums(x: &[f32], m: usize, k: usize, group_size: usize) -> Vec<f32> {
+/// Per-group sums of `x` (`[m, k]`) as used by the factored dot product, into `sums`
+/// (`[m, k / group_size]`).
+pub(crate) fn group_sums_into(x: &[f32], m: usize, k: usize, group_size: usize, sums: &mut [f32]) {
     let groups = k / group_size;
-    let mut sums = vec![0f32; m * groups];
+    debug_assert!(x.len() >= m * k && sums.len() >= m * groups);
     let work = |row: &[f32], dst: &mut [f32]| {
         for (g, d) in dst.iter_mut().enumerate() {
             let mut lanes = [0f32; LANES];
@@ -369,15 +363,25 @@ pub(crate) fn group_sums(x: &[f32], m: usize, k: usize, group_size: usize) -> Ve
             *d = hsum(&lanes);
         }
     };
-    if m * k < SERIAL_WORK {
-        for (row, dst) in x.chunks(k).zip(sums.chunks_mut(groups)) {
+    if m * k < SERIAL_WORK || threads() <= 1 {
+        for (row, dst) in x.chunks(k).zip(sums.chunks_mut(groups)).take(m) {
             work(row, dst);
         }
     } else {
-        x.par_chunks(k)
-            .zip(sums.par_chunks_mut(groups))
-            .for_each(|(row, dst)| work(row, dst));
+        let dst = SharedMut::new(sums);
+        parallel_for(m, |i| {
+            // SAFETY: row `i` writes only its own `groups` sums.
+            let d = unsafe { std::slice::from_raw_parts_mut(dst.ptr().add(i * groups), groups) };
+            work(&x[i * k..(i + 1) * k], d);
+        });
     }
+}
+
+/// Per-group sums of `x` (`[m, k]`) as used by the factored dot product.
+#[cfg(test)]
+pub(crate) fn group_sums(x: &[f32], m: usize, k: usize, group_size: usize) -> Vec<f32> {
+    let mut sums = vec![0f32; m * (k / group_size)];
+    group_sums_into(x, m, k, group_size, &mut sums);
     sums
 }
 
