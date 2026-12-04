@@ -1,4 +1,6 @@
-use super::{BlitCommandEncoder, ComputeCommandEncoder, Device, Fence, PrevCeOutputs};
+use super::{
+    BlitCommandEncoder, ComputeCommandEncoder, Device, EncoderState, Fence, PrevCeOutputs,
+};
 use block2::RcBlock;
 use objc2::{
     rc::{autoreleasepool, Retained},
@@ -25,12 +27,29 @@ impl CommandBuffer {
 
     /// Create a compute command encoder with the provided per-encoder fence and global output map.
     pub fn compute_command_encoder(&self, fence: &Arc<Fence>) -> ComputeCommandEncoder {
+        self.compute_command_encoder_with_state(fence, EncoderState::new())
+    }
+
+    /// [`CommandBuffer::compute_command_encoder`] with the (reset) hazard tracking state of an
+    /// encoder that has ended, so that its tables are reused.
+    pub(crate) fn compute_command_encoder_with_state(
+        &self,
+        fence: &Arc<Fence>,
+        state: EncoderState,
+    ) -> ComputeCommandEncoder {
         // The encoder is returned autoreleased; callers (e.g. a plain Rust thread) usually have no
         // pool that is ever drained, so scope one here: the `Retained` we keep outlives it.
         autoreleasepool(|_| {
             self.as_ref()
                 .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
-                .map(|raw| ComputeCommandEncoder::new(raw, self.raw.clone(), Arc::clone(fence)))
+                .map(|raw| {
+                    ComputeCommandEncoder::with_state(
+                        raw,
+                        self.raw.clone(),
+                        Arc::clone(fence),
+                        state,
+                    )
+                })
                 .unwrap()
         })
     }

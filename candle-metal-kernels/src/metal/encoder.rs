@@ -50,11 +50,22 @@ impl ComputeCommandEncoder {
         command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         fence: Arc<Fence>,
     ) -> ComputeCommandEncoder {
+        Self::with_state(raw, command_buffer, fence, EncoderState::new())
+    }
+
+    /// Like [`ComputeCommandEncoder::new`] with the (reset) hazard tracking state of an encoder
+    /// that has ended, so that its tables are reused.
+    pub(crate) fn with_state(
+        raw: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+        command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        fence: Arc<Fence>,
+        state: EncoderState,
+    ) -> ComputeCommandEncoder {
         ComputeCommandEncoder {
             raw,
             command_buffer,
             fence,
-            state: RefCell::new(EncoderState::new()),
+            state: RefCell::new(state),
         }
     }
 

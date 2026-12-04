@@ -1,7 +1,7 @@
 use super::hazard::FastBuildHasher;
 use crate::metal::{
     BlitCommandEncoder, Buffer, CommandBuffer, ComputeCommandEncoder, ComputePipeline, Device,
-    Fence, PrevCeOutputs, ResidencySet,
+    EncoderState, Fence, PrevCeOutputs, ResidencySet,
 };
 use crate::MetalKernelError;
 use block2::RcBlock;
@@ -163,6 +163,9 @@ struct EntryState {
     current: CommandBuffer,
     in_flight: Vec<InFlight>,
     current_encoder: Option<ComputeCommandEncoder>,
+    /// The hazard tracking state of the last compute encoder that ended, reset: the next encoder
+    /// reuses its tables instead of allocating new ones.
+    spare_state: Option<EncoderState>,
 }
 
 impl EntryState {
@@ -171,6 +174,7 @@ impl EntryState {
             current: cb,
             in_flight: vec![],
             current_encoder: None,
+            spare_state: None,
         }
     }
 }
@@ -246,7 +250,10 @@ impl Commands {
 
         if state_guard.current_encoder.is_none() {
             let fence = Arc::new(Fence::new(&self.device));
-            let enc = state_guard.current.compute_command_encoder(&fence);
+            let spare = state_guard.spare_state.take().unwrap_or_default();
+            let enc = state_guard
+                .current
+                .compute_command_encoder_with_state(&fence, spare);
             // Wait for all prior encoder fences before the first dispatch.
             // Using HazardTrackingModeUntracked implies that Metal does not automatically flush GPU caches
             // at encoder or command buffer boundaries.
@@ -269,7 +276,7 @@ impl Commands {
 
         // End compute encoder before starting blit.
         if let Some(enc) = state_guard.current_encoder.take() {
-            self.end_encoding(enc);
+            state_guard.spare_state = Some(self.end_encoding(enc));
         }
 
         let fence = Arc::new(Fence::new(&self.device));
@@ -384,7 +391,7 @@ impl Commands {
         reset_to: usize,
     ) -> Result<(), MetalKernelError> {
         if let Some(enc) = state.current_encoder.take() {
-            self.end_encoding(enc);
+            state.spare_state = Some(self.end_encoding(enc));
         }
 
         // Everything encoded so far is in this command buffer or in one committed before it.
@@ -439,7 +446,8 @@ impl Commands {
         MetalKernelError::CommandBufferError(msg)
     }
 
-    fn end_encoding(&self, encoder: ComputeCommandEncoder) {
+    /// Ends the encoder and returns its hazard tracking state, reset for reuse.
+    fn end_encoding(&self, encoder: ComputeCommandEncoder) -> EncoderState {
         use objc2_metal::MTLCommandEncoder as _;
         use objc2_metal::MTLComputeCommandEncoder as _;
 
@@ -449,12 +457,14 @@ impl Commands {
             fence,
             state,
         } = encoder;
-        let all_outputs = state.into_inner().take_outputs();
+        let mut state = state.into_inner();
+        let all_outputs: Box<[usize]> = state.outputs().into();
+        state.reset();
 
         if !all_outputs.is_empty() {
             let mut prev_ce_outputs = self.prev_ce_outputs.lock().unwrap();
             // Register our outputs so subsequent encoders can wait for us.
-            for output in &all_outputs {
+            for output in all_outputs.iter() {
                 let _ = prev_ce_outputs.insert(*output, fence.clone());
             }
         }
@@ -468,7 +478,7 @@ impl Commands {
             let map_for_cleanup = Arc::clone(&self.prev_ce_outputs);
             let block = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let mut map = map_for_cleanup.lock().unwrap();
-                for &buf in &all_outputs {
+                for &buf in all_outputs.iter() {
                     if let Some(f) = map.get(&buf) {
                         if Arc::ptr_eq(f, &fence_for_cleanup) {
                             map.remove(&buf);
@@ -480,6 +490,7 @@ impl Commands {
         }
 
         raw.endEncoding();
+        state
     }
 }
 

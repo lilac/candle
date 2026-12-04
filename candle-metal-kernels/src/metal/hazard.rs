@@ -274,14 +274,19 @@ impl EncoderState {
     }
 
     /// The buffers this encoder wrote so far (each once, in the order of the first write).
-    #[cfg(test)]
     pub(crate) fn outputs(&self) -> &[usize] {
         &self.all_outputs
     }
 
-    /// Takes the buffers this encoder wrote.
-    pub(crate) fn take_outputs(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.all_outputs)
+    /// Forgets everything, for the next encoder. The tables keep their size.
+    pub(crate) fn reset(&mut self) {
+        self.outputs.clear();
+        self.inputs.clear();
+        self.seen_outputs.clear();
+        self.next_outputs.clear();
+        self.next_inputs.clear();
+        self.all_outputs.clear();
+        self.needs_barrier = false;
     }
 }
 
@@ -507,7 +512,12 @@ mod tests {
             assert_eq!(t.dispatch(), i > 0);
         }
         assert_eq!(t.outputs().len(), 100);
-        assert_eq!(t.take_outputs().len(), 100);
+        t.reset();
         assert!(t.outputs().is_empty());
+        // a reset state starts a new encoder: no segment, nothing written
+        t.read(0x1000 + 16 * 50);
+        t.write(0x1000 + 16 * 51);
+        assert!(!t.dispatch());
+        assert_eq!(t.outputs(), &[0x1000 + 16 * 51]);
     }
 }
