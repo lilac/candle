@@ -1638,12 +1638,11 @@ fn run_scatter_add<T: Clone, I: Clone + std::fmt::Debug>(
     let kernels = Kernels::new();
     let commands = commands(&device);
     let encoder = commands.command_encoder().unwrap();
-    let options = RESOURCE_OPTIONS;
     let input_buffer = new_buffer(&device, input);
     let ids_buffer = new_buffer(&device, ids);
-    let output = device
-        .new_buffer(std::mem::size_of_val(input), options)
-        .unwrap();
+    // scatter-add accumulates into its output: start from zeros rather than from whatever a new
+    // buffer happens to hold.
+    let output = new_buffer(&device, &vec![0u8; std::mem::size_of_val(input)]);
     call_scatter(
         &device,
         &encoder,
