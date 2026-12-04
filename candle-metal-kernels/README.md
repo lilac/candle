@@ -36,14 +36,14 @@ and CI jobs without Xcode.
 
 The libraries are compiled for Metal 3.1 with the default floating point options, which are the
 options of the run time compiler (fast math): the kernels give bit for bit the same results (tests
-compare a kernel of every common source, 88 quantized products, and the 184,304 values of a forward
-pass of a 12 layer transformer). They load on macOS 14 and iOS 17 and later; a library that the
+compare a kernel of every common source, the three kernels of the ragged decode attention, 88 quantized
+products, and the 184,304 values of a forward pass of a 12 layer transformer). They load on macOS 14 and iOS 17 and later; a library that the
 system rejects is compiled from source instead, and counted in `KernelsStats::aot_rejected`.
 
 | Variable (build time) | Meaning |
 |---|---|
 | `CANDLE_METAL_AOT` | `off` skips the compilation even with the feature, `require` makes a missing compiler or a failed compilation a build error (use it for release builds), anything else compiles when the compiler is there |
-| `CANDLE_METAL_AOT_SOURCES` | comma separated sources to compile, by file name without extension (default: all 16, 13.3 MB); a source that is left out is compiled at run time when it is needed |
+| `CANDLE_METAL_AOT_SOURCES` | comma separated sources to compile, by file name without extension (default: all 19, 13.0 MB: the 16 of the common kernels and `sdpa_ragged`, `qk_norm_rope`, `qk_rope_sdpa_ragged` of the ragged decode attention); a source that is left out is compiled at run time when it is needed |
 | `CANDLE_METAL_AOT_AFFINE` | the specializations of `affine_quantized.metal` (one library of 0.2 MB each) as `bits:group[:dtype[:scale_dtype]]`, `*` for any, `none`, `all`; default `4:*:*,8:*:*` (18 libraries). Others are compiled at run time when they are used |
 | `CANDLE_METAL_AOT_STD` | the Metal language version (default `metal3.1`) |
 
