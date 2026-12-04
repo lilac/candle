@@ -445,11 +445,6 @@ impl AffineQTensor {
         self.w.device().is_metal()
     }
 
-    #[cfg(not(feature = "metal"))]
-    fn is_metal(&self) -> bool {
-        false
-    }
-
     /// Runs `f` on a borrowed CPU view. The tensors must be on the CPU.
     fn with_cpu<R>(&self, f: impl FnOnce(&CpuQ<'_>) -> Result<R>) -> Result<R> {
         let (ws, wl) = self.w.storage_and_layout();
