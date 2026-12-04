@@ -1165,4 +1165,134 @@ pub(crate) mod tests {
         assert_eq!(kernels.libraries.len(), 1);
         assert_eq!(kernels.pipelines.len(), 1);
     }
+
+    /// Counts the allocations that a thread makes while it is counting, see
+    /// [`a_lookup_of_a_pipeline_that_exists_allocates_nothing`].
+    mod counting {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static COUNTING: Cell<bool> = const { Cell::new(false) };
+            static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub struct CountingAllocator;
+
+        fn count() {
+            if COUNTING.with(Cell::get) {
+                ALLOCATIONS.with(|n| n.set(n.get() + 1));
+            }
+        }
+
+        // SAFETY: every call is passed on to the system allocator. The counters are thread locals
+        // with a constant initializer and no destructor, so reading them never allocates and the
+        // allocator cannot re-enter itself.
+        unsafe impl GlobalAlloc for CountingAllocator {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                count();
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                count();
+                unsafe { System.alloc_zeroed(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                count();
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+        }
+
+        /// The result of `f` and the number of allocations (and reallocations) that it made on
+        /// this thread.
+        pub fn allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
+            ALLOCATIONS.with(|n| n.set(0));
+            COUNTING.with(|c| c.set(true));
+            let result = f();
+            COUNTING.with(|c| c.set(false));
+            (result, ALLOCATIONS.with(Cell::get))
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: counting::CountingAllocator = counting::CountingAllocator;
+
+    /// What every dispatch does to get its pipeline allocates nothing once the pipeline exists:
+    /// the lookup with a name and function constants that are only borrowed, and the entry points
+    /// that take their parts by value (with a name that is a literal). The creation of a missing
+    /// pipeline (a lock per key, the library, the manifest, the cache of the compiled code) lives
+    /// beside this lookup, and has to stay out of its way.
+    #[test]
+    fn a_lookup_of_a_pipeline_that_exists_allocates_nothing() {
+        let device = Device::system_default().unwrap();
+        let kernels = Kernels::new();
+        let constants = ConstantValues::new(vec![
+            (20, crate::Value::Bool(true)),
+            (22, crate::Value::Bool(false)),
+        ]);
+        let defines: Defines = Some(
+            "#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n",
+        );
+        let lookups = || {
+            (
+                kernels
+                    .load_pipeline_with_defines_ref(&device, Source::Unary, None, "cos_f32", None)
+                    .unwrap(),
+                kernels
+                    .load_pipeline_with_defines_ref(
+                        &device,
+                        Source::Sdpa,
+                        None,
+                        "sdpa_vector_float16_t_128",
+                        Some(&constants),
+                    )
+                    .unwrap(),
+                kernels
+                    .load_pipeline_with_defines_ref(
+                        &device,
+                        Source::AffineQuantized,
+                        defines,
+                        "affine_dequantize",
+                        None,
+                    )
+                    .unwrap(),
+                kernels
+                    .load_pipeline(&device, Source::Unary, "cos_f32")
+                    .unwrap(),
+                kernels
+                    .load_pipeline_with_defines(
+                        &device,
+                        Source::AffineQuantized,
+                        defines,
+                        "affine_dequantize",
+                        None,
+                    )
+                    .unwrap(),
+            )
+        };
+        let (first, created) = counting::allocations(lookups);
+        assert!(
+            created > 0,
+            "creating a pipeline allocates (the test counts)"
+        );
+        let stats = kernels.stats();
+        assert_eq!(stats.pipelines, 3);
+        assert_eq!(stats.source_libraries + stats.aot_libraries, 3);
+
+        let ((), allocated) = counting::allocations(|| {
+            for _ in 0..1000 {
+                drop(lookups());
+            }
+        });
+        assert_eq!(allocated, 0, "looking up pipelines that exist allocated");
+        // the same pipelines as the first time, nothing was created
+        let (again, _) = counting::allocations(lookups);
+        assert!(std::ptr::eq(first.0.as_ref(), again.0.as_ref()));
+        assert!(std::ptr::eq(first.0.as_ref(), again.3.as_ref()));
+        assert!(std::ptr::eq(first.2.as_ref(), again.4.as_ref()));
+        assert_eq!(kernels.stats(), stats);
+    }
 }
