@@ -5,11 +5,11 @@ use candle_metal_kernels::{
         Allocator, AllocatorStats, BlitCommandsGuard, Buffer, Commands, CommandsGuard, Device,
         ResidencySet, StorageKind,
     },
-    Kernels,
+    Kernels, KernelsStats, PrewarmReport,
 };
 use objc2_foundation::NSURL;
 use objc2_metal::{MTLCaptureDescriptor, MTLCaptureDestination, MTLCaptureManager};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use super::MetalError;
@@ -125,6 +125,40 @@ impl MetalDevice {
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// How many Metal libraries and compute pipelines this device has created so far and how
+    /// long it took: what a slow first use of a model spends its time on. See
+    /// `CANDLE_METAL_LOG_COMPILE` for a line per library and pipeline.
+    pub fn kernel_stats(&self) -> KernelsStats {
+        self.kernels.stats()
+    }
+
+    /// The compute pipelines created so far as the text of a manifest, to be given to
+    /// [`MetalDevice::prewarm_kernels`] by a later run of the program.
+    pub fn kernels_manifest(&self) -> String {
+        self.kernels.manifest()
+    }
+
+    /// Creates the compute pipelines listed in `manifest` (see [`MetalDevice::kernels_manifest`])
+    /// that do not exist yet on `threads` threads at the same time. Call it on a background
+    /// thread (`MetalDevice` is `Clone + Send`) while the model loads: a program that knows
+    /// which kernels it needs does not have to wait for the Metal compiler one kernel at a time
+    /// in its first forward pass.
+    pub fn prewarm_kernels(&self, manifest: &str, threads: usize) -> PrewarmReport {
+        let (specs, _unreadable) = candle_metal_kernels::parse_manifest(manifest);
+        self.kernels.prewarm(&self.device, &specs, threads)
+    }
+
+    /// Keeps the compiled pipelines of this device in a file in `directory` (by default
+    /// `candle-metal` in the user's caches directory) for the next run of the program, see
+    /// [`candle_metal_kernels::pipeline_cache`]. Call it before the first kernel is created.
+    /// Returns the file.
+    pub fn enable_pipeline_cache(&self, directory: Option<&Path>) -> Result<PathBuf> {
+        Ok(self
+            .kernels
+            .enable_pipeline_cache(&self.device, directory)
+            .map_err(MetalError::from)?)
     }
 
     /// Registers buffers in the device's residency set, keeping them
