@@ -17,6 +17,14 @@ pub fn call_arg_sort(
     dst: &Buffer,
 ) -> Result<(), crate::MetalKernelError> {
     let pipeline = kernels.load_pipeline(device, Source::Sort, name)?;
+    // One thread per (padded) column: a dispatch with more threads than a threadgroup can have is
+    // silently skipped by Metal, which would leave `dst` unwritten.
+    let max_threads = pipeline.max_total_threads_per_threadgroup();
+    if ncols_pad > max_threads {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "arg_sort sorts at most {max_threads} columns on this device, got {ncols}"
+        )));
+    }
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);

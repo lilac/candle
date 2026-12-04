@@ -230,8 +230,16 @@ fn asort(device: &Device) -> Result<()> {
 
 /// Test sorting a large tensor that exceeds 1024 elements.
 fn asort_big(device: &Device) -> Result<()> {
-    // Skip on metal for now
     if device.is_metal() {
+        // The Metal kernel uses one thread per column, so it cannot sort more than 1024 columns
+        // (yet). It has to say so: it used to skip the dispatch and return the indices that its
+        // output buffer happened to hold.
+        let tensor = Tensor::arange(0f32, 2000., device)?;
+        assert!(tensor.arg_sort_last_dim(true).is_err());
+        let tensor = Tensor::arange(0f32, 1024., device)?.flip(&[0])?;
+        let indexes = tensor.arg_sort_last_dim(true)?;
+        let expected: Vec<u32> = (0..1024).rev().collect();
+        assert_eq!(indexes.to_vec1::<u32>()?, expected);
         return Ok(());
     }
     const SIZE: usize = 2000;
