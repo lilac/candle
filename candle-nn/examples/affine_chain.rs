@@ -7,7 +7,10 @@
 //! submission round trip of a command buffer, about 150 us, amortized over the chain), exactly like
 //! the MLX counterpart `affine_chain.py` which measures `mx.eval` of the same chain. The other
 //! kinds measure independent operations of the same size: `head` (`x[M,K] @ W[N,K]^T` with one big
-//! matrix), `rows` (candidate rows of a head), `gather` (embedding lookup) and `dequantize`.
+//! matrix), `rows` (candidate rows of a head), `gather` (embedding lookup) and `dequantize`. The row
+//! numbers of `rows` and `gather` live on the GPU: they are measured with the `_unchecked` calls
+//! that do not wait for the GPU, or with the checked calls (which read the numbers back to
+//! validate them) given `--check-ids`.
 //!
 //! ```text
 //! cargo run --release --features metal --example affine_chain -- \
@@ -52,6 +55,11 @@ struct Args {
     /// Milliseconds of warm-up of every measurement (the GPU lowers its clocks when it idles).
     #[arg(long, default_value_t = 300)]
     warmup_ms: u64,
+    /// Use the checked `matmul_t_rows` / `gather_dequantize` (row numbers that live on the GPU are
+    /// read back and validated, which waits for the GPU) instead of the `_unchecked` variants of
+    /// the GPU-resident path.
+    #[arg(long)]
+    check_ids: bool,
 }
 
 /// Runs `f` at least `min` times and for at least `ms` milliseconds.
@@ -230,10 +238,11 @@ fn main() -> Result<()> {
                         let run = || -> Result<Vec<Tensor>> {
                             (0..R)
                                 .map(|_| {
-                                    if args.kind == "rows" {
-                                        w.matmul_t_rows(&x, &ids)
-                                    } else {
-                                        w.gather_dequantize(&ids)
+                                    match (args.kind == "rows", args.check_ids) {
+                                        (true, true) => w.matmul_t_rows(&x, &ids),
+                                        (true, false) => w.matmul_t_rows_unchecked(&x, &ids),
+                                        (false, true) => w.gather_dequantize(&ids),
+                                        (false, false) => w.gather_dequantize_unchecked(&ids),
                                     }
                                     .map_err(Into::into)
                                 })
@@ -252,9 +261,10 @@ fn main() -> Result<()> {
                             drop(y);
                         }
                         println!(
-                            "{{\"fw\":\"{}\",\"kind\":\"{}\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"bits\":{},\"group\":{},\"dtype\":\"{}\",\"m\":{m},\"rows\":{nr},\"us_per_op\":{:.2}}}",
+                            "{{\"fw\":\"{}\",\"kind\":\"{}\",\"checked\":{},\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"bits\":{},\"group\":{},\"dtype\":\"{}\",\"m\":{m},\"rows\":{nr},\"us_per_op\":{:.2}}}",
                             args.tag,
                             args.kind,
+                            args.check_ids,
                             args.bits,
                             args.group,
                             args.dtype,
