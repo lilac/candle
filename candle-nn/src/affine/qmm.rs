@@ -192,15 +192,20 @@ unsafe fn run_columns<const BITS: usize, O: FloatElem>(
         heap.resize(2 * gpr, 0f32);
         heap.split_at_mut(gpr)
     };
-    for jj in j0..j1 {
-        let row = p.rows.map_or(jj, |ids| ids[jj]);
-        q.scales.load_f32(row * gpr, sc);
-        q.biases.load_f32(row * gpr, bi);
-        let words = &q.words[row * rw..(row + 1) * rw];
-        let mut done = 0;
-        while done < p.m {
+    // The activation rows go in blocks (up to 8 rows share the decoded weights), and every block
+    // runs over all the weight rows of the range before the next one starts: with many rows (a
+    // prefill) the activations of a block stay in the cache of the core while the weight rows of
+    // the range, which are much smaller, are streamed from the next level for every block.
+    let mut done = 0;
+    while done < p.m && j0 < j1 {
+        let mut block = 0;
+        for jj in j0..j1 {
+            let row = p.rows.map_or(jj, |ids| ids[jj]);
+            q.scales.load_f32(row * gpr, sc);
+            q.biases.load_f32(row * gpr, bi);
+            let words = &q.words[row * rw..(row + 1) * rw];
             let mut y = [0f32; MB];
-            let mcnt = match kernel {
+            block = match kernel {
                 Kernel::Portable => {
                     let mcnt = MB.min(p.m - done);
                     row_kernel::<BITS>(words, sc, bi, q.group_size, p, done, mcnt, &mut y);
@@ -208,12 +213,12 @@ unsafe fn run_columns<const BITS: usize, O: FloatElem>(
                 }
                 Kernel::Simd => simd_block::<BITS>(words, sc, bi, p, done, p.m - done, &mut y),
             };
-            for (i, &v) in y[..mcnt].iter().enumerate() {
+            for (i, &v) in y[..block].iter().enumerate() {
                 // SAFETY: row `done + i < m`, column `jj < r`; see the contract above.
                 unsafe { out.add((done + i) * r + jj).write(O::from_f32(v)) };
             }
-            done += mcnt;
         }
+        done += block;
     }
 }
 
