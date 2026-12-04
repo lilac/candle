@@ -126,3 +126,37 @@ impl Source {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Source::ALL` and the names are written by hand next to the enum, and the build script
+    /// finds the sources to compile ahead of time by reading the `include_str!` lines above
+    /// (`CANDLE_METAL_AOT`): a source that is in one place and not in the others would be
+    /// compiled and never found again, or found by nobody. The compiler checks `name` and
+    /// `file_stem`; this checks the list.
+    #[test]
+    fn all_lists_every_source_that_is_included_above() {
+        let declarations = include_str!("source.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let mut included: Vec<&str> = declarations
+            .split("include_str!(\"metal_src/")
+            .skip(1)
+            .filter_map(|rest| rest.split_once(".metal\")").map(|(stem, _)| stem))
+            .collect();
+        included.sort_unstable();
+        let mut listed: Vec<&str> = Source::ALL.iter().map(|s| s.file_stem()).collect();
+        listed.sort_unstable();
+        assert_eq!(included, listed);
+        for source in Source::ALL {
+            assert_eq!(Source::from_name(source.name()), Some(source));
+        }
+        let mut names: Vec<&str> = Source::ALL.iter().map(|s| s.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Source::ALL.len());
+    }
+}
