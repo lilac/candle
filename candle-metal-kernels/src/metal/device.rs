@@ -190,13 +190,24 @@ impl Device {
     /// This implements the same logic as MLX's device type detection.
     /// Reference: refs/mlx/mlx/backend/metal/device.cpp
     pub fn device_type(&self) -> MetalDeviceType {
+        // Asked for every matrix product of the dense kernels, and the driver takes a
+        // microsecond to produce the architecture name: remember it per device.
+        static KNOWN: std::sync::Mutex<Vec<(u64, MetalDeviceType)>> =
+            std::sync::Mutex::new(Vec::new());
+        let id = self.registry_id();
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, device_type)) = known.iter().find(|(known_id, _)| *known_id == id) {
+            return device_type;
+        }
         let arch = self.architecture_name();
-        match arch.chars().last() {
+        let device_type = match arch.chars().last() {
             Some('p') => MetalDeviceType::Phone,
             Some('g') => MetalDeviceType::BasePro,
             Some('s') => MetalDeviceType::Max,
             Some('d') => MetalDeviceType::Ultra,
             _ => MetalDeviceType::Medium,
-        }
+        };
+        known.push((id, device_type));
+        device_type
     }
 }
