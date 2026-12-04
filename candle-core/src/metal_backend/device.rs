@@ -27,8 +27,16 @@ impl DeviceId {
     }
 }
 
+/// A Metal device with its command stream, buffer allocator and kernels.
+///
+/// Cloning is cheap (a single reference count): every tensor holds clones of its device, and
+/// the device is cloned and dropped around every operation.
 #[derive(Clone)]
 pub struct MetalDevice {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
     /// Unique identifier, the registryID is not sufficient as it identifies the GPU rather than
     /// the device itself.
     pub(crate) id: DeviceId,
@@ -36,7 +44,7 @@ pub struct MetalDevice {
     /// Raw metal device: <https://developer.apple.com/documentation/metal/mtldevice?language=objc>
     pub(crate) device: Device,
 
-    pub(crate) commands: Arc<Commands>,
+    pub(crate) commands: Commands,
 
     /// Caching buffer allocator: buffers return to a bounded cache when their last reference is
     /// dropped, small ones are sub-allocated from heaps, residency-set updates are batched per
@@ -53,18 +61,18 @@ pub struct MetalDevice {
 
     /// Simple keeper struct to keep track of the already compiled kernels so we can reuse them.
     /// Heavily used by [`candle_metal_kernels`]
-    pub(crate) kernels: Arc<Kernels>,
+    pub(crate) kernels: Kernels,
     /// Seed for random number generation.
-    pub(crate) seed: Arc<Mutex<Buffer>>,
+    pub(crate) seed: Mutex<Buffer>,
     /// Last seed value set on this device.
-    pub(crate) seed_value: Arc<RwLock<u64>>,
+    pub(crate) seed_value: RwLock<u64>,
     /// Residency set registered on the command queue.
-    pub(crate) residency_set: Arc<ResidencySet>,
+    pub(crate) residency_set: ResidencySet,
 }
 
 impl std::fmt::Debug for MetalDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "MetalDevice({:?})", self.id)
+        write!(f, "MetalDevice({:?})", self.inner.id)
     }
 }
 
@@ -72,26 +80,31 @@ impl std::ops::Deref for MetalDevice {
     type Target = Device;
 
     fn deref(&self) -> &Self::Target {
-        &self.device
+        &self.inner.device
     }
 }
 
 impl MetalDevice {
     pub fn id(&self) -> DeviceId {
-        self.id
+        self.inner.id
     }
 
     pub fn metal_device(&self) -> &Device {
-        &self.device
+        &self.inner.device
     }
 
     pub fn command_encoder<'a>(&'a self) -> Result<CommandsGuard<'a>> {
-        let command_encoder = self.commands.command_encoder().map_err(MetalError::from)?;
+        let command_encoder = self
+            .inner
+            .commands
+            .command_encoder()
+            .map_err(MetalError::from)?;
         Ok(command_encoder)
     }
 
     pub fn blit_command_encoder(&self) -> Result<BlitCommandsGuard<'_>> {
         let command_encoder = self
+            .inner
             .commands
             .blit_command_encoder()
             .map_err(MetalError::from)?;
@@ -103,28 +116,30 @@ impl MetalDevice {
     /// Idle buffers stay in the allocator's bounded cache (see [`MetalDevice::trim_cache`]);
     /// only blocks that were given up while work using them was still queued are released now.
     pub fn wait_until_completed(&self) -> Result<()> {
-        self.commands
+        self.inner
+            .commands
             .wait_until_completed()
             .map_err(MetalError::from)?;
-        self.allocator.reap();
+        self.inner.allocator.reap();
         Ok(())
     }
 
     /// Commit and wait on the buffer holding the caller's work; safe for concurrent CPU readbacks.
     pub fn flush_and_wait_current(&self) -> Result<()> {
-        self.commands
+        self.inner
+            .commands
             .flush_and_wait_current()
             .map_err(MetalError::from)?;
-        self.allocator.reap();
+        self.inner.allocator.reap();
         Ok(())
     }
 
     pub fn kernels(&self) -> &Kernels {
-        &self.kernels
+        &self.inner.kernels
     }
 
     pub fn device(&self) -> &Device {
-        &self.device
+        &self.inner.device
     }
 
     /// Registers buffers in the device's residency set, keeping them
@@ -133,14 +148,14 @@ impl MetalDevice {
     /// `newBufferWithBytesNoCopy` views over an mmap'd weights file. No-op on
     /// systems without residency-set support.
     pub fn register_buffers<'a>(&self, bufs: impl IntoIterator<Item = &'a Buffer>) {
-        self.residency_set.insert_batch(bufs);
+        self.inner.residency_set.insert_batch(bufs);
     }
 
     /// Unregisters buffers previously passed to `register_buffers`, releasing
     /// the set's retain so they can be deallocated. Only unregister buffers
     /// you registered yourself, after GPU work referencing them has completed.
     pub fn unregister_buffers<'a>(&self, bufs: impl IntoIterator<Item = &'a Buffer>) {
-        self.residency_set.remove_batch(bufs);
+        self.inner.residency_set.remove_batch(bufs);
     }
 
     /// Returns a builder for buffer allocation. See `BufferBuilder`.
@@ -164,6 +179,7 @@ impl MetalDevice {
     ) -> Result<Arc<Buffer>> {
         let size = element_count * dtype.size_in_bytes();
         Ok(self
+            .inner
             .allocator
             .alloc(StorageKind::Private, size)
             .map_err(MetalError::from)?)
@@ -182,6 +198,7 @@ impl MetalDevice {
     ) -> Result<Arc<Buffer>> {
         let size = element_count * dtype.size_in_bytes();
         Ok(self
+            .inner
             .allocator
             .alloc_persistent(StorageKind::Private, size)
             .map_err(MetalError::from)?)
@@ -201,6 +218,7 @@ impl MetalDevice {
             std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), core::mem::size_of_val(data))
         };
         Ok(self
+            .inner
             .allocator
             .alloc_with_data(bytes)
             .map_err(MetalError::from)?)
@@ -220,7 +238,7 @@ impl MetalDevice {
             call_const_fill(
                 &self.device,
                 &encoder,
-                &self.kernels,
+                &self.inner.kernels,
                 "fill_u8",
                 size_in_bytes,
                 &buffer,
@@ -237,6 +255,7 @@ impl MetalDevice {
     /// allocator's cache when possible.
     pub fn allocate_buffer(&self, size: usize) -> Result<Arc<Buffer>> {
         Ok(self
+            .inner
             .allocator
             .alloc(StorageKind::Shared, size)
             .map_err(MetalError::from)?)
@@ -244,13 +263,13 @@ impl MetalDevice {
 
     /// The device's buffer allocator.
     pub fn allocator(&self) -> &Allocator {
-        &self.allocator
+        &self.inner.allocator
     }
 
     /// A snapshot of the buffer allocator's accounting: bytes in use and cached, peaks, hit
     /// and eviction counters.
     pub fn allocator_stats(&self) -> AllocatorStats {
-        self.allocator.stats()
+        self.inner.allocator.stats()
     }
 
     /// The maximum number of bytes of idle buffers the allocator keeps for reuse.
@@ -258,14 +277,14 @@ impl MetalDevice {
     /// Defaults to 1/8 of the device's recommended working set, or to
     /// `CANDLE_METAL_CACHE_LIMIT_MB` when that is set.
     pub fn cache_limit(&self) -> usize {
-        self.allocator.cache_limit()
+        self.inner.allocator.cache_limit()
     }
 
     /// Sets the maximum number of bytes of idle buffers kept for reuse (`0` disables
     /// caching), evicting the least recently used ones if the cache is now over the limit.
     /// Returns the previous limit.
     pub fn set_cache_limit(&self, bytes: usize) -> usize {
-        self.allocator.set_cache_limit(bytes)
+        self.inner.allocator.set_cache_limit(bytes)
     }
 
     /// Releases cached idle buffers, least recently used first, until at most `keep_bytes` of
@@ -277,13 +296,13 @@ impl MetalDevice {
     /// affected.
     pub fn trim_cache(&self, keep_bytes: usize) -> usize {
         // Best effort: if the wait fails the memory is released as soon as the work completes.
-        let _ = self.commands.wait_until_completed();
-        self.allocator.trim(keep_bytes)
+        let _ = self.inner.commands.wait_until_completed();
+        self.inner.allocator.trim(keep_bytes)
     }
 
     /// Releases all cached idle buffers; see [`MetalDevice::trim_cache`].
     pub fn clear_cache(&self) -> usize {
-        self.allocator.trim(0)
+        self.inner.allocator.trim(0)
     }
 
     /// Create a metal GPU capture trace on [`path`].

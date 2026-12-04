@@ -17,6 +17,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 mod device;
+use device::Inner;
 pub use device::{DeviceId, MetalDevice};
 
 pub fn buffer_o<'a>(buffer: &'a Buffer, l: &Layout, dtype: DType) -> BufferOffset<'a> {
@@ -143,9 +144,9 @@ impl BackendStorage for MetalStorage {
                 dtype => crate::bail!("Metal contiguous affine {dtype:?} not implemented"),
             };
             candle_metal_kernels::call_affine(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 name,
                 self.dtype.size_in_bytes(),
                 el,
@@ -166,9 +167,9 @@ impl BackendStorage for MetalStorage {
                 dtype => crate::bail!("Metal strided affine {dtype:?} not implemented"),
             };
             candle_metal_kernels::call_affine_strided(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 name,
                 layout.dims(),
                 src,
@@ -204,9 +205,9 @@ impl BackendStorage for MetalStorage {
                 dtype => crate::bail!("Metal contiguous powf {dtype:?} not implemented"),
             };
             candle_metal_kernels::call_powf(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 name,
                 self.dtype.size_in_bytes(),
                 el,
@@ -223,9 +224,9 @@ impl BackendStorage for MetalStorage {
                 dtype => crate::bail!("Metal strided powf {dtype:?} not implemented"),
             };
             candle_metal_kernels::call_powf_strided(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 name,
                 layout.dims(),
                 src,
@@ -260,9 +261,9 @@ impl BackendStorage for MetalStorage {
                 dtype => crate::bail!("Metal contiguous elu {dtype:?} not implemented"),
             };
             candle_metal_kernels::call_elu(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 name,
                 self.dtype.size_in_bytes(),
                 el,
@@ -279,9 +280,9 @@ impl BackendStorage for MetalStorage {
                 dtype => crate::bail!("Metal strided elu {dtype:?} not implemented"),
             };
             candle_metal_kernels::call_elu_strided(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 name,
                 layout.dims(),
                 src,
@@ -366,9 +367,9 @@ impl BackendStorage for MetalStorage {
             let encoder = self.device.command_encoder()?;
             let src = buffer_o(&self.buffer, layout, self.dtype);
             candle_metal_kernels::call_reduce_contiguous(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 name,
                 src_dims,
                 dst_el,
@@ -425,9 +426,9 @@ impl BackendStorage for MetalStorage {
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&self.buffer, layout, self.dtype);
         candle_metal_kernels::call_reduce_strided(
-            &device.device,
+            device.device(),
             &encoder,
-            &device.kernels,
+            device.kernels(),
             name,
             &dims,
             &stride,
@@ -487,9 +488,9 @@ impl BackendStorage for MetalStorage {
                     }
                 };
                 candle_metal_kernels::call_const_set_contiguous(
-                    &device.device,
+                    device.device(),
                     &encoder,
-                    &device.kernels,
+                    device.kernels(),
                     kernel_name,
                     dtype.size_in_bytes(),
                     el_count,
@@ -518,9 +519,9 @@ impl BackendStorage for MetalStorage {
                     }
                 };
                 candle_metal_kernels::call_const_set_strided(
-                    &device.device,
+                    device.device(),
                     &encoder,
-                    &device.kernels,
+                    device.kernels(),
                     kernel_name,
                     l.dims(),
                     s,
@@ -597,9 +598,9 @@ impl BackendStorage for MetalStorage {
                 }
             };
             candle_metal_kernels::call_cast_contiguous(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 kernel_name,
                 self.dtype.size_in_bytes(),
                 el_count,
@@ -650,9 +651,9 @@ impl BackendStorage for MetalStorage {
                 }
             };
             candle_metal_kernels::call_cast_strided(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 kernel_name,
                 layout.dims(),
                 src,
@@ -744,9 +745,9 @@ impl BackendStorage for MetalStorage {
             };
 
             candle_metal_kernels::call_unary_contiguous(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 kernel_name,
                 dtype.size_in_bytes(),
                 el_count,
@@ -817,9 +818,9 @@ impl BackendStorage for MetalStorage {
             };
             let dst = BufferOffset::zero_offset(&buffer);
             candle_metal_kernels::call_unary_strided(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 kernel_name,
                 layout.dims(),
                 src,
@@ -882,9 +883,9 @@ impl BackendStorage for MetalStorage {
         let t = buffer_o(&t.buffer, t_l, t.dtype);
         let f = buffer_o(&f.buffer, f_l, f.dtype);
         candle_metal_kernels::call_where_cond(
-            &device.device,
+            device.device(),
             &encoder,
-            &device.kernels,
+            device.kernels(),
             name,
             dtype.size_in_bytes(),
             dims,
@@ -938,9 +939,9 @@ impl BackendStorage for MetalStorage {
         };
         let src = buffer_o(&self.buffer, layout, self.dtype);
         candle_metal_kernels::call_im2col1d_strided(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             layout.shape().dims(),
             strides,
@@ -1044,9 +1045,9 @@ impl BackendStorage for MetalStorage {
             // -[IOGPUMetalCommandBuffer setCurrentCommandEncoder:]
             let encoder = self.device.command_encoder()?;
             candle_metal_kernels::call_col2im1d(
-                &self.device.device,
+                self.device.device(),
                 &encoder,
-                &self.device.kernels,
+                self.device.kernels(),
                 name,
                 &[b_size, l_in, c_out, k_size],
                 params.k_size,
@@ -1074,9 +1075,9 @@ impl BackendStorage for MetalStorage {
                 dtype => crate::bail!("Metal conv_transpose1d {dtype:?} not implemented"),
             };
             candle_metal_kernels::call_conv_transpose1d(
-                &self.device.device,
+                self.device.device(),
                 &encoder,
-                &self.device.kernels,
+                self.device.kernels(),
                 name,
                 params.dilation,
                 params.stride,
@@ -1140,9 +1141,9 @@ impl BackendStorage for MetalStorage {
         };
         let src = buffer_o(&self.buffer, layout, self.dtype);
         candle_metal_kernels::call_im2col_strided(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             layout.shape().dims(),
             layout.stride(),
@@ -1226,9 +1227,9 @@ impl BackendStorage for MetalStorage {
         };
 
         candle_metal_kernels::call_conv_transpose2d(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             CallConvTranspose2dCfg {
                 dilation: params.dilation,
@@ -1282,9 +1283,9 @@ impl BackendStorage for MetalStorage {
             .build()?;
         let encoder = self.device.command_encoder()?;
         candle_metal_kernels::call_pool2d(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             inp_l.dims(),
             strides,
@@ -1329,9 +1330,9 @@ impl BackendStorage for MetalStorage {
             .build()?;
         let encoder = self.device.command_encoder()?;
         candle_metal_kernels::call_pool2d(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             inp_l.dims(),
             strides,
@@ -1379,9 +1380,9 @@ impl BackendStorage for MetalStorage {
         let encoder = self.device.command_encoder()?;
         let src = buffer_o(&self.buffer, inp_l, self.dtype);
         candle_metal_kernels::call_upsample_nearest_2d(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             dims,
             strides,
@@ -1432,9 +1433,9 @@ impl BackendStorage for MetalStorage {
 
         let src = buffer_o(&self.buffer, inp_l, self.dtype);
         candle_metal_kernels::call_upsample_bilinear_2d(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             dims,
             strides,
@@ -1487,9 +1488,9 @@ impl BackendStorage for MetalStorage {
         let src = buffer_o(&self.buffer, src_l, dtype);
         let ids = buffer_o(&ids.buffer, ids_l, ids.dtype);
         candle_metal_kernels::call_gather(
-            &device.device,
+            device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             src_l.dims(),
             ids_el,
@@ -1536,9 +1537,9 @@ impl BackendStorage for MetalStorage {
         let src = buffer_o(&src.buffer, src_l, src.dtype);
         let ids = buffer_o(&ids.buffer, ids_l, ids.dtype);
         candle_metal_kernels::call_scatter(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             src_l.dims(),
             l.dims(),
@@ -1585,9 +1586,9 @@ impl BackendStorage for MetalStorage {
         let src = buffer_o(&src.buffer, src_l, src.dtype);
         let ids = buffer_o(&ids.buffer, ids_l, ids.dtype);
         candle_metal_kernels::call_scatter(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             src_l.dims(),
             l.dims(),
@@ -1645,9 +1646,9 @@ impl BackendStorage for MetalStorage {
         let src = buffer_o(&self.buffer, src_l, dtype);
         let ids = buffer_o(&ids.buffer, ids_l, ids.dtype);
         candle_metal_kernels::call_index_select(
-            &device.device,
+            device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             src_l.dims(),
             ids_el,
@@ -1709,9 +1710,9 @@ impl BackendStorage for MetalStorage {
         let src = buffer_o(&src.buffer, src_l, src.dtype);
         let ids = buffer_o(&ids.buffer, ids_l, ids.dtype);
         candle_metal_kernels::call_index_add(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             name,
             src_l.dims(),
             l.dims(),
@@ -1750,9 +1751,9 @@ impl BackendStorage for MetalStorage {
             }
         };
         candle_metal_kernels::call_mlx_gemm(
-            &self.device.device,
+            self.device.device(),
             &encoder,
-            &self.device.kernels,
+            self.device.kernels(),
             dtype,
             (b, m, n, k),
             lhs_l.stride(),
@@ -1819,9 +1820,9 @@ impl BackendStorage for MetalStorage {
             };
             let encoder = self.device.command_encoder()?;
             candle_metal_kernels::call_copy2d(
-                &self.device.device,
+                self.device.device(),
                 &encoder,
-                &self.device.kernels,
+                self.device.kernels(),
                 kernel_name,
                 &self.buffer,
                 &dst.buffer,
@@ -1895,9 +1896,9 @@ impl BackendStorage for MetalStorage {
             };
             let encoder = self.device.command_encoder()?;
             candle_metal_kernels::call_unary_strided(
-                &self.device.device,
+                self.device.device(),
                 &encoder,
-                &self.device.kernels,
+                self.device.kernels(),
                 kernel_name,
                 src_l.dims(),
                 src,
@@ -1970,9 +1971,9 @@ impl MetalStorage {
                 .with_label(op)
                 .build()?;
             candle_metal_kernels::call_binary_contiguous(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 kernel,
                 self.dtype.size_in_bytes(),
                 el_count,
@@ -1989,9 +1990,9 @@ impl MetalStorage {
                 .with_label(op)
                 .build()?;
             candle_metal_kernels::call_binary_strided(
-                &device.device,
+                device.device(),
                 &encoder,
-                &device.kernels,
+                device.kernels(),
                 kernel,
                 self.dtype.size_in_bytes(),
                 lhs_l.dims(),
@@ -2037,8 +2038,8 @@ impl BackendDevice for MetalDevice {
         let command_queue = device.new_command_queue().map_err(MetalError::from)?;
         #[cfg(feature = "metal-debug-labels")]
         command_queue.setLabel(Some(&NSString::from_str("candle-metal")));
-        let kernels = Arc::new(Kernels::new());
-        let residency_set = Arc::new(ResidencySet::new(&device));
+        let kernels = Kernels::new();
+        let residency_set = ResidencySet::new(&device);
         let seed_buf = device
             .new_buffer_with_data(
                 [299792458u64].as_ptr() as *const c_void,
@@ -2049,7 +2050,7 @@ impl BackendDevice for MetalDevice {
         #[cfg(feature = "metal-debug-labels")]
         seed_buf.set_label("rng_seed");
         residency_set.insert(&seed_buf);
-        let seed = Arc::new(Mutex::new(seed_buf));
+        let seed = Mutex::new(seed_buf);
         let commands = Commands::new(command_queue, &residency_set).map_err(MetalError::from)?;
         let allocator = Allocator::with_clock(
             &device,
@@ -2058,14 +2059,16 @@ impl BackendDevice for MetalDevice {
             commands.clock(),
         );
         Ok(Self {
-            id: DeviceId::new(),
-            device,
-            commands: Arc::new(commands),
-            allocator,
-            kernels,
-            seed,
-            seed_value: Arc::new(RwLock::new(299792458)),
-            residency_set,
+            inner: Arc::new(Inner {
+                id: DeviceId::new(),
+                device,
+                commands,
+                allocator,
+                kernels,
+                seed,
+                seed_value: RwLock::new(299792458),
+                residency_set,
+            }),
         })
     }
 
@@ -2076,7 +2079,7 @@ impl BackendDevice for MetalDevice {
     }
 
     fn same_device(&self, rhs: &Self) -> bool {
-        self.id == rhs.id
+        self.inner.id == rhs.inner.id
     }
 
     unsafe fn alloc_uninit(&self, shape: &Shape, dtype: DType) -> Result<MetalStorage> {
@@ -2303,14 +2306,14 @@ impl BackendDevice for MetalDevice {
             .build()?;
         let encoder = self.command_encoder()?;
         candle_metal_kernels::call_random_uniform(
-            &self.device,
+            self.device(),
             &encoder,
-            &self.kernels,
+            self.kernels(),
             name,
             min as f32,
             max as f32,
             shape.elem_count(),
-            &self.seed.lock().unwrap(),
+            &self.inner.seed.lock().unwrap(),
             &buffer,
         )
         .map_err(MetalError::from)?;
@@ -2343,14 +2346,14 @@ impl BackendDevice for MetalDevice {
             .build()?;
         let encoder = self.command_encoder()?;
         candle_metal_kernels::call_random_normal(
-            &self.device,
+            self.device(),
             &encoder,
-            &self.kernels,
+            self.kernels(),
             name,
             mean as f32,
             stddev as f32,
             shape.elem_count(),
-            &self.seed.lock().unwrap(),
+            &self.inner.seed.lock().unwrap(),
             &buffer,
         )
         .map_err(MetalError::from)?;
@@ -2364,9 +2367,9 @@ impl BackendDevice for MetalDevice {
     }
 
     fn set_seed(&self, seed: u64) -> Result<()> {
-        *self.seed_value.write().unwrap() = seed;
+        *self.inner.seed_value.write().unwrap() = seed;
 
-        let seed_buffer = self.seed.try_lock().map_err(MetalError::from)?;
+        let seed_buffer = self.inner.seed.try_lock().map_err(MetalError::from)?;
         let contents = seed_buffer.data();
         unsafe {
             std::ptr::copy_nonoverlapping([seed].as_ptr(), contents as *mut u64, 1);
@@ -2377,7 +2380,7 @@ impl BackendDevice for MetalDevice {
     }
 
     fn get_current_seed(&self) -> Result<u64> {
-        Ok(*self.seed_value.read().unwrap())
+        Ok(*self.inner.seed_value.read().unwrap())
     }
 
     fn synchronize(&self) -> Result<()> {
