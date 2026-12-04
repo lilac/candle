@@ -1,3 +1,4 @@
+use crate::kernels::affine_quantized::{mark_nax_failed, nax_supported};
 use crate::metal::{Buffer, ComputeCommandEncoder, Device, MetalDeviceType};
 use crate::utils::{EncoderProvider, Input};
 use crate::{
@@ -449,6 +450,183 @@ pub fn call_mlx_gemv(
     Ok(())
 }
 
+/// A dense product `D[b, m, n] = A[b, m, k] . B[b, n, k]^T` that may run on the neural accelerators.
+#[derive(Copy, Clone, Debug)]
+struct NaxProduct {
+    dtype: GemmDType,
+    mnk: (usize, usize, usize),
+    batch: usize,
+    lda: usize,
+    ldb: usize,
+    a_trans: bool,
+    b_trans: bool,
+    /// Bytes.
+    lhs_offset: usize,
+    rhs_offset: usize,
+    /// Elements between the matrices of consecutive batches.
+    batch_strides: (usize, usize),
+}
+
+/// Tile of the product of `gemm_nax.metal`: `bm` x `bn` values of the result per threadgroup of `wm` x `wn`
+/// simdgroups.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct NaxTile {
+    bm: usize,
+    bn: usize,
+    wm: usize,
+    wn: usize,
+}
+
+/// The arguments of `gemm_nax_nt` (`NaxGemmParams` of `gemm_nax.metal`).
+#[derive(Debug)]
+#[repr(C)]
+struct NaxGemmParams {
+    m: i32,
+    n: i32,
+    k: i32,
+    lda: i32,
+    ldb: i32,
+    ldd: i32,
+    tiles_n: i32,
+    tiles_m: i32,
+    batch_stride_a: i64,
+    batch_stride_b: i64,
+    batch_stride_d: i64,
+    swizzle_log: i32,
+    pad: i32,
+}
+
+impl EncoderParam for NaxGemmParams {
+    fn set_param(encoder: &ComputeCommandEncoder, position: usize, data: Self) {
+        encoder.set_bytes(position, &data);
+    }
+}
+
+/// The fewest rows of the left matrix for which the neural-accelerator kernel is used (measured on an M5 Max: with
+/// 2 to 16 rows it takes the 10 to 40 microseconds of its first tile, 1.6 to 2.4 times less than the other kernels
+/// that need 24 to 90).
+const NAX_GEMM_MIN_ROWS: usize = 2;
+
+/// The tile of the neural-accelerator kernel for a product, `None` where the kernel does not apply: `f16` or
+/// `bf16` operands in the layout of a linear layer (`A` row by row, `B` as `[n, k]`), `k` a multiple of 32,
+/// strides and offsets that allow the 8 byte loads, and a GPU with the accelerators.
+fn nax_gemm_tile(device: &Device, p: &NaxProduct) -> Option<NaxTile> {
+    let (m, n, k) = p.mnk;
+    let aligned = |v: usize| v.is_multiple_of(4);
+    let ok = matches!(p.dtype, GemmDType::F16 | GemmDType::BF16)
+        && !p.a_trans
+        && p.b_trans
+        && k.is_multiple_of(32)
+        && aligned(p.lda)
+        && aligned(p.ldb)
+        && aligned(p.batch_strides.0)
+        && aligned(p.batch_strides.1)
+        && p.lhs_offset.is_multiple_of(8)
+        && p.rhs_offset.is_multiple_of(8)
+        && m <= i32::MAX as usize / 2
+        && n <= i32::MAX as usize / 2
+        && k <= i32::MAX as usize / 2
+        && nax_supported(device);
+    if !ok {
+        return None;
+    }
+    if m < NAX_GEMM_MIN_ROWS {
+        return None;
+    }
+    // Both tiles are 32 x 32 values per simdgroup, two simdgroups along N (32 rows) or along M (64 rows): a
+    // tile of 32 rows is faster up to 128 rows, the taller one above (by a few percent at most).
+    let (bm, bn, wm, wn) = if m <= 128 {
+        (32, 64, 1, 2)
+    } else {
+        (64, 32, 2, 1)
+    };
+    Some(NaxTile { bm, bn, wm, wn })
+}
+
+/// Encodes the product with the neural-accelerator kernel of `tile`.
+#[allow(clippy::too_many_arguments)]
+fn call_nax_gemm(
+    device: &Device,
+    ep: &impl EncoderProvider,
+    kernels: &Kernels,
+    tile: NaxTile,
+    p: &NaxProduct,
+    (lhs_buffer, lhs_offset): (&Buffer, usize),
+    (rhs_buffer, rhs_offset): (&Buffer, usize),
+    output: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let (m, n, k) = p.mnk;
+    let NaxTile { bm, bn, wm, wn } = tile;
+    let defines = match p.dtype {
+        GemmDType::F16 => "#define GEMM_T half\n",
+        GemmDType::BF16 => "#define GEMM_T bfloat\n",
+        GemmDType::F32 => {
+            return Err(MetalKernelError::InvalidInput(
+                "the neural-accelerator product needs f16 or bf16".to_string(),
+            ))
+        }
+    };
+    let name = format!("gemm_nax_nt_{bm}x{bn}_w{wm}x{wn}");
+    let pipeline = kernels.load_pipeline_with_defines(
+        device,
+        Source::GemmNax,
+        Some(defines),
+        name.clone(),
+        Some(ConstantValues::new(vec![
+            (0, Value::Bool(m % bm == 0)),
+            (1, Value::Bool(n % bn == 0)),
+        ])),
+    )?;
+    let tiles_n = n.div_ceil(bn);
+    let tiles_m = m.div_ceil(bm);
+    let params = NaxGemmParams {
+        m: m as i32,
+        n: n as i32,
+        k: k as i32,
+        lda: p.lda as i32,
+        ldb: p.ldb as i32,
+        ldd: n as i32,
+        tiles_n: tiles_n as i32,
+        tiles_m: tiles_m as i32,
+        batch_stride_a: p.batch_strides.0 as i64,
+        batch_stride_b: p.batch_strides.1 as i64,
+        batch_stride_d: (m * n) as i64,
+        swizzle_log: 0,
+        pad: 0,
+    };
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(
+        encoder,
+        "mlx_gemm_nax {name} {:?} B={} M={m} N={n} K={k}",
+        p.dtype,
+        p.batch
+    );
+    set_params!(
+        encoder,
+        (
+            (lhs_buffer, lhs_offset),
+            (rhs_buffer, rhs_offset),
+            Output::new(output),
+            params
+        )
+    );
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: tiles_n,
+            height: tiles_m,
+            depth: p.batch,
+        },
+        MTLSize {
+            width: 32,
+            height: wn,
+            depth: wm,
+        },
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn call_mlx_gemm(
     device: &Device,
@@ -542,6 +720,52 @@ pub fn call_mlx_gemm(
     // Use effective dimensions after potential batch collapse
     let m = effective_m;
     let b = effective_batch;
+
+    // The neural accelerators (M5 and later) for the products of a linear layer.
+    let nax = NaxProduct {
+        dtype,
+        mnk: (m, n, k),
+        batch: b,
+        lda: if batch_collapsed { k } else { lda as usize },
+        ldb: ldb as usize,
+        a_trans,
+        b_trans,
+        lhs_offset,
+        rhs_offset,
+        batch_strides: if batch_collapsed || b == 1 {
+            (0, 0)
+        } else {
+            (
+                lhs_stride
+                    .get(lhs_stride.len().wrapping_sub(3))
+                    .copied()
+                    .unwrap_or(m * k),
+                rhs_stride
+                    .get(rhs_stride.len().wrapping_sub(3))
+                    .copied()
+                    .unwrap_or(n * k),
+            )
+        },
+    };
+    if let Some(tile) = nax_gemm_tile(device, &nax) {
+        match call_nax_gemm(
+            device,
+            &ep,
+            kernels,
+            tile,
+            &nax,
+            (lhs_buffer, lhs_offset),
+            (rhs_buffer, rhs_offset),
+            output,
+        ) {
+            Err(
+                MetalKernelError::LoadLibraryError(_)
+                | MetalKernelError::FailedToCreatePipeline(_)
+                | MetalKernelError::LoadFunctionError(_),
+            ) => mark_nax_failed(),
+            other => return other,
+        }
+    }
 
     // Dynamic tile selection based on matrix dimensions, dtype, transpose mode, and device type
     // Reference: MLX GEMM_TPARAM_MACRO in matmul.cpp

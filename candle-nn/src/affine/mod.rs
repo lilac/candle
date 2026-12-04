@@ -136,7 +136,8 @@
 //! weight rounding term `2 * u_w * B` in the bound of [`AffineQTensor::matmul_t`] (as the matrix kernels of
 //! MLX). The environment variable `CANDLE_METAL_DISABLE_NAX=1` selects the other kernels, which do not
 //! round the weights (and the accelerator kernels also give way to them where the system cannot build
-//! them).
+//! them). The same GPUs also run the dense `F16` and `BF16` products of `Tensor::matmul` (the layout of a
+//! linear layer, `x @ w.t()`) on the accelerators.
 //!
 //! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements

@@ -1,6 +1,6 @@
 use crate::source::{
-    AFFINE, AFFINE_QUANTIZED, AFFINE_QUANTIZED_NAX, BINARY, CAST, CONV, FILL, GEMV, INDEXING,
-    MLX_GEMM, MLX_SORT, QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
+    AFFINE, AFFINE_QUANTIZED, AFFINE_QUANTIZED_NAX, BINARY, CAST, CONV, FILL, GEMM_NAX, GEMV,
+    INDEXING, MLX_GEMM, MLX_SORT, QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
 };
 use crate::utils::get_env_bool;
 use crate::{
@@ -97,6 +97,7 @@ impl Kernels {
             Source::Conv => CONV,
             Source::Fill => FILL,
             Source::Gemm => MLX_GEMM,
+            Source::GemmNax => GEMM_NAX,
             Source::Gemv => GEMV,
             Source::Indexing => INDEXING,
             Source::MlxSort => MLX_SORT,
@@ -144,7 +145,7 @@ impl Kernels {
             let lib = {
                 let source_content = self.get_library_source(source);
                 let compile_options = get_compile_options();
-                if source == Source::AffineQuantizedNax {
+                if matches!(source, Source::AffineQuantizedNax | Source::GemmNax) {
                     // The tensor operations of the accelerators are part of Metal 4.
                     compile_options.setLanguageVersion(MTLLanguageVersion::Version4_0);
                 }

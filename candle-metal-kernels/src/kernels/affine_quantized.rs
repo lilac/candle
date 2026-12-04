@@ -341,7 +341,7 @@ fn mma_beats_the_others(spec: AffineQuantSpec, m: usize, n: usize, k: usize) -> 
     }
 }
 
-/// Set when a kernel of `affine_quantized_nax.metal` failed to build (an older system or
+/// Set when a kernel of `affine_quantized_nax.metal` or `gemm_nax.metal` failed to build (an older system or
 /// compiler): the other kernels run from then on.
 static NAX_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -349,7 +349,7 @@ static NAX_FAILED: AtomicBool = AtomicBool::new(false);
 /// 2 forces them off.
 static NAX_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
-/// Whether the neural-accelerator kernels (`affine_quantized_nax.metal`) can run on this GPU:
+/// Whether the neural-accelerator kernels (`affine_quantized_nax.metal`, `gemm_nax.metal`) can run on this GPU:
 /// generation 17 (M5) or later and a system with Metal 4 (macOS 26.2), unless the environment variable
 /// `CANDLE_METAL_DISABLE_NAX` says otherwise (or [`set_nax_override`] does) or the kernels failed to build earlier
 /// in the process.
@@ -384,6 +384,11 @@ pub fn set_nax_override(enabled: Option<bool>) {
         },
         Ordering::Relaxed,
     );
+}
+
+/// Remembers that the neural-accelerator kernels do not build here (see [`nax_supported`]).
+pub(crate) fn mark_nax_failed() {
+    NAX_FAILED.store(true, Ordering::Relaxed);
 }
 
 /// The fewest rows of the activations from which the NAX kernels are the choice (measured on an M5 Max against the

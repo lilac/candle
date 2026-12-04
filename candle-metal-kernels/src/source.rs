@@ -6,6 +6,7 @@ pub const CAST: &str = include_str!("metal_src/cast.metal");
 pub const CONV: &str = include_str!("metal_src/conv.metal");
 pub const FILL: &str = include_str!("metal_src/fill.metal");
 pub const INDEXING: &str = include_str!("metal_src/indexing.metal");
+pub const GEMM_NAX: &str = include_str!("metal_src/gemm_nax.metal");
 pub const GEMV: &str = include_str!("metal_src/gemv.metal");
 pub const MLX_GEMM: &str = include_str!("metal_src/mlx_gemm.metal");
 pub const MLX_SORT: &str = include_str!("metal_src/mlx_sort.metal");
@@ -28,6 +29,8 @@ pub enum Source {
     Conv,
     Fill,
     Gemm,
+    /// Needs Metal 4 and a GPU with neural accelerators (see `gemm_nax.metal`).
+    GemmNax,
     Gemv,
     Indexing,
     MlxSort,
