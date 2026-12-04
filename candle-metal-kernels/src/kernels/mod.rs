@@ -12,6 +12,7 @@ pub mod quantized_moe;
 pub mod random;
 pub mod reduce;
 pub mod sdpa;
+pub mod sdpa_ragged;
 pub mod sort;
 pub mod ternary;
 pub mod unary;
@@ -33,6 +34,10 @@ pub use reduce::*;
 pub use sdpa::{
     call_sdpa_full, call_sdpa_vector, call_sdpa_vector_2pass, sdpa_vector_2pass_blocks,
     sdpa_vector_2pass_scratch_bytes, SdpaDType, SdpaOperand,
+};
+pub use sdpa_ragged::{
+    call_sdpa_ragged, call_sdpa_ragged_with_simdgroups, sdpa_ragged_simdgroups,
+    SDPA_RAGGED_GQA_FACTORS, SDPA_RAGGED_HEADER_WORDS, SDPA_RAGGED_HEAD_DIMS,
 };
 pub use sort::{call_arg_sort, call_mlx_arg_sort};
 pub use ternary::call_where_cond;
