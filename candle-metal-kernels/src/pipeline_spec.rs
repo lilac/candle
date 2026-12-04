@@ -159,6 +159,18 @@ pub fn parse_manifest(text: &str) -> (Vec<PipelineSpec>, Vec<String>) {
     (specs, rejected)
 }
 
+/// One manifest from several (the pipelines of several runs, or of several programs): every
+/// pipeline once, in the order in which it appears first. Lines that cannot be read are dropped.
+pub fn merge_manifests<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let merged: Vec<PipelineSpec> = texts
+        .into_iter()
+        .flat_map(|text| parse_manifest(text).0)
+        .filter(|spec| seen.insert(spec.clone()))
+        .collect();
+    write_manifest(&merged)
+}
+
 /// The text of a manifest of `specs`.
 pub fn write_manifest<'a>(specs: impl IntoIterator<Item = &'a PipelineSpec>) -> String {
     let mut text = format!("{MANIFEST_HEADER}\n");
@@ -218,6 +230,28 @@ mod tests {
             specs[1].constants,
             [(20, Value::Bool(true)), (22, Value::Bool(false))]
         );
+    }
+
+    #[test]
+    fn merged_manifests_list_every_pipeline_once_in_order() {
+        let a = write_manifest(&[spec(None, vec![]), spec(Some("#define X 1\n"), vec![])]);
+        let b = write_manifest(&[
+            spec(Some("#define X 1\n"), vec![]),
+            spec(None, vec![(3, Value::Bool(false))]),
+            spec(None, vec![]),
+        ]);
+        let merged = merge_manifests([a.as_str(), "garbage line", b.as_str()]);
+        let (specs, rejected) = parse_manifest(&merged);
+        assert!(rejected.is_empty());
+        assert_eq!(
+            specs,
+            [
+                spec(None, vec![]),
+                spec(Some("#define X 1\n"), vec![]),
+                spec(None, vec![(3, Value::Bool(false))]),
+            ]
+        );
+        assert_eq!(merge_manifests([merged.as_str()]), merged);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::pipeline_cache::{self, PipelineCache, PipelineCacheStats};
-use crate::pipeline_spec::{write_manifest, PipelineSpec};
+use crate::pipeline_spec::{write_manifest, PipelineSpec, MANIFEST_HEADER};
 use crate::source::{
     AFFINE, AFFINE_QUANTIZED, BINARY, CAST, CONV, FILL, GEMV, INDEXING, MLX_GEMM, MLX_SORT,
     QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
@@ -207,6 +207,41 @@ const LOG_COMPILE_ENV: &str = "CANDLE_METAL_LOG_COMPILE";
 fn log_compile() -> bool {
     static LOG: OnceLock<bool> = OnceLock::new();
     *LOG.get_or_init(|| get_env_bool(LOG_COMPILE_ENV, false))
+}
+
+/// `CANDLE_METAL_RECORD_PIPELINES=<file>`: append a line to the file for every pipeline that is
+/// created, in the format of [`Kernels::manifest`], to record which pipelines a program uses
+/// (several runs make one file, see [`merge_manifests`]).
+const RECORD_PIPELINES_ENV: &str = "CANDLE_METAL_RECORD_PIPELINES";
+
+fn record_pipelines_file() -> Option<&'static Path> {
+    static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        std::env::var_os(RECORD_PIPELINES_ENV)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_deref()
+}
+
+/// Appends the manifest line of a pipeline to `file`, with the header if the file is new.
+fn record_pipeline(file: &Path, spec: &PipelineSpec) {
+    use std::io::Write;
+    let Ok(mut out) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(file)
+    else {
+        return;
+    };
+    let new = out.metadata().is_ok_and(|m| m.len() == 0);
+    let header = if new {
+        format!("{MANIFEST_HEADER}\n")
+    } else {
+        String::new()
+    };
+    // one write: lines of several processes do not mix
+    let _ = out.write_all(format!("{header}{spec}\n").as_bytes());
 }
 
 /// `CANDLE_METAL_ENABLE_AOT` (default on): use the libraries that were compiled when the crate
@@ -468,6 +503,9 @@ impl Kernels {
                 self.created
                     .lock()?
                     .push((*source, *defines, name.clone(), constants.clone()));
+                if let Some(file) = record_pipelines_file() {
+                    record_pipeline(file, &spec_of(*source, *defines, name, constants.as_ref()));
+                }
                 if log_compile() {
                     eprintln!(
                         "candle-metal: pipeline {source:?}{} {}{} created in {:.1} ms",
@@ -559,12 +597,9 @@ impl Kernels {
     pub fn used_pipelines(&self) -> Vec<PipelineSpec> {
         let created = self.created.lock().map(|c| c.clone()).unwrap_or_default();
         created
-            .into_iter()
-            .map(|(source, defines, name, constants)| PipelineSpec {
-                source,
-                defines: defines.map(str::to_string),
-                name: name.as_ref().to_string(),
-                constants: constants.map(|c| c.values().to_vec()).unwrap_or_default(),
+            .iter()
+            .map(|(source, defines, name, constants)| {
+                spec_of(*source, *defines, name, constants.as_ref())
             })
             .collect()
     }
@@ -639,6 +674,20 @@ impl Kernels {
         name: impl Into<KernelName>,
     ) -> Result<ComputePipeline, MetalKernelError> {
         self.load_pipeline_with_constants(device, source, name, None)
+    }
+}
+
+fn spec_of(
+    source: Source,
+    defines: Defines,
+    name: &KernelName,
+    constants: Option<&ConstantValues>,
+) -> PipelineSpec {
+    PipelineSpec {
+        source,
+        defines: defines.map(str::to_string),
+        name: name.as_ref().to_string(),
+        constants: constants.map(|c| c.values().to_vec()).unwrap_or_default(),
     }
 }
 
@@ -851,6 +900,39 @@ pub(crate) mod tests {
         let again = fresh.prewarm(&device, &wanted, 2);
         assert_eq!((again.created, again.failed), (0, 1));
         assert_eq!(fresh.used_pipelines().len(), 5);
+    }
+
+    #[test]
+    fn recorded_pipelines_make_a_manifest_that_reads_back() {
+        let file = std::env::temp_dir().join(format!(
+            "candle-metal-record-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&file);
+        let specs = [
+            PipelineSpec {
+                source: Source::Unary,
+                defines: None,
+                name: "cos_f32".to_string(),
+                constants: Vec::new(),
+            },
+            PipelineSpec {
+                source: Source::Sdpa,
+                defines: None,
+                name: "sdpa_vector_float16_t_128".to_string(),
+                constants: vec![(20, crate::Value::Bool(true))],
+            },
+        ];
+        for spec in &specs {
+            record_pipeline(&file, spec);
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(text.matches(MANIFEST_HEADER).count(), 1);
+        let (read_back, rejected) = crate::parse_manifest(&text);
+        assert!(rejected.is_empty());
+        assert_eq!(read_back, specs);
     }
 
     #[test]
