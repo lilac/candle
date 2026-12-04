@@ -661,6 +661,112 @@ fn run_mlx_sort<T: Clone>(v: &[T], ncols: usize) -> Vec<u32> {
     read_to_vec(&output, v.len())
 }
 
+/// Sorts `nrows` rows of `ncols` values of every type with the MLX kernels (one block per row up
+/// to 4096 columns, several blocks that are merged above) and checks the indices.
+#[test]
+fn mlx_sort_dtypes() {
+    use rand::SeedableRng;
+    use rand_distr::Distribution;
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(299792458);
+    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    // Small integers: few distinct values, many ties.
+    let int = |v: f32| (v * 40.0 + 128.0).clamp(0.0, 255.0) as u8;
+    for dtype in [
+        DType::F32,
+        DType::F16,
+        DType::BF16,
+        DType::U8,
+        DType::U32,
+        DType::I64,
+    ] {
+        for (nrows, ncols) in [(3usize, 100usize), (2, 1000), (3, 3000), (4, 16000)] {
+            let vals: Vec<f32> = (0..nrows * ncols)
+                .map(|_| normal.sample(&mut rng))
+                .collect();
+            // The value that each element has in its type, as an f64 to compare.
+            let keys: Vec<f64> = vals
+                .iter()
+                .map(|&v| match dtype {
+                    DType::F16 => f16::from_f32(v).to_f32() as f64,
+                    DType::BF16 => bf16::from_f32(v).to_f32() as f64,
+                    DType::U8 => int(v) as f64,
+                    DType::U32 => (v * 1000.0 + 5000.0).max(0.0) as u32 as f64,
+                    DType::I64 => (v * 1000.0) as i64 as f64,
+                    _ => v as f64,
+                })
+                .collect();
+            let input = match dtype {
+                DType::F16 => new_buffer(
+                    &device,
+                    &vals.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>(),
+                ),
+                DType::BF16 => new_buffer(
+                    &device,
+                    &vals.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>(),
+                ),
+                DType::U8 => new_buffer(&device, &vals.iter().map(|&v| int(v)).collect::<Vec<_>>()),
+                DType::U32 => new_buffer(
+                    &device,
+                    &vals
+                        .iter()
+                        .map(|&v| (v * 1000.0 + 5000.0).max(0.0) as u32)
+                        .collect::<Vec<_>>(),
+                ),
+                DType::I64 => new_buffer(
+                    &device,
+                    &vals
+                        .iter()
+                        .map(|&v| (v * 1000.0) as i64)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => new_buffer(&device, &vals),
+            };
+            // The kernels write every index: do not hand them an initialized output.
+            let output = device
+                .new_buffer(nrows * ncols * 4, RESOURCE_OPTIONS)
+                .unwrap();
+            let encoder = commands.command_encoder().unwrap();
+            call_mlx_arg_sort(
+                &device,
+                &encoder,
+                &kernels,
+                dtype,
+                nrows,
+                ncols,
+                BufferOffset::zero_offset(&input),
+                &output,
+            )
+            .unwrap();
+            drop(encoder);
+            commands.wait_until_completed().unwrap();
+            let idx = read_to_vec::<u32>(&output, nrows * ncols);
+            for row in 0..nrows {
+                let (idx, keys) = (&idx[row * ncols..][..ncols], &keys[row * ncols..][..ncols]);
+                let mut seen = vec![false; ncols];
+                for (j, &i) in idx.iter().enumerate() {
+                    let i = i as usize;
+                    assert!(
+                        i < ncols,
+                        "{dtype:?} {nrows}x{ncols}: index {i} at {j} of row {row}"
+                    );
+                    assert!(
+                        !seen[i],
+                        "{dtype:?} {nrows}x{ncols}: index {i} twice in row {row}"
+                    );
+                    seen[i] = true;
+                    assert!(
+                        j == 0 || keys[idx[j - 1] as usize] <= keys[i],
+                        "{dtype:?} {nrows}x{ncols}: row {row} is not sorted at {j}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn mlx_sort() {
     use rand::SeedableRng;
