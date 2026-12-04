@@ -1,10 +1,12 @@
 pub mod cpu_flash;
+pub mod ragged;
 pub mod varlen;
 
 use candle::Tensor;
 
 pub use cpu_flash::flash_attn;
 pub use cpu_flash::varlen::flash_attn_varlen_cpu;
+pub use ragged::{sdpa_ragged, sdpa_ragged_slow, RaggedKeys};
 pub use varlen::flash_attn_varlen_unfused;
 
 #[derive(Debug, Clone, Default)]
