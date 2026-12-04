@@ -162,6 +162,7 @@
 mod cpu;
 mod dequant;
 mod format;
+mod fused;
 mod generic;
 #[cfg(feature = "metal")]
 mod metal;
@@ -175,6 +176,7 @@ mod quantize;
 use candle::{bail, DType, Device, Result, Tensor};
 use cpu::{cpu_slice, CpuQ, FloatSlice};
 use format::{check_float_dtype, check_params, dispatch_float, FloatElem};
+pub use fused::{Activation, Fusion};
 use half::{bf16, f16};
 use std::borrow::Cow;
 use std::collections::HashMap;
