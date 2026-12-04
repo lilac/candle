@@ -66,7 +66,8 @@
 //! * MLX up to 0.32.2 sums `x` in the activation dtype in its single-row kernel for 2 to 6 bits (0.32.5
 //!   still does for 1 bit): one row is then up to 85 times beyond the bound (2 to 14 times for F16).
 //! * An MLX result row can depend on the number of rows of the call; the result of `matmul_t` does
-//!   not on the CPU, and on Metal only in the last bits (within the bound above).
+//!   not on the CPU, and on Metal only within the bound above (the last bits, and on the GPUs with
+//!   neural accelerators the rounding of the weights, which the kernels for 4 or more rows apply).
 //!
 //! Compare with MLX using `allowed_ours + allowed_mlx`, where `allowed_mlx` is the bound above plus
 //! `2 * u_w * B` for F16 and BF16 (all the measurements, 1 to 8 bits, 1 to 40 rows, random and real
@@ -127,13 +128,15 @@
 //! that skip it.
 //!
 //! On the GPUs with neural accelerators (Apple generation 17, M5, with macOS 26.2 or later) the products
-//! of 4 to 48 rows of F16 or BF16 activations with matrices of 2 to 6 or 8 bits whose `k` is a multiple of
-//! 128 run on Metal 4 tensor operations (`candle_metal_kernels::affine_quantized_nax`): the weights are
-//! decoded to the activation dtype (one rounding, like `mx.dequantize` of that dtype) and the products
-//! are accumulated in f32 by the accelerators, so those results have the weight rounding term
-//! `2 * u_w * B` in the bound of [`AffineQTensor::matmul_t`] (as the matrix kernels of MLX). The
-//! environment variable `CANDLE_METAL_DISABLE_NAX=1` selects the other kernels, which do not round the
-//! weights (and the accelerator kernels also give way to them where the system cannot build them).
+//! of 4 or more rows of F16 or BF16 activations with matrices of 2 to 6 or 8 bits run on Metal 4 tensor
+//! operations (`candle_metal_kernels`, `affine_quantized_nax.metal`): a matrix-vector kernel (`k` a multiple
+//! of 128, up to a few hundred rows, which it takes in tiles of 16) and a tile kernel for more rows (`k` a
+//! multiple of 64). The weights are decoded to the activation dtype (one rounding, like `mx.dequantize` of
+//! that dtype) and the products are accumulated in f32 by the accelerators, so those results have the
+//! weight rounding term `2 * u_w * B` in the bound of [`AffineQTensor::matmul_t`] (as the matrix kernels of
+//! MLX). The environment variable `CANDLE_METAL_DISABLE_NAX=1` selects the other kernels, which do not
+//! round the weights (and the accelerator kernels also give way to them where the system cannot build
+//! them).
 //!
 //! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements
@@ -191,6 +194,15 @@ use half::{bf16, f16};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Overrides the environment variable `CANDLE_METAL_DISABLE_NAX` for the whole process from now on:
+/// `Some(false)` turns the kernels for the neural accelerators of the M5 off, `Some(true)` turns them on (where
+/// there are accelerators), `None` goes back to the environment. For benchmarks and tests that compare the
+/// kernels in one process, one product after the other (see the module documentation).
+#[cfg(feature = "metal")]
+pub fn set_nax_override(enabled: Option<bool>) {
+    candle_metal_kernels::set_nax_override(enabled);
+}
 
 /// A weight matrix `[n, k]` stored in the MLX affine quantization format.
 ///

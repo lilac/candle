@@ -2,7 +2,9 @@
 //! a bit-by-bit decoder and f64 arithmetic.
 
 use super::*;
-use crate::kernels::affine_quantized::{dispatch_matmul, splitk_plan, Plan, Rows};
+use crate::kernels::affine_quantized::{
+    dispatch_matmul, nax_choice, nax_tile_plan, splitk_plan, Plan, Rows,
+};
 use crate::metal::{Commands, ResidencySet};
 use core::ffi::c_void;
 use half::{bf16, f16};
@@ -506,10 +508,10 @@ fn check_product(
     let depth = (spec.group_size / 8 + q.k / spec.group_size + 8) as f64;
     // The NAX kernels round the dequantized weights to the activation dtype first (twice the unit
     // roundoff of the dtype per value, as the matrix kernels of MLX).
-    let rounds_weights = matches!(forced, Some(Plan::Nax { .. }))
+    let rounds_weights = matches!(forced, Some(Plan::Nax { .. } | Plan::NaxTile { .. }))
         || (forced.is_none()
             && selection.is_none()
-            && affine_matmul_t_kernel_name(device, spec, mnk).starts_with("affine_qmv_nax"));
+            && affine_matmul_t_kernel_name(device, spec, mnk).contains("_nax"));
     let weight_rounding = if rounds_weights {
         2.0 * unit_roundoff(spec.dtype)
     } else {
@@ -936,7 +938,14 @@ fn kernels_stay_in_bounds() {
                 (130, 3072),
             ]
             .into_iter()
-            .map(move |(n, k)| (bits, n, k, vec![1usize, 2, 3, 5, 8, 12, 16, 17, 33, 40]))
+            .map(move |(n, k)| {
+                (
+                    bits,
+                    n,
+                    k,
+                    vec![1usize, 2, 3, 5, 8, 12, 16, 17, 33, 40, 49, 100],
+                )
+            })
         })
         .chain(
             [4usize, 8]
@@ -1180,13 +1189,12 @@ fn check_fused(
     });
     let got = to_f64(spec.dtype, &outb, m * n_out);
     // The NAX kernels round the dequantized weights to the activation dtype first.
-    let weight_rounding = if affine_fused_matmul_kernel_name(device, spec, (m, q.n, q.k), fusion)
-        .starts_with("affine_qmv_nax")
-    {
-        2.0 * unit_roundoff(spec.dtype)
-    } else {
-        0.0
-    };
+    let weight_rounding =
+        if affine_fused_matmul_kernel_name(device, spec, (m, q.n, q.k), fusion).contains("_nax") {
+            2.0 * unit_roundoff(spec.dtype)
+        } else {
+            0.0
+        };
     let (want, acc_err) = reference_fused(q, &p, m, fusion, weight_rounding);
     let u = unit_roundoff(spec.dtype);
     let mut worst = 0f64;
@@ -1289,7 +1297,7 @@ fn fused_work_matches_the_reference() {
         };
         for (n, k) in [(96usize, 128usize), (64, 384), (272, 1024)] {
             let q = HostQ::random(&mut rng, spec, n, k);
-            for m in [1usize, 2, 4, 5, 8, 9, 16, 17, 24, 33, 48] {
+            for m in [1usize, 2, 4, 5, 8, 9, 16, 17, 24, 33, 48, 49, 64, 100] {
                 for fusion in fusions() {
                     if affine_fused_matmul_supported(&device, spec, (m, n, k), &fusion) {
                         worst = worst.max(check_fused(
@@ -1297,10 +1305,12 @@ fn fused_work_matches_the_reference() {
                         ));
                         cases += 1;
                     } else {
-                        // Only the gated activation of the simdgroup-matrix kernel has a limit on the
-                        // row count (the NAX kernels, for the shapes they cover, take 48).
+                        // The gated activation of the simdgroup-matrix kernel has a limit on the row
+                        // count (the NAX kernels, for the shapes they cover, take 48), and with more
+                        // than 48 rows only the tile kernel of the neural accelerators does fused work
+                        // (not the norm and not the gated activation).
                         assert!(
-                            fusion.act == AffineAct::GatedSilu && m > 24,
+                            (fusion.act == AffineAct::GatedSilu && m > 24) || m > 48,
                             "{spec:?} m={m} {fusion:?} should be supported"
                         );
                     }
@@ -1374,7 +1384,7 @@ fn fused_work_is_refused_where_there_is_no_kernel() {
     assert!(!affine_fused_matmul_supported(
         &device,
         spec,
-        (49, 64, 256),
+        (129, 64, 256),
         &norm
     ));
     assert!(!affine_fused_matmul_supported(
@@ -1451,7 +1461,7 @@ fn matmul_nax_kernels() {
                     for (wk, bn) in [(4usize, 32usize), (8, 32), (4, 16), (8, 16)] {
                         let (n, k) = (128, 256);
                         let q = HostQ::random(&mut rng, spec, n, k);
-                        for m in [1usize, 4, 5, 16, 17, 33, 48] {
+                        for m in [1usize, 4, 5, 16, 17, 33, 48, 100, 193] {
                             worst = worst.max(check_product(
                                 &mut rng,
                                 &device,
@@ -1469,4 +1479,230 @@ fn matmul_nax_kernels() {
         }
     }
     eprintln!("[affine nax] worst error / allowed: {worst:.3}");
+}
+
+/// The NAX tile kernel (when the GPU has the accelerators) for every format and the two activation dtypes, with both
+/// heights of the tile and row counts and columns around its tile boundaries.
+#[test]
+fn matmul_nax_tile_kernels() {
+    let device = device();
+    if !nax_supported(&device) {
+        eprintln!("[affine nax tile] skipped: no neural accelerators here");
+        return;
+    }
+    let kernels = Kernels::new();
+    let mut rng = Rng(22);
+    let mut worst = 0f64;
+    let mut runs = 0;
+    for bits in [2usize, 3, 4, 5, 6, 8] {
+        for group_size in [32usize, 64, 128] {
+            for dtype in [DType::F16, DType::BF16] {
+                for scale_dtype in [dtype, DType::F32] {
+                    let spec = AffineQuantSpec {
+                        bits,
+                        group_size,
+                        dtype,
+                        scale_dtype,
+                    };
+                    // k: three steps of 64 values (of 128 with the biggest groups); 128 columns are
+                    // two whole tiles, 100 a partial one.
+                    let k = 3 * group_size.max(64);
+                    for n in [128usize, 100] {
+                        let q = HostQ::random(&mut rng, spec, n, k);
+                        for m in [1usize, 17, 31, 32, 33, 63, 64, 65, 100] {
+                            for bm in [32usize, 64] {
+                                worst = worst.max(check_product(
+                                    &mut rng,
+                                    &device,
+                                    &kernels,
+                                    &q,
+                                    m,
+                                    None,
+                                    Some(Plan::NaxTile { bm }),
+                                    false,
+                                ));
+                                runs += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("[affine nax tile] {runs} products, worst error / allowed: {worst:.3}");
+}
+
+/// The tile kernel with its fused work (bias, activation, residual), in the results of whole tiles
+/// and of partial ones, and the products the host sends to it (the kernel name says so).
+#[test]
+fn matmul_nax_tile_fused_work() {
+    let device = device();
+    if !nax_supported(&device) {
+        eprintln!("[affine nax tile] skipped: no neural accelerators here");
+        return;
+    }
+    let kernels = Kernels::new();
+    let mut rng = Rng(23);
+    let spec = AffineQuantSpec {
+        bits: 4,
+        group_size: 64,
+        dtype: DType::F16,
+        scale_dtype: DType::F16,
+    };
+    let none = AffineFusion::default();
+    let mut worst = 0f64;
+    // (k is a multiple of 64 but not of 128: the matrix-vector kernel does not apply, the tile kernel does)
+    for (n, k) in [(128usize, 192usize), (100, 320), (64, 448)] {
+        let q = HostQ::random(&mut rng, spec, n, k);
+        for m in [49usize, 64, 65, 128, 200] {
+            for fusion in [
+                AffineFusion { bias: true, ..none },
+                AffineFusion {
+                    residual: true,
+                    ..none
+                },
+                AffineFusion {
+                    act: AffineAct::GeluErf,
+                    ..none
+                },
+                AffineFusion {
+                    bias: true,
+                    act: AffineAct::Silu,
+                    residual: true,
+                    ..none
+                },
+            ] {
+                assert!(
+                    affine_fused_matmul_kernel_name(&device, spec, (m, n, k), &fusion)
+                        .starts_with("affine_qmm_t_nax"),
+                    "m={m} n={n} k={k} {fusion:?}"
+                );
+                worst = worst.max(check_fused(
+                    &mut rng, &device, &kernels, &q, m, &fusion, false,
+                ));
+            }
+            // In place, as the residual connection of a block does it.
+            check_fused(
+                &mut rng,
+                &device,
+                &kernels,
+                &q,
+                m,
+                &AffineFusion {
+                    residual: true,
+                    ..none
+                },
+                true,
+            );
+        }
+    }
+    // No tile kernel for the norm and the gated activation (the matrix-vector kernel does them up to 128 rows):
+    // refused, not computed wrongly.
+    for fusion in [
+        AffineFusion { norm: true, ..none },
+        AffineFusion {
+            act: AffineAct::GatedSilu,
+            ..none
+        },
+    ] {
+        assert!(!affine_fused_matmul_supported(
+            &device,
+            spec,
+            (200, 128, 256),
+            &fusion
+        ));
+    }
+    eprintln!("[affine nax tile, fused] worst error / allowed: {worst:.3}");
+}
+
+/// Which tile the host chooses, where the tile kernel does not apply, and where it takes over from the
+/// matrix-vector kernel (the crossovers that were measured on an M5 Max).
+#[test]
+fn nax_tile_plan_choices() {
+    let spec = AffineQuantSpec {
+        bits: 4,
+        group_size: 64,
+        dtype: DType::F16,
+        scale_dtype: DType::F16,
+    };
+    // Tiles of 32 rows, tiles of 64 for many rows.
+    assert_eq!(
+        nax_tile_plan(spec, (64, 4096, 1024)),
+        Some(Plan::NaxTile { bm: 32 })
+    );
+    assert_eq!(
+        nax_tile_plan(spec, (512, 1024, 2048)),
+        Some(Plan::NaxTile { bm: 32 })
+    );
+    assert_eq!(
+        nax_tile_plan(spec, (1500, 1024, 3072)),
+        Some(Plan::NaxTile { bm: 64 })
+    );
+    // 6 and 8 bits, bf16.
+    assert!(nax_tile_plan(AffineQuantSpec { bits: 6, ..spec }, (100, 1024, 1024)).is_some());
+    assert!(nax_tile_plan(AffineQuantSpec { bits: 8, ..spec }, (100, 1024, 1024)).is_some());
+    assert!(nax_tile_plan(
+        AffineQuantSpec {
+            dtype: DType::BF16,
+            scale_dtype: DType::BF16,
+            ..spec
+        },
+        (100, 1024, 1024)
+    )
+    .is_some());
+    // 1 and 7 bits, f32, k that is not a multiple of 64.
+    assert!(nax_tile_plan(AffineQuantSpec { bits: 1, ..spec }, (100, 1024, 1024)).is_none());
+    assert!(nax_tile_plan(
+        AffineQuantSpec {
+            dtype: DType::F32,
+            scale_dtype: DType::F32,
+            ..spec
+        },
+        (100, 1024, 1024)
+    )
+    .is_none());
+    assert!(nax_tile_plan(
+        AffineQuantSpec {
+            group_size: 32,
+            ..spec
+        },
+        (100, 1024, 96)
+    )
+    .is_none());
+
+    // The crossovers between the two NAX kernels, per shape of a layer (n, k): the rows from which the tile
+    // kernel is the better one (measured: 56 to 64, 32 to 48, 128 to 160, 192).
+    let vector = |m: usize, n: usize, k: usize| {
+        matches!(nax_choice(spec, (m, n, k)), Some(Plan::Nax { .. }))
+    };
+    let tile = |m: usize, n: usize, k: usize| {
+        matches!(nax_choice(spec, (m, n, k)), Some(Plan::NaxTile { .. }))
+    };
+    for (n, k, first_tile) in [
+        (4096, 1024, 64),
+        (6144, 1024, 48),
+        (1024, 2048, 160),
+        (1024, 3072, 192),
+    ] {
+        assert!(
+            vector(first_tile / 2, n, k),
+            "{n}x{k} at {} rows",
+            first_tile / 2
+        );
+        assert!(
+            tile(first_tile * 3 / 2, n, k),
+            "{n}x{k} at {} rows",
+            first_tile * 3 / 2
+        );
+    }
+    // Always the matrix-vector kernel for a few rows (and none below 4), the tile kernel for many.
+    assert!(vector(4, 4096, 1024) && vector(18, 1024, 3072));
+    assert_eq!(nax_choice(spec, (3, 4096, 1024)), None);
+    // A vocabulary: the other kernels below 10 rows.
+    assert_eq!(nax_choice(spec, (8, 36864, 1024)), None);
+    assert!(vector(12, 36864, 1024));
+    assert!(tile(1500, 1024, 2048) && tile(300, 1024, 3072));
+    // K a multiple of 64 but not of 128: only the tile kernel, from 32 rows.
+    assert_eq!(nax_choice(spec, (16, 4096, 960)), None);
+    assert!(tile(32, 4096, 960));
 }

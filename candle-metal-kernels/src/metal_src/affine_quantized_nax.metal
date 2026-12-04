@@ -468,6 +468,298 @@ AFFINE_UNROLL
   }
 }
 
+///////////////////////////////////////////////////////////////////////////////
+// Matrix-matrix product for many rows
+///////////////////////////////////////////////////////////////////////////////
+
+// Whether the rows of x and the columns of y end inside a tile (the host sets both for this kernel).
+constant bool tile_aligned_m [[function_constant(5)]];
+constant bool tile_aligned_n [[function_constant(6)]];
+
+// Loads the fragment at the top-left of `src` (rows of `ld` values, `ld` and `src` a multiple of 4 values).
+METAL_FUNC void nax_load(thread nax_frag_t& dst, const device T* src, int ld, short2 coord) {
+  src += coord.y * ld + coord.x;
+AFFINE_UNROLL
+  for (short r = 0; r < 2; r++) {
+    const vec<T, 4> v = *(const device vec<T, 4>*)(src + 8 * r * ld);
+AFFINE_UNROLL
+    for (short j = 0; j < 4; j++) {
+      dst[4 * r + j] = v[j];
+    }
+  }
+}
+
+METAL_FUNC void nax_load(thread nax_frag_t& dst, const threadgroup T* src, int ld, short2 coord) {
+  src += coord.y * ld + coord.x;
+AFFINE_UNROLL
+  for (short r = 0; r < 2; r++) {
+    const vec<T, 4> v = *(const threadgroup vec<T, 4>*)(src + 8 * r * ld);
+AFFINE_UNROLL
+    for (short j = 0; j < 4; j++) {
+      dst[4 * r + j] = v[j];
+    }
+  }
+}
+
+// The same for the rows of the fragment below `rows` (the others are zeros).
+METAL_FUNC void nax_load_rows(
+    thread nax_frag_t& dst, const device T* src, int ld, short2 coord, short rows) {
+  src += coord.y * ld + coord.x;
+AFFINE_UNROLL
+  for (short r = 0; r < 2; r++) {
+    vec<T, 4> v = vec<T, 4>(T(0));
+    if (coord.y + 8 * r < rows) {
+      v = *(const device vec<T, 4>*)(src + 8 * r * ld);
+    }
+AFFINE_UNROLL
+    for (short j = 0; j < 4; j++) {
+      dst[4 * r + j] = v[j];
+    }
+  }
+}
+
+// Decodes the 8 values that start at the byte `p` (`BITS` bytes hold 8 values) as `scale * q + bias` in T.
+METAL_FUNC vec<T, 8> nax_dequantize8(const device uint8_t* p, float scale, float bias) {
+  vec<T, 8> v;
+  if constexpr (NAX_HALF_DEQUANT) {
+    const half2 sc = half2(half(scale));
+    const half2 bi = half2(half(bias));
+    if constexpr (BITS == 4) {
+      const uint word = *(const device uint*)p;
+AFFINE_UNROLL
+      for (short i = 0; i < 4; i++) {
+        const uint pair = (word >> (4 * i)) & 0x000f000f;
+        const half2 d = fma(as_type<half2>(pair | 0x64006400) - half2(1024.0h), sc, bi);
+        v[i] = static_cast<T>(d.x);
+        v[i + 4] = static_cast<T>(d.y);
+      }
+    } else {
+      const uint2 words = *(const device uint2*)p;
+AFFINE_UNROLL
+      for (short i = 0; i < 2; i++) {
+        const uint w0 = i == 0 ? words.x : words.y;
+        const half2 d0 = fma(as_type<half2>((w0 & 0x00ff00ff) | 0x64006400) - half2(1024.0h), sc, bi);
+        const half2 d1 = fma(as_type<half2>(((w0 >> 8) & 0x00ff00ff) | 0x64006400) - half2(1024.0h), sc, bi);
+        v[4 * i] = static_cast<T>(d0.x);
+        v[4 * i + 2] = static_cast<T>(d0.y);
+        v[4 * i + 1] = static_cast<T>(d1.x);
+        v[4 * i + 3] = static_cast<T>(d1.y);
+      }
+    }
+  } else {
+    // The 8 values are a bit stream of BITS bytes.
+    ulong bits = 0;
+AFFINE_UNROLL
+    for (short i = 0; i < BITS; i++) {
+      bits |= ulong(p[i]) << (8 * i);
+    }
+AFFINE_UNROLL
+    for (short i = 0; i < 8; i++) {
+      v[i] = static_cast<T>(scale * float((bits >> (BITS * i)) & ((1u << BITS) - 1)) + bias);
+    }
+  }
+  return v;
+}
+
+// y[M, N] = x[M, K] . W[N, K]^T in tiles of BM x BN, K in steps of BK (a multiple of the group size and of 8
+// values): a threadgroup of WM x WN simdgroups decodes the BN x BK tile of the matrix into threadgroup memory
+// (T), every simdgroup multiplies its (BM / WM) x (BN / WN) part of the rows of x, read from device memory, with
+// it on the accelerators. The fused work of the host (bias, GELU / SiLU, residual) is applied when the results
+// are written. K must be a multiple of BK and x aligned to 8 bytes.
+//
+// With `PREFETCH` (BK = 64) the fragments of x of the next step of 32 values of K are loaded while the multiplies
+// of the current one run, so that the (device memory) latency of the loads is not on the way of the accelerators:
+// 15 to 30 % faster for tiles of 32 rows (TM = 1), 8 to 30 % slower for tiles of 64 rows (the registers).
+// grid = (ceil(N / BN), ceil(M / BM)), threadgroup = (32, WN, WM).
+template <int BM, int BN, int BK, int WM, int WN, bool PREFETCH>
+[[kernel]] void affine_qmm_t_nax(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& M [[buffer(7)]],
+    const device T* bias_v [[buffer(14), function_constant(fuse_bias)]],
+    const device T* res [[buffer(15), function_constant(fuse_res)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int threads = WM * WN * 32;
+  constexpr int BKp = BK + 16 / sizeof(T);
+  constexpr short SM = BM / WM;
+  constexpr short SN = BN / WN;
+  constexpr short SK = 32;
+  constexpr short TM = SM / 16;
+  constexpr short TN = SN / 16;
+  constexpr short TK = SK / 16;
+  static_assert(TN % 2 == 0, "multiplies of 16 x 32 x 16");
+  // Every thread decodes VPT consecutive values of one row of the tile per step.
+  constexpr int VPT = BN * BK / threads;
+  constexpr int chunks = BK / VPT;
+  static_assert(VPT % 8 == 0 && BK % VPT == 0 && threads % chunks == 0, "layout of the loader");
+
+  threadgroup T Ws[BN * BKp];
+
+  const int y_row = tid.y * BM;
+  const int y_col = tid.x * BN;
+  const int row_bytes = K * BITS / 8;
+  const int row_groups = K / GROUP_SIZE;
+
+  const int lrow = lid / chunks;
+  const int lcol = (lid % chunks) * VPT;
+  const int wrow = y_col + lrow;
+  const bool wvalid = tile_aligned_n || wrow < N;
+  const int64_t wsel = wvalid ? wrow : 0;
+  const device uint8_t* wp = (const device uint8_t*)w + wsel * row_bytes;
+  const device S* sp = scales + wsel * row_groups;
+  const device S* bp = biases + wsel * row_groups;
+  threadgroup T* wd = Ws + lrow * BKp + lcol;
+
+  const short2 coord = nax_coord(simd_lid);
+  const short tm = SM * (simd_gid / WN);
+  const short tn = SN * (simd_gid % WN);
+  const short rows_left = static_cast<short>(min(int(SM), M - (y_row + tm)));
+  const short cols_left = static_cast<short>(min(int(SN), N - (y_col + tn)));
+
+  nax_acc_t D[TM][TN];
+AFFINE_UNROLL
+  for (short i = 0; i < TM; i++) {
+AFFINE_UNROLL
+    for (short j = 0; j < TN; j++) {
+      D[i][j] = nax_acc_t(0);
+    }
+  }
+  const device T* xs = x + (y_row + tm) * static_cast<int64_t>(K);
+
+  // The fragments of x of the step of 32 values of K that starts at `kx`.
+  auto load_x = [&](int kx, thread nax_frag_t (&a)[TM][TK]) {
+AFFINE_UNROLL
+    for (short i = 0; i < TM; i++) {
+AFFINE_UNROLL
+      for (short j = 0; j < TK; j++) {
+        const device T* src = xs + 16 * i * static_cast<int64_t>(K) + kx + 16 * j;
+        if (tile_aligned_m) {
+          nax_load(a[i][j], src, K, coord);
+        } else {
+          nax_load_rows(a[i][j], src, K, coord, static_cast<short>(rows_left - 16 * i));
+        }
+      }
+    }
+  };
+  // The fragments of the decoded tile of the matrix of the step that starts at `kk1` and the multiplies.
+  auto multiply = [&](int kk1, const thread nax_frag_t (&a)[TM][TK]) {
+    nax_frag_t b[TN][TK];
+AFFINE_UNROLL
+    for (short i = 0; i < TN; i++) {
+AFFINE_UNROLL
+      for (short j = 0; j < TK; j++) {
+        nax_load(b[i][j], Ws + (tn + 16 * i) * BKp + kk1 + 16 * j, BKp, coord);
+      }
+    }
+AFFINE_UNROLL
+    for (short i = 0; i < TM; i++) {
+AFFINE_UNROLL
+      for (short j = 0; j < TN; j += 2) {
+AFFINE_UNROLL
+        for (short l = 0; l < TK; l++) {
+          nax_mma(D[i][j], D[i][j + 1], a[i][l], b[j][l], b[j + 1][l]);
+        }
+      }
+    }
+  };
+  nax_frag_t xa[TM][TK];
+  nax_frag_t xb[TM][TK];
+  if constexpr (PREFETCH) {
+    static_assert(BK == 2 * SK, "two steps per tile");
+    load_x(0, xa);
+  }
+
+  for (int k = 0; k < K; k += BK) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wvalid) {
+      const int kk = k + lcol;
+      const float scale = float(sp[kk / GROUP_SIZE]);
+      const float bias = float(bp[kk / GROUP_SIZE]);
+AFFINE_UNROLL
+      for (int c = 0; c < VPT / 8; c++) {
+        *(threadgroup vec<T, 8>*)(wd + 8 * c) =
+            nax_dequantize8(wp + (kk + 8 * c) * BITS / 8, scale, bias);
+      }
+    } else {
+AFFINE_UNROLL
+      for (int c = 0; c < VPT / 8; c++) {
+        *(threadgroup vec<T, 8>*)(wd + 8 * c) = vec<T, 8>(T(0));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if constexpr (PREFETCH) {
+      load_x(k + SK, xb);
+      multiply(0, xa);
+      if (k + BK < K) {
+        load_x(k + BK, xa);
+      }
+      multiply(SK, xb);
+    } else {
+      // (Not unrolled: with the loads of the two steps in flight the registers do not suffice.)
+#pragma clang loop unroll(disable)
+      for (short kk1 = 0; kk1 < BK; kk1 += SK) {
+        volatile int compiler_barrier;
+        load_x(k + kk1, xa);
+        multiply(kk1, xa);
+        (void)compiler_barrier;
+      }
+    }
+  }
+
+  // The results with the fused work.
+  device T* yp = y + (y_row + tm) * static_cast<int64_t>(N) + y_col + tn;
+  const int64_t base = (y_row + tm) * static_cast<int64_t>(N) + y_col + tn;
+AFFINE_UNROLL
+  for (short i = 0; i < TM; i++) {
+AFFINE_UNROLL
+    for (short j = 0; j < TN; j++) {
+AFFINE_UNROLL
+      for (short r = 0; r < 2; r++) {
+        const short row = 16 * i + 8 * r + coord.y;
+        if (!tile_aligned_m && row >= rows_left) {
+          continue;
+        }
+AFFINE_UNROLL
+        for (short e = 0; e < 4; e++) {
+          const short col = 16 * j + coord.x + e;
+          if (!tile_aligned_n && col >= cols_left) {
+            continue;
+          }
+          float out = D[i][j][4 * r + e];
+          if (fuse_bias) {
+            out += float(bias_v[y_col + tn + col]);
+          }
+          if (fuse_act == 2) {
+            out = 0.5f * out * (1.0f + affine_erf(out * 0.70710678118654752f));
+          } else if (fuse_act == 3) {
+            out = affine_silu(out);
+          }
+          if (fuse_res) {
+            out += float(res[base + row * static_cast<int64_t>(N) + col]);
+          }
+          yp[row * static_cast<int64_t>(N) + col] = static_cast<T>(out);
+        }
+      }
+    }
+  }
+}
+
+#define instantiate_qmm_nax(bm, bn, wm, wn, prefetch)                                               \
+  template [[host_name("affine_qmm_t_nax_" #bm "x" #bn)]] [[kernel]] decltype(                       \
+      affine_qmm_t_nax<bm, bn, 64, wm, wn, prefetch>) affine_qmm_t_nax<bm, bn, 64, wm, wn, prefetch>;
+
+instantiate_qmm_nax(64, 64, 2, 2, false)
+instantiate_qmm_nax(32, 64, 2, 2, true)
+
 #define instantiate_qmv_nax(wk, bn)                                                       \
   template [[host_name("affine_qmv_nax_wk" #wk "_bn" #bn)]] [[kernel]] decltype(          \
       affine_qmv_nax<wk, bn>) affine_qmv_nax<wk, bn>;
