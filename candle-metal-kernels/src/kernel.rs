@@ -1,6 +1,7 @@
 use crate::source::{
     AFFINE, AFFINE_QUANTIZED, BINARY, CAST, CONV, FILL, GEMV, INDEXING, MLX_GEMM, MLX_SORT,
-    QK_NORM_ROPE, QUANTIZED, RANDOM, REDUCE, SDPA, SDPA_RAGGED, SORT, TERNARY, UNARY,
+    QK_NORM_ROPE, QK_ROPE_SDPA_RAGGED, QUANTIZED, RANDOM, REDUCE, SDPA, SDPA_RAGGED, SORT, TERNARY,
+    UNARY,
 };
 use crate::utils::get_env_bool;
 use crate::{
@@ -108,6 +109,7 @@ impl Kernels {
             Source::Sdpa => SDPA,
             Source::SdpaRagged => SDPA_RAGGED,
             Source::QkNormRope => QK_NORM_ROPE,
+            Source::QkRopeSdpaRagged => QK_ROPE_SDPA_RAGGED,
         }
     }
 
