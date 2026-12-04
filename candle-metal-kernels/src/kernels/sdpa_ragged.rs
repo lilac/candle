@@ -46,6 +46,32 @@ impl EncoderParam for SdpaRaggedParams {
 /// the same of 4; 64 threadgroups of 8 simdgroups are the fastest).
 const THREAD_BUDGET: usize = 20_000;
 
+/// The kernel of an element type, a head size and a GQA factor. The names are literals: the
+/// lookup of the pipeline, which every dispatch makes, then allocates nothing.
+fn kernel_name(itype: SdpaDType, d: usize, gqa: usize) -> Option<&'static str> {
+    Some(match (itype, d, gqa) {
+        (SdpaDType::F16, 64, 1) => "sdpa_ragged_float16_64_g1",
+        (SdpaDType::F16, 64, 2) => "sdpa_ragged_float16_64_g2",
+        (SdpaDType::F16, 64, 4) => "sdpa_ragged_float16_64_g4",
+        (SdpaDType::F16, 128, 1) => "sdpa_ragged_float16_128_g1",
+        (SdpaDType::F16, 128, 2) => "sdpa_ragged_float16_128_g2",
+        (SdpaDType::F16, 128, 4) => "sdpa_ragged_float16_128_g4",
+        (SdpaDType::BF16, 64, 1) => "sdpa_ragged_bfloat16_64_g1",
+        (SdpaDType::BF16, 64, 2) => "sdpa_ragged_bfloat16_64_g2",
+        (SdpaDType::BF16, 64, 4) => "sdpa_ragged_bfloat16_64_g4",
+        (SdpaDType::BF16, 128, 1) => "sdpa_ragged_bfloat16_128_g1",
+        (SdpaDType::BF16, 128, 2) => "sdpa_ragged_bfloat16_128_g2",
+        (SdpaDType::BF16, 128, 4) => "sdpa_ragged_bfloat16_128_g4",
+        (SdpaDType::F32, 64, 1) => "sdpa_ragged_float32_64_g1",
+        (SdpaDType::F32, 64, 2) => "sdpa_ragged_float32_64_g2",
+        (SdpaDType::F32, 64, 4) => "sdpa_ragged_float32_64_g4",
+        (SdpaDType::F32, 128, 1) => "sdpa_ragged_float32_128_g1",
+        (SdpaDType::F32, 128, 2) => "sdpa_ragged_float32_128_g2",
+        (SdpaDType::F32, 128, 4) => "sdpa_ragged_float32_128_g4",
+        _ => return None,
+    })
+}
+
 /// Number of simdgroups of a threadgroup of the ragged decode kernel for rows of at most
 /// `max_keys` keys when `threadgroups` threadgroups (rows x kv heads) are launched: the keys of a
 /// row are spread over the simdgroups, which are merged at the end, so a short row wants few
@@ -209,13 +235,10 @@ pub fn call_sdpa_ragged_with_simdgroups(
         return Ok(());
     }
 
-    let itype_name = match itype {
-        SdpaDType::F16 => "float16",
-        SdpaDType::BF16 => "bfloat16",
-        SdpaDType::F32 => "float32",
-    };
-    let name = format!("sdpa_ragged_{itype_name}_{d}_g{gqa}");
-    let pipeline = kernels.load_pipeline(device, Source::SdpaRagged, name.clone())?;
+    let name = kernel_name(itype, d, gqa)
+        .ok_or_else(|| invalid(format!("no kernel for {d} x {gqa} query heads per kv head")))?;
+    let pipeline =
+        kernels.load_pipeline_with_defines_ref(device, Source::SdpaRagged, None, name, None)?;
     let nsg =
         simdgroups.unwrap_or_else(|| sdpa_ragged_simdgroups(max_keys, gqa, d, rows * kv_heads));
     if nsg == 0 || 4 * gqa * nsg * (d + 2) > THREADGROUP_MEMORY_BYTES {
@@ -230,18 +253,17 @@ pub fn call_sdpa_ragged_with_simdgroups(
             pipeline.max_total_threads_per_threadgroup()
         )));
     }
-    let strides_of = |t: &SdpaOperand, n: usize| -> Vec<i64> {
-        (0..n)
-            .map(|i| {
-                if t.shape[i] == 1 {
-                    0
-                } else {
-                    t.strides[i] as i64
-                }
-            })
-            .collect()
+    // (the three leading strides, 0 for a dimension of 1; q only uses the first two)
+    let strides_of = |t: &SdpaOperand| -> [i64; 3] {
+        std::array::from_fn(|i| {
+            if t.shape[i] == 1 {
+                0
+            } else {
+                t.strides[i] as i64
+            }
+        })
     };
-    let (qs, ks, vs) = (strides_of(&q, 2), strides_of(&k, 3), strides_of(&v, 3));
+    let (qs, ks, vs) = (strides_of(&q), strides_of(&k), strides_of(&v));
     let params = SdpaRaggedParams {
         kv_len: kv_len as i32,
         plan_stride: plan_stride as i32,

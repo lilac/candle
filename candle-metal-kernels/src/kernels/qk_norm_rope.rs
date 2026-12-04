@@ -7,6 +7,7 @@ use crate::{
     EncoderParam, Kernels, MetalKernelError, Output, Source, Value,
 };
 use objc2_metal::MTLSize;
+use std::sync::OnceLock;
 
 /// Head sizes of the fused q / k norm + rope + cache write kernel.
 pub const QK_NORM_ROPE_HEAD_DIMS: [usize; 2] = [64, 128];
@@ -34,6 +35,29 @@ impl EncoderParam for QkNormRopeParams {
     fn set_param(encoder: &ComputeCommandEncoder, position: usize, data: Self) {
         encoder.set_bytes(position, &data);
     }
+}
+
+/// The kernel of an element type and a head size. The names are literals: the lookup of the
+/// pipeline, which every dispatch makes, then allocates nothing.
+fn kernel_name(dtype: DType, head_dim: usize) -> Option<&'static str> {
+    Some(match (dtype, head_dim) {
+        (DType::F16, 64) => "qk_norm_rope_kv_append_float16_64",
+        (DType::F16, 128) => "qk_norm_rope_kv_append_float16_128",
+        (DType::BF16, 64) => "qk_norm_rope_kv_append_bfloat16_64",
+        (DType::BF16, 128) => "qk_norm_rope_kv_append_bfloat16_128",
+        (DType::F32, 64) => "qk_norm_rope_kv_append_float32_64",
+        (DType::F32, 128) => "qk_norm_rope_kv_append_float32_128",
+        _ => return None,
+    })
+}
+
+/// The function constants of the kernel for the norms that are applied, built once per
+/// combination (a pipeline is looked up with them at every dispatch).
+fn norm_constants(q_norm: bool, k_norm: bool) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 4] = [const { OnceLock::new() }; 4];
+    CONSTANTS[2 * q_norm as usize + k_norm as usize].get_or_init(|| {
+        ConstantValues::new(vec![(40, Value::Bool(q_norm)), (41, Value::Bool(k_norm))])
+    })
 }
 
 /// A `[batch, seq, heads, head_dim]` input of the kernel: buffer, start offset in bytes and the
@@ -93,19 +117,16 @@ pub fn call_qk_norm_rope_kv_append(
     cache_len: usize,
 ) -> Result<(), MetalKernelError> {
     let invalid = |msg: String| MetalKernelError::InvalidInput(format!("qk_norm_rope: {msg}"));
-    let name = match dtype {
-        DType::F16 => "float16",
-        DType::BF16 => "bfloat16",
-        DType::F32 => "float32",
-        other => return Err(invalid(format!("unsupported dtype {other:?}"))),
-    };
-    if !QK_NORM_ROPE_HEAD_DIMS.contains(&head_dim) {
+    if !matches!(dtype, DType::F16 | DType::BF16 | DType::F32) {
+        return Err(invalid(format!("unsupported dtype {dtype:?}")));
+    }
+    let Some(name) = kernel_name(dtype, head_dim) else {
         return Err(MetalKernelError::SdpaHeadSizeMismatch {
             variation: "qk_norm_rope",
             got: head_dim,
             expected: QK_NORM_ROPE_HEAD_DIMS.to_vec(),
         });
-    }
+    };
     if n_q_heads == 0 || n_kv_heads == 0 {
         return Err(invalid("no heads".into()));
     }
@@ -135,22 +156,19 @@ pub fn call_qk_norm_rope_kv_append(
         k_cache_strides: k_cache.strides.map(|v| v as i64),
         v_cache_strides: v_cache.strides.map(|v| v as i64),
     };
-    let constants = Some(ConstantValues::new(vec![
-        (40, Value::Bool(q_norm.is_some())),
-        (41, Value::Bool(k_norm.is_some())),
-    ]));
-    let pipeline = kernels.load_pipeline_with_constants(
+    let pipeline = kernels.load_pipeline_with_defines_ref(
         device,
         Source::QkNormRope,
-        format!("qk_norm_rope_kv_append_{name}_{head_dim}"),
-        constants,
+        None,
+        name,
+        Some(norm_constants(q_norm.is_some(), k_norm.is_some())),
     )?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);
     debug_group!(
         encoder,
-        "qk_norm_rope_kv_append {name} d={head_dim} tokens={} heads={n_q_heads}/{n_kv_heads}",
+        "{name} tokens={} heads={n_q_heads}/{n_kv_heads}",
         batch * seq
     );
     set_params!(

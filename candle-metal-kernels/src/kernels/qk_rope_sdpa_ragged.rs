@@ -12,6 +12,7 @@ use crate::{
     EncoderParam, Kernels, MetalKernelError, Output, Source, Value,
 };
 use objc2_metal::MTLSize;
+use std::sync::OnceLock;
 
 /// Threadgroup memory of a Metal threadgroup, in bytes.
 const THREADGROUP_MEMORY_BYTES: usize = 32 * 1024;
@@ -38,6 +39,41 @@ impl EncoderParam for QkRopeSdpaParams {
     fn set_param(encoder: &ComputeCommandEncoder, position: usize, data: Self) {
         encoder.set_bytes(position, &data);
     }
+}
+
+/// The kernel of an element type, a head size and a GQA factor. The names are literals: the
+/// lookup of the pipeline, which every dispatch makes, then allocates nothing.
+fn kernel_name(dtype: DType, head_dim: usize, gqa: usize) -> Option<&'static str> {
+    Some(match (dtype, head_dim, gqa) {
+        (DType::F16, 64, 1) => "qk_rope_sdpa_ragged_float16_64_g1",
+        (DType::F16, 64, 2) => "qk_rope_sdpa_ragged_float16_64_g2",
+        (DType::F16, 64, 4) => "qk_rope_sdpa_ragged_float16_64_g4",
+        (DType::F16, 128, 1) => "qk_rope_sdpa_ragged_float16_128_g1",
+        (DType::F16, 128, 2) => "qk_rope_sdpa_ragged_float16_128_g2",
+        (DType::F16, 128, 4) => "qk_rope_sdpa_ragged_float16_128_g4",
+        (DType::BF16, 64, 1) => "qk_rope_sdpa_ragged_bfloat16_64_g1",
+        (DType::BF16, 64, 2) => "qk_rope_sdpa_ragged_bfloat16_64_g2",
+        (DType::BF16, 64, 4) => "qk_rope_sdpa_ragged_bfloat16_64_g4",
+        (DType::BF16, 128, 1) => "qk_rope_sdpa_ragged_bfloat16_128_g1",
+        (DType::BF16, 128, 2) => "qk_rope_sdpa_ragged_bfloat16_128_g2",
+        (DType::BF16, 128, 4) => "qk_rope_sdpa_ragged_bfloat16_128_g4",
+        (DType::F32, 64, 1) => "qk_rope_sdpa_ragged_float32_64_g1",
+        (DType::F32, 64, 2) => "qk_rope_sdpa_ragged_float32_64_g2",
+        (DType::F32, 64, 4) => "qk_rope_sdpa_ragged_float32_64_g4",
+        (DType::F32, 128, 1) => "qk_rope_sdpa_ragged_float32_128_g1",
+        (DType::F32, 128, 2) => "qk_rope_sdpa_ragged_float32_128_g2",
+        (DType::F32, 128, 4) => "qk_rope_sdpa_ragged_float32_128_g4",
+        _ => return None,
+    })
+}
+
+/// The function constants of the kernel for the norms that are applied, built once per
+/// combination (a pipeline is looked up with them at every dispatch).
+fn norm_constants(q_norm: bool, k_norm: bool) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 4] = [const { OnceLock::new() }; 4];
+    CONSTANTS[2 * q_norm as usize + k_norm as usize].get_or_init(|| {
+        ConstantValues::new(vec![(50, Value::Bool(q_norm)), (51, Value::Bool(k_norm))])
+    })
 }
 
 /// Number of simdgroups of a threadgroup of the fused kernel: the one of the ragged attention
@@ -104,12 +140,9 @@ pub fn call_qk_rope_sdpa_ragged(
 ) -> Result<(), MetalKernelError> {
     let invalid =
         |msg: String| MetalKernelError::InvalidInput(format!("qk_rope_sdpa_ragged: {msg}"));
-    let name = match dtype {
-        DType::F16 => "float16",
-        DType::BF16 => "bfloat16",
-        DType::F32 => "float32",
-        other => return Err(invalid(format!("unsupported dtype {other:?}"))),
-    };
+    if !matches!(dtype, DType::F16 | DType::BF16 | DType::F32) {
+        return Err(invalid(format!("unsupported dtype {dtype:?}")));
+    }
     if n_kv_heads == 0 || n_q_heads % n_kv_heads != 0 {
         return Err(invalid(format!(
             "{n_q_heads} query heads is not a multiple of {n_kv_heads} key/value heads"
@@ -150,15 +183,17 @@ pub fn call_qk_rope_sdpa_ragged(
             "{nsg} simdgroups do not fit the {THREADGROUP_MEMORY_BYTES} bytes of threadgroup memory with {gqa} heads of {head_dim}"
         )));
     }
-    let constants = Some(ConstantValues::new(vec![
-        (50, Value::Bool(q_norm.is_some())),
-        (51, Value::Bool(k_norm.is_some())),
-    ]));
-    let pipeline = kernels.load_pipeline_with_constants(
+    let name = kernel_name(dtype, head_dim, gqa).ok_or_else(|| {
+        invalid(format!(
+            "no kernel for {head_dim} x {gqa} heads per kv head"
+        ))
+    })?;
+    let pipeline = kernels.load_pipeline_with_defines_ref(
         device,
         Source::QkRopeSdpaRagged,
-        format!("qk_rope_sdpa_ragged_{name}_{head_dim}_g{gqa}"),
-        constants,
+        None,
+        name,
+        Some(norm_constants(q_norm.is_some(), k_norm.is_some())),
     )?;
     let threads = 32 * nsg;
     if pipeline.max_total_threads_per_threadgroup() < threads {
@@ -188,7 +223,7 @@ pub fn call_qk_rope_sdpa_ragged(
     encoder.set_compute_pipeline_state(&pipeline);
     debug_group!(
         encoder,
-        "qk_rope_sdpa_ragged {name} d={head_dim} rows={rows} heads={n_q_heads}/{n_kv_heads} kv_len={kv_len} max_keys={max_keys} nsg={nsg}"
+        "{name} rows={rows} heads={n_q_heads}/{n_kv_heads} kv_len={kv_len} max_keys={max_keys} nsg={nsg}"
     );
     set_params!(
         encoder,
