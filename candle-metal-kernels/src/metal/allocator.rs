@@ -54,11 +54,63 @@
 //! has completed. The queue is drained by every allocation and release, and by
 //! [`Allocator::reap`] (call it after synchronizing). Heaps are only released once all their
 //! blocks are gone.
+//!
+//! # Poison mode: finding reads of uninitialized memory
+//!
+//! The contents of a block returned by [`Allocator::alloc`] are *unspecified*: zeros when the
+//! memory is new (the OS zero-fills fresh pages), the previous tensor's data when the block was
+//! recycled. A kernel or test that reads bytes it never wrote (padding beyond a valid length,
+//! the tail of a size class, a scratch buffer, an output that is only partially written) thus
+//! behaves differently depending on the history of the allocator, and mostly "works" because
+//! fresh memory happens to be zero. The poison mode makes such reads loud and reproducible: every
+//! block that is handed out with unspecified contents is first filled with a pattern.
+//!
+//! It is off unless the environment variable `CANDLE_METAL_POISON` is set when the device is
+//! created ([`AllocatorConfig::for_device`] reads it, once):
+//!
+//! * `nan` fills with `0xFF` bytes: NaN as `f32`, `f16`, `bf16`, `f64` and `f8e4m3`, `-1` as a
+//!   signed and the maximum as an unsigned integer (so an uninitialized index is out of range);
+//! * a byte, decimal or `0x`-hexadecimal (`0x7b`), fills with that byte: `0x7b` gives huge but
+//!   finite floats, which survive the `max`/`fmax` reductions that swallow NaNs; `0` reproduces
+//!   fresh memory (useful to tell stale data from other failures);
+//! * unset, empty, `off`, `none` or `false`: off. Anything else is reported on stderr and
+//!   ignored.
+//!
+//! The fill covers the whole block ([`Allocator::alloc`] rounds up to a size class), so reads
+//! past the end of a tensor but inside its block are seen as well. [`Allocator::alloc`] and
+//! [`Allocator::alloc_persistent`] fill; [`Allocator::alloc_with_data`] does not, its blocks hold
+//! data. Code that needs zeros must (and does, see `MetalDevice::allocate_zeros`) clear the block
+//! itself after allocating it: the poison is complete before the block is returned, so a clear
+//! that is encoded afterwards always wins.
+//!
+//! When poison mode is off it costs a few tests of an `Option` per allocation and per release.
+//! When it is on, each fill is a blit on a private command queue that the allocation waits for
+//! (about 150us, the round trip of a command buffer). A block is only filled and handed out
+//! again when no queued GPU work can still use it, judged by the [`SubmissionClock`] like the
+//! release of given-up blocks above, so the fill is ordered after every earlier use and cannot
+//! disturb it. This is stricter than normal operation, which recycles blocks that queued kernels
+//! still use: with poison, a block that was released while work was queued is not recycled
+//! before that work has completed and a new block is created instead. (The fill is not enqueued
+//! on the device's own command stream because ops allocate while they hold its encoder.)
+//!
+//! Buffers that bypass the allocator are only covered when they are created with
+//! [`Device::new_buffer`] (the scratch buffers of the sort kernels, the output buffers of the
+//! kernel tests) and are CPU accessible: the variable is then read once per process, and the new
+//! buffer, which no GPU work can use yet, is filled by the CPU before it is returned. Private
+//! buffers that are not created by the allocator are not covered.
 
-use super::{Buffer, Device, ResidencySet, SubmissionClock};
+use super::{Buffer, CommandQueue, Device, ResidencySet, SubmissionClock};
 use crate::{MetalKernelError, RESOURCE_OPTIONS};
-use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLBuffer, MTLDevice as _, MTLHeap, MTLHeapDescriptor, MTLResourceOptions};
+use objc2::{
+    rc::{autoreleasepool, Retained},
+    runtime::ProtocolObject,
+};
+use objc2_foundation::NSRange;
+use objc2_metal::{
+    MTLBlitCommandEncoder as _, MTLBuffer, MTLCommandBuffer as _, MTLCommandBufferStatus,
+    MTLCommandEncoder as _, MTLCommandQueue as _, MTLDevice as _, MTLHeap, MTLHeapDescriptor,
+    MTLResourceOptions,
+};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -78,6 +130,11 @@ const FALLBACK_WORKING_SET: usize = 4 << 30;
 const DEFAULT_HEAP_ALLOC_MAX: usize = 256 << 10;
 const DEFAULT_HEAP_CHUNK: usize = 8 << 20;
 const DEFAULT_MAX_HEAP_BYTES: usize = 128 << 20;
+
+/// Environment variable that turns on the poison mode, see the module documentation.
+pub const POISON_ENV: &str = "CANDLE_METAL_POISON";
+/// The byte that `CANDLE_METAL_POISON=nan` fills with: NaN in every float type.
+pub const POISON_NAN: u8 = 0xFF;
 
 /// Resource options of buffers that the CPU never accesses. `StorageModePrivate` avoids the CPU
 /// coherency overhead; iOS keeps everything shared.
@@ -119,14 +176,18 @@ pub struct AllocatorConfig {
     pub shared_options: MTLResourceOptions,
     /// Resource options of [`StorageKind::Private`] buffers.
     pub private_options: MTLResourceOptions,
+    /// Poison mode: the byte that every block handed out with unspecified contents is filled
+    /// with (`None`: off). See the [module documentation](self).
+    pub poison: Option<u8>,
 }
 
 impl AllocatorConfig {
     /// Defaults derived from `device`'s recommended working set `W`:
     /// cache limit `W/8` (at least 256 MiB), GC limit `0.95 W`.
     ///
-    /// `CANDLE_METAL_CACHE_LIMIT_MB` overrides the cache limit (`0` turns the cache off) and
-    /// `CANDLE_METAL_HEAP_MAX_KB` the largest heap-served block (`0` turns heaps off).
+    /// `CANDLE_METAL_CACHE_LIMIT_MB` overrides the cache limit (`0` turns the cache off),
+    /// `CANDLE_METAL_HEAP_MAX_KB` the largest heap-served block (`0` turns heaps off) and
+    /// `CANDLE_METAL_POISON` turns on the poison mode (see the module documentation).
     pub fn for_device(device: &Device) -> Self {
         let working_set = match device.recommended_max_working_set_size() {
             0 => FALLBACK_WORKING_SET,
@@ -149,12 +210,45 @@ impl AllocatorConfig {
             max_heap_bytes: DEFAULT_MAX_HEAP_BYTES,
             shared_options: RESOURCE_OPTIONS,
             private_options: PRIVATE_RESOURCE_OPTIONS,
+            poison: poison_from_env(),
         }
     }
 }
 
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
+}
+
+/// The poison byte requested by `CANDLE_METAL_POISON`, if any.
+pub(crate) fn poison_from_env() -> Option<u8> {
+    let value = std::env::var_os(POISON_ENV)?;
+    let value = value.to_string_lossy();
+    match parse_poison(&value) {
+        Ok(poison) => poison,
+        Err(()) => {
+            eprintln!(
+                "candle-metal: ignoring {POISON_ENV}={value:?}: expected `nan`, a byte (decimal or \
+                 0x-hexadecimal) or `off`"
+            );
+            None
+        }
+    }
+}
+
+/// Parses a `CANDLE_METAL_POISON` value: `Ok(None)` means off, `Err` an invalid value.
+fn parse_poison(value: &str) -> Result<Option<u8>, ()> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "off" | "none" | "false" => Ok(None),
+        "nan" => Ok(Some(POISON_NAN)),
+        _ => {
+            let byte = match value.strip_prefix("0x") {
+                Some(hex) => u8::from_str_radix(hex, 16),
+                None => value.parse(),
+            };
+            byte.map(Some).map_err(|_| ())
+        }
+    }
 }
 
 /// A snapshot of the allocator's accounting.
@@ -188,6 +282,8 @@ pub struct AllocatorStats {
     pub heap_allocations: u64,
     /// Blocks created as standalone `MTLBuffer`s.
     pub device_allocations: u64,
+    /// Blocks filled with the poison pattern (always 0 unless poison mode is on).
+    pub poison_fills: u64,
 }
 
 /// What the allocator needs to remember about a block while it is handed out.
@@ -207,6 +303,9 @@ struct Cached {
     /// LRU clock value when the buffer was recycled.
     tick: u64,
     heap: bool,
+    /// `SubmissionClock::encoded()` when the buffer was recycled: queued work that may still
+    /// use it was encoded before that. Only recorded in poison mode (0 otherwise).
+    seq: u64,
 }
 
 struct Victim {
@@ -256,6 +355,7 @@ struct State {
     evictions: u64,
     heap_allocations: u64,
     device_allocations: u64,
+    poison_fills: u64,
 }
 
 // `Retained<ProtocolObject<dyn MTLBuffer / MTLHeap>>` are thread safe Metal objects.
@@ -295,7 +395,53 @@ pub(crate) struct Shared {
     heap_alloc_max: usize,
     heap_chunk_size: usize,
     max_heap_bytes: usize,
+    poison: Option<Poison>,
     state: Mutex<State>,
+}
+
+/// Poison mode: fills blocks with a pattern before they are handed out.
+struct Poison {
+    byte: u8,
+    /// A queue of its own: the fill must not depend on the device's command stream, whose
+    /// encoder is usually held by the thread that allocates.
+    queue: CommandQueue,
+}
+
+impl Poison {
+    /// Fills the whole of `buffer` with the poison byte and waits for the fill to complete.
+    fn fill(&self, buffer: &Buffer) -> Result<(), MetalKernelError> {
+        // Command buffers and encoders are autoreleased: do not leave them to a pool that a
+        // plain Rust thread never drains.
+        autoreleasepool(|_| {
+            let command_buffer = self.queue.commandBuffer().ok_or_else(|| {
+                MetalKernelError::FailedToCreateResource("CommandBuffer".to_string())
+            })?;
+            let encoder = command_buffer.blitCommandEncoder().ok_or_else(|| {
+                MetalKernelError::FailedToCreateResource("BlitCommandEncoder".to_string())
+            })?;
+            encoder.fillBuffer_range_value(
+                buffer.as_ref(),
+                NSRange {
+                    location: 0,
+                    length: buffer.length(),
+                },
+                self.byte,
+            );
+            encoder.endEncoding();
+            command_buffer.commit();
+            command_buffer.waitUntilCompleted();
+            if command_buffer.status() == MTLCommandBufferStatus::Error {
+                let msg = command_buffer
+                    .error()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown error".to_string());
+                return Err(MetalKernelError::CommandBufferError(format!(
+                    "poison fill: {msg}"
+                )));
+            }
+            Ok(())
+        })
+    }
 }
 
 /// A bounded, recycling buffer allocator with heap-backed small blocks. See the
@@ -370,7 +516,15 @@ impl Allocator {
             evictions: 0,
             heap_allocations: 0,
             device_allocations: 0,
+            poison_fills: 0,
         };
+        let poison = config.poison.map(|byte| Poison {
+            byte,
+            // Poison mode is a debugging aid: failing loudly beats running without poison.
+            queue: device
+                .new_command_queue()
+                .unwrap_or_else(|e| panic!("{POISON_ENV}: cannot create a command queue: {e}")),
+        });
         let shared = Shared {
             device: device.clone(),
             residency: residency_set.clone(),
@@ -381,6 +535,7 @@ impl Allocator {
             heap_alloc_max: config.heap_alloc_max,
             heap_chunk_size: config.heap_chunk_size.max(config.heap_alloc_max),
             max_heap_bytes: config.max_heap_bytes,
+            poison,
             state: Mutex::new(state),
         };
         Self {
@@ -388,11 +543,18 @@ impl Allocator {
         }
     }
 
-    /// Returns a buffer of at least `size` bytes whose contents are unspecified.
+    /// Returns a buffer of at least `size` bytes whose contents are unspecified (in poison mode:
+    /// all of the poison byte).
     ///
     /// The buffer is rounded up to its size class and is served from the idle cache when
     /// possible. When the last reference to it is dropped it returns to the cache.
     pub fn alloc(&self, kind: StorageKind, size: usize) -> Result<Arc<Buffer>, MetalKernelError> {
+        let buffer = self.alloc_block(kind, size)?;
+        self.poison_block(&buffer)?;
+        Ok(buffer)
+    }
+
+    fn alloc_block(&self, kind: StorageKind, size: usize) -> Result<Arc<Buffer>, MetalKernelError> {
         let sh = &self.shared;
         let class = sh.class_index(size)?;
         let len = sh.classes[class];
@@ -408,7 +570,7 @@ impl Allocator {
         let mut ready = Vec::new();
         let mut st = sh.lock();
         sh.take_completed(&mut st, &mut ready);
-        if let Some(cached) = st.free[k][class].pop_back() {
+        if let Some(cached) = sh.take_cached(&mut st, k, class) {
             st.cache_bytes -= cached.len;
             st.cached_buffers -= 1;
             st.active_bytes += cached.len;
@@ -527,8 +689,18 @@ impl Allocator {
 
     /// Returns a standalone buffer of exactly `size` bytes (at least one minimum block) that
     /// does not take part in recycling: it is released when dropped. Meant for long-lived
-    /// buffers. The contents are unspecified.
+    /// buffers. The contents are unspecified (in poison mode: all of the poison byte).
     pub fn alloc_persistent(
+        &self,
+        kind: StorageKind,
+        size: usize,
+    ) -> Result<Arc<Buffer>, MetalKernelError> {
+        let buffer = self.alloc_persistent_block(kind, size)?;
+        self.poison_block(&buffer)?;
+        Ok(buffer)
+    }
+
+    fn alloc_persistent_block(
         &self,
         kind: StorageKind,
         size: usize,
@@ -657,6 +829,7 @@ impl Allocator {
             evictions: st.evictions,
             heap_allocations: st.heap_allocations,
             device_allocations: st.device_allocations,
+            poison_fills: st.poison_fills,
         }
     }
 
@@ -672,12 +845,44 @@ impl Allocator {
         let sh = &self.shared;
         sh.class_index(size).ok().map(|c| sh.classes[c])
     }
+
+    /// The byte that blocks with unspecified contents are filled with, `None` unless the poison
+    /// mode is on. See the [module documentation](self).
+    pub fn poison(&self) -> Option<u8> {
+        self.shared.poison.as_ref().map(|p| p.byte)
+    }
+
+    /// Fills a block that was just handed out with the poison byte, in poison mode.
+    #[inline]
+    fn poison_block(&self, buffer: &Buffer) -> Result<(), MetalKernelError> {
+        let Some(poison) = &self.shared.poison else {
+            return Ok(());
+        };
+        poison.fill(buffer)?;
+        self.shared.lock().poison_fills += 1;
+        Ok(())
+    }
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         // Accounting is updated in small, non-panicking steps; a poisoned lock is still usable.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The idle block of the given kind and class to hand out, most recently recycled first.
+    ///
+    /// In poison mode only blocks that no queued GPU work can still use qualify: a block is
+    /// filled right after it is taken, and that fill is not ordered with respect to the work
+    /// that is queued on the device's own command stream.
+    fn take_cached(&self, st: &mut State, k: usize, class: usize) -> Option<Cached> {
+        let list = &mut st.free[k][class];
+        if self.poison.is_none() {
+            return list.pop_back();
+        }
+        let completed = self.clock.completed();
+        let idx = list.iter().rposition(|cached| cached.seq <= completed)?;
+        list.remove(idx)
     }
 
     fn class_index(&self, size: usize) -> Result<usize, MetalKernelError> {
@@ -927,11 +1132,18 @@ impl Shared {
         if meta.recycle && recyclable && meta.len <= st.cache_limit {
             st.tick += 1;
             let tick = st.tick;
+            // Read under the lock, like in `push_pending`.
+            let seq = if self.poison.is_some() {
+                self.clock.encoded()
+            } else {
+                0
+            };
             st.free[meta.kind as usize][meta.class as usize].push_back(Cached {
                 raw,
                 len: meta.len,
                 tick,
                 heap: meta.heap,
+                seq,
             });
             st.cache_bytes += meta.len;
             st.cached_buffers += 1;
@@ -1030,5 +1242,22 @@ mod tests {
         let classes = build_classes(16384, 100_000);
         assert_eq!(*classes.last().unwrap(), 100_000);
         assert!(classes[classes.len() - 2] < 100_000);
+    }
+
+    #[test]
+    fn poison_values_parse() {
+        assert_eq!(parse_poison("nan"), Ok(Some(POISON_NAN)));
+        assert_eq!(parse_poison(" NaN\n"), Ok(Some(0xFF)));
+        assert_eq!(parse_poison("0x7b"), Ok(Some(0x7b)));
+        assert_eq!(parse_poison("0X7B"), Ok(Some(0x7b)));
+        assert_eq!(parse_poison("123"), Ok(Some(123)));
+        assert_eq!(parse_poison("0"), Ok(Some(0)));
+        assert_eq!(parse_poison("255"), Ok(Some(255)));
+        for off in ["", "  ", "off", "OFF", "none", "false"] {
+            assert_eq!(parse_poison(off), Ok(None), "{off:?}");
+        }
+        for invalid in ["256", "-1", "0x100", "0x", "1.5", "yes", "nanx", "on"] {
+            assert_eq!(parse_poison(invalid), Err(()), "{invalid:?}");
+        }
     }
 }
