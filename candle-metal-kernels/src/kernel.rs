@@ -10,7 +10,8 @@ use crate::{
 use objc2::available;
 use objc2::rc::Retained;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Debug, Clone)]
 pub enum KernelName {
@@ -62,29 +63,76 @@ impl From<String> for KernelName {
 /// before it is compiled. Libraries compiled with different definitions are distinct.
 pub type Defines = Option<&'static str>;
 
-type Libraries = HashMap<(Source, Defines), Library>;
-type Pipelines = HashMap<(Source, Defines, KernelName, Option<ConstantValues>), ComputePipeline>;
+type LibraryKey = (Source, Defines);
+type PipelineKey = (Source, Defines, KernelName, Option<ConstantValues>);
 
+/// A map that is filled on first use, where creating a value can take seconds (compiling a
+/// library) and must not hold up the lookups of the values that exist, nor the creation of
+/// other values.
+///
+/// Looking up a value that exists only takes the shared lock of the map. A value that is missing
+/// is created under the lock of its own key, so that threads that want the same value wait for
+/// it instead of creating it twice, and threads that want other values do not wait at all.
 #[derive(Debug)]
-pub struct Kernels {
-    libraries: RwLock<Libraries>,
-    pipelines: RwLock<Pipelines>,
+struct Cache<K, V> {
+    ready: RwLock<HashMap<K, V>>,
+    /// The keys being created, with the lock that the creator holds until it is done.
+    pending: Mutex<HashMap<K, Arc<Mutex<()>>>>,
 }
 
-impl Default for Kernels {
+impl<K, V> Default for Cache<K, V> {
     fn default() -> Self {
-        Self::new()
+        Self {
+            ready: RwLock::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+        }
     }
+}
+
+impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
+    fn get(&self, key: &K) -> Result<Option<V>, MetalKernelError> {
+        Ok(self.ready.read()?.get(key).cloned())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ready.read().map_or(0, |ready| ready.len())
+    }
+
+    /// The value of `key`, created by `create` if there is none yet. An error leaves no trace:
+    /// the next call tries again.
+    fn get_or_create(
+        &self,
+        key: K,
+        create: impl FnOnce(&K) -> Result<V, MetalKernelError>,
+    ) -> Result<V, MetalKernelError> {
+        if let Some(value) = self.get(&key)? {
+            return Ok(value);
+        }
+        let creating = self.pending.lock()?.entry(key.clone()).or_default().clone();
+        let _creating = creating.lock()?;
+        // The thread that held the lock before us may have created the value.
+        if let Some(value) = self.get(&key)? {
+            return Ok(value);
+        }
+        let result = create(&key);
+        if let Ok(value) = &result {
+            self.ready.write()?.insert(key.clone(), value.clone());
+        }
+        self.pending.lock()?.remove(&key);
+        result
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Kernels {
+    libraries: Cache<LibraryKey, Library>,
+    pipelines: Cache<PipelineKey, ComputePipeline>,
 }
 
 impl Kernels {
     pub fn new() -> Self {
-        let libraries = RwLock::new(Libraries::new());
-        let pipelines = RwLock::new(Pipelines::new());
-        Self {
-            libraries,
-            pipelines,
-        }
+        Self::default()
     }
 
     fn get_library_source(&self, source: Source) -> &'static str {
@@ -130,17 +178,8 @@ impl Kernels {
         source: Source,
         defines: Defines,
     ) -> Result<Library, MetalKernelError> {
-        let key = (source, defines);
-        if let Some(lib) = self.libraries.read()?.get(&key) {
-            return Ok(lib.clone());
-        }
-
-        let mut libraries = self.libraries.write()?;
-        // Recheck after acquiring the write lock in case another thread inserted it.
-        if let Some(lib) = libraries.get(&key) {
-            Ok(lib.clone())
-        } else {
-            let lib = {
+        self.libraries
+            .get_or_create((source, defines), |&(source, defines)| {
                 let source_content = self.get_library_source(source);
                 let compile_options = get_compile_options();
                 match defines {
@@ -150,11 +189,8 @@ impl Kernels {
                         Some(&compile_options),
                     ),
                 }
-                .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))?
-            };
-            libraries.insert(key, lib.clone());
-            Ok(lib)
-        }
+                .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))
+            })
     }
 
     fn load_function(
@@ -194,26 +230,21 @@ impl Kernels {
         name: impl Into<KernelName>,
         constants: Option<ConstantValues>,
     ) -> Result<ComputePipeline, MetalKernelError> {
-        let key = (source, defines, name.into(), constants);
-        if let Some(pipeline) = self.pipelines.read()?.get(&key) {
-            return Ok(pipeline.clone());
-        }
-
-        let mut pipelines = self.pipelines.write()?;
-        // Recheck after acquiring the write lock in case another thread inserted it.
-        if let Some(pipeline) = pipelines.get(&key) {
-            Ok(pipeline.clone())
-        } else {
-            let (source, defines, name, constants) = key;
-            let func =
-                self.load_function(device, source, defines, name.as_ref(), constants.as_ref())?;
-            let pipeline = device
-                .new_compute_pipeline_state_with_function(&func)
-                .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
-            pipelines.insert((source, defines, name, constants), pipeline.clone());
-
-            Ok(pipeline)
-        }
+        self.pipelines.get_or_create(
+            (source, defines, name.into(), constants),
+            |(source, defines, name, constants)| {
+                let func = self.load_function(
+                    device,
+                    *source,
+                    *defines,
+                    name.as_ref(),
+                    constants.as_ref(),
+                )?;
+                device
+                    .new_compute_pipeline_state_with_function(&func)
+                    .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))
+            },
+        )
     }
 
     /// Load the give pipeline
@@ -255,7 +286,72 @@ fn get_compile_options() -> Retained<MTLCompileOptions> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Barrier};
+    use std::time::Duration;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn a_slow_creation_blocks_neither_hits_nor_other_creations() {
+        let cache = Cache::<u32, u32>::default();
+        let created = AtomicUsize::new(0);
+        let (cache_ref, created_ref) = (&cache, &created);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Thread A creates the value of key 1 and stays in `create` until released.
+            let slow = scope.spawn(move || {
+                cache_ref
+                    .get_or_create(1, |_| {
+                        created_ref.fetch_add(1, Ordering::SeqCst);
+                        started_tx.send(()).unwrap();
+                        release_rx.recv_timeout(LONG).unwrap();
+                        Ok(10)
+                    })
+                    .unwrap()
+            });
+            started_rx.recv_timeout(LONG).unwrap();
+            // The value of key 2 is created and found again while key 1 is being created.
+            assert_eq!(cache.get_or_create(2, |_| Ok(20)).unwrap(), 20);
+            assert_eq!(
+                cache.get_or_create(2, |_| panic!("created twice")).unwrap(),
+                20
+            );
+            assert_eq!(cache.get(&1).unwrap(), None);
+            // Thread B wants key 1 too: it waits for A and must not create the value again.
+            let waiter = scope.spawn(move || {
+                cache_ref
+                    .get_or_create(1, |_| {
+                        created_ref.fetch_add(1, Ordering::SeqCst);
+                        Ok(11)
+                    })
+                    .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiter.is_finished());
+            release_tx.send(()).unwrap();
+            assert_eq!(slow.join().unwrap(), 10);
+            assert_eq!(waiter.join().unwrap(), 10);
+        });
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_creation_leaves_no_trace() {
+        let cache = Cache::<&str, u32>::default();
+        let err = cache
+            .get_or_create("a", |_| {
+                Err(MetalKernelError::LoadLibraryError("boom".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, MetalKernelError::LoadLibraryError(_)));
+        assert_eq!(cache.get(&"a").unwrap(), None);
+        assert!(cache.pending.lock().unwrap().is_empty());
+        assert_eq!(cache.get_or_create("a", |_| Ok(1)).unwrap(), 1);
+    }
 
     #[test]
     fn libraries_with_different_defines_are_distinct() {
@@ -278,8 +374,8 @@ mod tests {
         assert!(std::ptr::eq(a.as_ref(), a_again.as_ref()));
         assert!(!std::ptr::eq(a.as_ref(), plain.as_ref()));
         assert!(!std::ptr::eq(a.as_ref(), b.as_ref()));
-        assert_eq!(kernels.libraries.read().unwrap().len(), 3);
-        assert_eq!(kernels.pipelines.read().unwrap().len(), 3);
+        assert_eq!(kernels.libraries.len(), 3);
+        assert_eq!(kernels.pipelines.len(), 3);
         // A definition that the source does not use is ignored, a broken one is reported.
         assert!(kernels
             .load_pipeline_with_defines(&device, Source::Unary, Some("#define\n"), "cos_f32", None)
@@ -323,7 +419,7 @@ mod tests {
         assert!(pipelines
             .iter()
             .all(|pipeline| std::ptr::eq(pipelines[0].as_ref(), pipeline.as_ref())));
-        assert_eq!(kernels.libraries.read().unwrap().len(), 1);
-        assert_eq!(kernels.pipelines.read().unwrap().len(), 1);
+        assert_eq!(kernels.libraries.len(), 1);
+        assert_eq!(kernels.pipelines.len(), 1);
     }
 }
