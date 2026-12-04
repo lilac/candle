@@ -3499,3 +3499,72 @@ fn random_dependency_programs(len: usize, programs: usize, max_buffers: usize) {
         }
     }
 }
+
+/// A command buffer that is started while the GPU has nothing to do is committed after a few
+/// dispatches, so that the GPU starts early: after a synchronization, and at the very start.
+#[test]
+fn a_command_buffer_started_on_an_idle_gpu_is_short() {
+    let dev = device();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 10, 3).unwrap();
+    // Nothing was encoded yet: the first buffer is short.
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (1, 3));
+    drop(commands.command_encoder().unwrap());
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (3, 3));
+    // After a synchronization the GPU is idle again, the next buffer is short as well.
+    commands.wait_until_completed().unwrap();
+    assert_eq!(commands.buffer_fill().0, 0);
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (1, 3));
+    // Blits count like compute encoders.
+    drop(commands.blit_command_encoder().unwrap());
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (3, 3));
+    commands.wait_until_completed().unwrap();
+}
+
+/// A buffer that is started while earlier work still runs has the usual size.
+#[test]
+fn a_command_buffer_started_while_the_gpu_is_busy_has_the_usual_size() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 10, 3).unwrap();
+    // A product of two 4096 x 4096 matrices (137 GFLOP, tens of milliseconds) keeps the GPU
+    // busy while the next buffer is started.
+    let n = 4096;
+    let lhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let rhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let out = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_gemm(
+            &dev,
+            &encoder,
+            &kernels,
+            GemmDType::F32,
+            (1, n, n, n),
+            &[n * n, n, 1],
+            0,
+            &lhs,
+            &[n * n, n, 1],
+            0,
+            &rhs,
+            &out,
+        )
+        .unwrap();
+    }
+    assert_eq!(commands.buffer_fill(), (1, 3));
+    drop(commands.command_encoder().unwrap());
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (3, 3));
+    // The fourth encoder commits the full buffer and starts the next one while the product
+    // runs: not short.
+    drop(commands.command_encoder().unwrap());
+    assert_eq!(commands.buffer_fill(), (1, 10));
+    commands.wait_until_completed().unwrap();
+}
