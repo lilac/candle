@@ -3681,3 +3681,227 @@ fn precompiled_kernels_give_bit_identical_results() {
         )
     });
 }
+
+/// What one step of the ragged decode attention (chime/o4-attn) is run on: the head layout, the
+/// rows (new tokens that extend a sequence of `old` positions of the cache), and whether the
+/// q / k norms are applied.
+struct RaggedCase {
+    dtype: DType,
+    itype: SdpaDType,
+    n_q: usize,
+    n_kv: usize,
+    d: usize,
+    rows: usize,
+    old: usize,
+    norms: bool,
+}
+
+/// One decode step of the attention of a layer on a small cache, once as the two dispatches
+/// (`qk_norm_rope_kv_append`, `sdpa_ragged`) and once as the fused one (`qk_rope_sdpa_ragged`),
+/// each on its own copy of the cache. Returns the rotated queries, both attentions and both
+/// caches.
+fn run_ragged_attention<T: Copy>(case: &RaggedCase, convert: impl Fn(f32) -> T) -> Vec<T> {
+    let RaggedCase {
+        dtype,
+        itype,
+        n_q,
+        n_kv,
+        d,
+        rows,
+        old,
+        norms,
+    } = *case;
+    let (cap, max_pos) = (96usize, 64usize);
+    let total = n_q + 2 * n_kv;
+    let size = std::mem::size_of::<T>();
+    let data = |n: usize, mul: u32| -> Vec<T> {
+        (0..n)
+            .map(|i| convert(((i as u32).wrapping_mul(mul) % 1013) as f32 / 1013.0 - 0.5))
+            .collect()
+    };
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let qkv = new_buffer(&device, &data(rows * total * d, 7919));
+    let weight = new_buffer(&device, &data(d, 31));
+    let angles: Vec<f32> = (0..max_pos * d / 2).map(|i| i as f32 * 0.01).collect();
+    let cos = new_buffer(
+        &device,
+        &angles.iter().map(|a| a.cos()).collect::<Vec<f32>>(),
+    );
+    let sin = new_buffer(
+        &device,
+        &angles.iter().map(|a| a.sin()).collect::<Vec<f32>>(),
+    );
+    let pos = new_buffer(
+        &device,
+        &(0..rows as u32).map(|r| r + 3).collect::<Vec<u32>>(),
+    );
+    let offset = new_buffer(&device, &[old as u32]);
+    // the keys of a row: the run of the old positions and the slot of the row itself
+    let plan_stride = 5;
+    let plan: Vec<u32> = (0..rows as u32)
+        .flat_map(|r| [0, old as u32, 1, 0, old as u32 + r])
+        .collect();
+    let plan = new_buffer(&device, &plan);
+    let arena_data = data(2 * n_kv * cap * d, 104_729);
+    let (split_arena, fused_arena) = (
+        new_buffer(&device, &arena_data),
+        new_buffer(&device, &arena_data),
+    );
+    let q_out = new_buffer(&device, &data(rows * n_q * d, 3));
+    let (split_out, fused_out) = (
+        new_buffer(&device, &data(rows * n_q * d, 5)),
+        new_buffer(&device, &data(rows * n_q * d, 5)),
+    );
+    let scale = (d as f32).sqrt().recip();
+    let input = |first_head: usize| QkRopeInput {
+        buffer: &qkv,
+        offset_in_bytes: first_head * d * size,
+        strides: [total * d, total * d, d],
+    };
+    // (functions and not closures: they return what they borrow)
+    fn cache(
+        arena: &Buffer,
+        which: usize,
+        (n_kv, cap, d, size): (usize, usize, usize, usize),
+    ) -> QkRopeCache<'_> {
+        QkRopeCache {
+            buffer: arena,
+            offset_in_bytes: which * n_kv * cap * d * size,
+            strides: [cap * d, d],
+        }
+    }
+    fn norm(weight: &Buffer, norms: bool) -> Option<(&Buffer, usize)> {
+        norms.then_some((weight, 0usize))
+    }
+    let dims = (n_kv, cap, d, size);
+
+    let encoder = commands.command_encoder().unwrap();
+    call_qk_norm_rope_kv_append(
+        &device,
+        &encoder,
+        &kernels,
+        dtype,
+        (rows, 1),
+        (n_q, n_kv, d),
+        input(0),
+        input(n_q),
+        input(n_q + n_kv),
+        norm(&weight, norms),
+        norm(&weight, norms),
+        1e-6,
+        ((&cos, 0), (&sin, 0), max_pos),
+        (&pos, 0),
+        (&offset, 0),
+        &q_out,
+        cache(&split_arena, 0, dims),
+        cache(&split_arena, 1, dims),
+        cap,
+    )
+    .unwrap();
+    let q_shape = [rows, n_q, 1, d];
+    let q_strides = [n_q * d, d, d, 1];
+    let kv_shape = [1, n_kv, cap, d];
+    let kv_strides = [n_kv * cap * d, cap * d, d, 1];
+    call_sdpa_ragged(
+        &device,
+        &encoder,
+        &kernels,
+        SdpaOperand {
+            buffer: &q_out,
+            offset_in_bytes: 0,
+            shape: &q_shape,
+            strides: &q_strides,
+        },
+        SdpaOperand {
+            buffer: &split_arena,
+            offset_in_bytes: 0,
+            shape: &kv_shape,
+            strides: &kv_strides,
+        },
+        SdpaOperand {
+            buffer: &split_arena,
+            offset_in_bytes: n_kv * cap * d * size,
+            shape: &kv_shape,
+            strides: &kv_strides,
+        },
+        (&plan, 0),
+        plan_stride,
+        old + 1,
+        &split_out,
+        scale,
+        itype,
+    )
+    .unwrap();
+    call_qk_rope_sdpa_ragged(
+        &device,
+        &encoder,
+        &kernels,
+        dtype,
+        rows,
+        (n_q, n_kv, d),
+        input(0),
+        input(n_q),
+        input(n_q + n_kv),
+        norm(&weight, norms),
+        norm(&weight, norms),
+        1e-6,
+        ((&cos, 0), (&sin, 0), max_pos),
+        (&pos, 0),
+        (&offset, 0),
+        ((&plan, 0), plan_stride, old + 1, cap),
+        cache(&fused_arena, 0, dims),
+        cache(&fused_arena, 1, dims),
+        cap,
+        &fused_out,
+        scale,
+        None,
+    )
+    .unwrap();
+    drop(encoder);
+    commands.wait_until_completed().unwrap();
+
+    let mut out = read_to_vec::<T>(&q_out, rows * n_q * d);
+    out.extend(read_to_vec::<T>(&split_out, rows * n_q * d));
+    out.extend(read_to_vec::<T>(&split_arena, 2 * n_kv * cap * d));
+    out.extend(read_to_vec::<T>(&fused_out, rows * n_q * d));
+    out.extend(read_to_vec::<T>(&fused_arena, 2 * n_kv * cap * d));
+    out
+}
+
+/// The three kernels of the ragged decode attention (`sdpa_ragged`, `qk_norm_rope_kv_append`,
+/// `qk_rope_sdpa_ragged`), which `chime/o4-attn` added after the ahead-of-time libraries of
+/// `chime/o5-aot` were written, give bit for bit the same results as precompiled libraries and as
+/// libraries compiled from source (without precompiled libraries this compares the source with
+/// itself): the production layout (16 query heads over 8 key / value heads of 128, f16), a
+/// cache long enough for several simdgroups per row (bf16, 4 query heads per key / value head)
+/// and f32, each with and without the q / k norms (the function constants of two of the
+/// kernels).
+#[test]
+fn precompiled_ragged_attention_kernels_give_bit_identical_results() {
+    let case = |dtype, itype, n_q, n_kv, d, rows, old, norms| RaggedCase {
+        dtype,
+        itype,
+        n_q,
+        n_kv,
+        d,
+        rows,
+        old,
+        norms,
+    };
+    for norms in [true, false] {
+        let production = case(DType::F16, SdpaDType::F16, 16, 8, 128, 8, 10, norms);
+        assert_same_bits(&format!("ragged attention f16 norms={norms}"), || {
+            run_ragged_attention(&production, f16::from_f32)
+        });
+        let long = case(DType::BF16, SdpaDType::BF16, 8, 2, 64, 5, 60, norms);
+        assert_same_bits(&format!("ragged attention bf16 norms={norms}"), || {
+            run_ragged_attention(&long, bf16::from_f32)
+        });
+        let single = case(DType::F32, SdpaDType::F32, 4, 4, 64, 3, 3, norms);
+        assert_same_bits(&format!("ragged attention f32 norms={norms}"), || {
+            run_ragged_attention(&single, |v| v)
+        });
+    }
+}
