@@ -4,14 +4,16 @@ use crate::source::{
 };
 use crate::utils::get_env_bool;
 use crate::{
-    ComputePipeline, ConstantValues, Device, Function, Library, MTLCompileOptions,
+    ComputePipeline, ConstantValues, Device, Library, MTLCompileOptions,
     MTLMathFloatingPointFunctions, MTLMathMode, MetalKernelError, Source,
 };
 use objc2::available;
 use objc2::rc::Retained;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum KernelName {
@@ -124,15 +126,74 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
     }
 }
 
+/// What a [`Kernels`] has done so far to provide libraries and pipelines, see
+/// [`Kernels::stats`].
+///
+/// The times add up the duration of every call, so with several threads creating kernels at the
+/// same time they can exceed the elapsed time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelsStats {
+    /// Libraries compiled from source: from 30 ms to several seconds each.
+    pub source_libraries: u64,
+    pub source_library_time: Duration,
+    /// Compute pipelines created: the function (with its constants) and the pipeline state.
+    pub pipelines: u64,
+    pub pipeline_time: Duration,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    source_libraries: AtomicU64,
+    source_library_nanos: AtomicU64,
+    pipelines: AtomicU64,
+    pipeline_nanos: AtomicU64,
+}
+
+impl Counters {
+    fn add(count: &AtomicU64, nanos: &AtomicU64, elapsed: Duration) {
+        count.fetch_add(1, Ordering::Relaxed);
+        nanos.fetch_add(
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn snapshot(&self) -> KernelsStats {
+        let time = |nanos: &AtomicU64| Duration::from_nanos(nanos.load(Ordering::Relaxed));
+        KernelsStats {
+            source_libraries: self.source_libraries.load(Ordering::Relaxed),
+            source_library_time: time(&self.source_library_nanos),
+            pipelines: self.pipelines.load(Ordering::Relaxed),
+            pipeline_time: time(&self.pipeline_nanos),
+        }
+    }
+}
+
+/// `CANDLE_METAL_LOG_COMPILE`: print a line to stderr for every library and every pipeline that
+/// is created, with the time it took. This is how to find out what a slow start spends its time
+/// on.
+const LOG_COMPILE_ENV: &str = "CANDLE_METAL_LOG_COMPILE";
+
+fn log_compile() -> bool {
+    static LOG: OnceLock<bool> = OnceLock::new();
+    *LOG.get_or_init(|| get_env_bool(LOG_COMPILE_ENV, false))
+}
+
 #[derive(Debug, Default)]
 pub struct Kernels {
     libraries: Cache<LibraryKey, Library>,
     pipelines: Cache<PipelineKey, ComputePipeline>,
+    counters: Counters,
 }
 
 impl Kernels {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The libraries and pipelines created so far and the time it took, see [`KernelsStats`].
+    pub fn stats(&self) -> KernelsStats {
+        self.counters.snapshot()
     }
 
     fn get_library_source(&self, source: Source) -> &'static str {
@@ -180,31 +241,42 @@ impl Kernels {
     ) -> Result<Library, MetalKernelError> {
         self.libraries
             .get_or_create((source, defines), |&(source, defines)| {
-                let source_content = self.get_library_source(source);
-                let compile_options = get_compile_options();
-                match defines {
-                    None => device.new_library_with_source(source_content, Some(&compile_options)),
-                    Some(defines) => device.new_library_with_source(
-                        &format!("{defines}\n{source_content}"),
-                        Some(&compile_options),
-                    ),
+                let start = Instant::now();
+                let library = self.compile_library(device, source, defines)?;
+                let elapsed = start.elapsed();
+                Counters::add(
+                    &self.counters.source_libraries,
+                    &self.counters.source_library_nanos,
+                    elapsed,
+                );
+                if log_compile() {
+                    eprintln!(
+                        "candle-metal: library {source:?}{} compiled from source in {:.1} ms",
+                        defines_label(defines),
+                        elapsed.as_secs_f64() * 1e3
+                    );
                 }
-                .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))
+                Ok(library)
             })
     }
 
-    fn load_function(
+    /// Compiles the source of a library, specialized by `defines`, with the run time compiler.
+    fn compile_library(
         &self,
         device: &Device,
         source: Source,
         defines: Defines,
-        name: &str,
-        constants: Option<&ConstantValues>,
-    ) -> Result<Function, MetalKernelError> {
-        let func = self
-            .load_library_with_defines(device, source, defines)?
-            .get_function(name, constants)?;
-        Ok(func)
+    ) -> Result<Library, MetalKernelError> {
+        let source_content = self.get_library_source(source);
+        let compile_options = get_compile_options();
+        match defines {
+            None => device.new_library_with_source(source_content, Some(&compile_options)),
+            Some(defines) => device.new_library_with_source(
+                &format!("{defines}\n{source_content}"),
+                Some(&compile_options),
+            ),
+        }
+        .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))
     }
 
     /// Load the give pipeline
@@ -233,16 +305,29 @@ impl Kernels {
         self.pipelines.get_or_create(
             (source, defines, name.into(), constants),
             |(source, defines, name, constants)| {
-                let func = self.load_function(
-                    device,
-                    *source,
-                    *defines,
-                    name.as_ref(),
-                    constants.as_ref(),
-                )?;
-                device
+                // The library (which can compile for seconds) is not part of the pipeline's time.
+                let library = self.load_library_with_defines(device, *source, *defines)?;
+                let start = Instant::now();
+                let func = library.get_function(name.as_ref(), constants.as_ref())?;
+                let pipeline = device
                     .new_compute_pipeline_state_with_function(&func)
-                    .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))
+                    .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
+                let elapsed = start.elapsed();
+                Counters::add(
+                    &self.counters.pipelines,
+                    &self.counters.pipeline_nanos,
+                    elapsed,
+                );
+                if log_compile() {
+                    eprintln!(
+                        "candle-metal: pipeline {source:?}{} {}{} created in {:.1} ms",
+                        defines_label(*defines),
+                        name.as_ref(),
+                        constants_label(constants.as_ref()),
+                        elapsed.as_secs_f64() * 1e3
+                    );
+                }
+                Ok(pipeline)
             },
         )
     }
@@ -258,6 +343,17 @@ impl Kernels {
     ) -> Result<ComputePipeline, MetalKernelError> {
         self.load_pipeline_with_constants(device, source, name, None)
     }
+}
+
+/// ` [#define A 1, #define B 2]` for the log line of a library specialized by definitions.
+fn defines_label(defines: Defines) -> String {
+    defines.map_or_else(String::new, |d| {
+        format!(" [{}]", d.trim().replace('\n', ", "))
+    })
+}
+
+fn constants_label(constants: Option<&ConstantValues>) -> String {
+    constants.map_or_else(String::new, |c| format!(" {c:?}"))
 }
 
 fn get_compile_options() -> Retained<MTLCompileOptions> {
@@ -337,6 +433,26 @@ mod tests {
         assert_eq!(created.load(Ordering::SeqCst), 1);
         assert_eq!(cache.len(), 2);
         assert!(cache.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stats_count_what_is_created_and_not_what_is_found() {
+        let device = Device::system_default().unwrap();
+        let kernels = Kernels::new();
+        assert_eq!(kernels.stats(), KernelsStats::default());
+        for _ in 0..3 {
+            kernels
+                .load_pipeline(&device, Source::Unary, "cos_f32")
+                .unwrap();
+        }
+        kernels
+            .load_pipeline(&device, Source::Unary, "sin_f32")
+            .unwrap();
+        let stats = kernels.stats();
+        assert_eq!(stats.source_libraries, 1);
+        assert_eq!(stats.pipelines, 2);
+        assert!(stats.source_library_time > Duration::ZERO);
+        assert!(stats.pipeline_time > Duration::ZERO);
     }
 
     #[test]
