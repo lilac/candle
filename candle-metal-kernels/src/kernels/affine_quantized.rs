@@ -107,11 +107,7 @@ impl AffineQuantSpec {
             )));
         };
         let defines: &'static str = Box::leak(
-            format!(
-                "#define AFFINE_BITS {}\n#define AFFINE_GROUP {}\n#define AFFINE_T {t}\n#define AFFINE_S {s}\n",
-                self.bits, self.group_size
-            )
-            .into_boxed_str(),
+            crate::aot_spec::affine_defines(self.bits, self.group_size, t, s).into_boxed_str(),
         );
         cache.insert(*self, defines);
         Ok(defines)

@@ -136,6 +136,13 @@ pub struct KernelsStats {
     /// Libraries compiled from source: from 30 ms to several seconds each.
     pub source_libraries: u64,
     pub source_library_time: Duration,
+    /// Libraries created from the data that was compiled when the crate was built (feature
+    /// `aot`): about a millisecond each.
+    pub aot_libraries: u64,
+    pub aot_library_time: Duration,
+    /// Libraries that were compiled ahead of time but that the system refused to load, and that
+    /// were compiled from source instead.
+    pub aot_rejected: u64,
     /// Compute pipelines created: the function (with its constants) and the pipeline state.
     pub pipelines: u64,
     pub pipeline_time: Duration,
@@ -145,6 +152,9 @@ pub struct KernelsStats {
 struct Counters {
     source_libraries: AtomicU64,
     source_library_nanos: AtomicU64,
+    aot_libraries: AtomicU64,
+    aot_library_nanos: AtomicU64,
+    aot_rejected: AtomicU64,
     pipelines: AtomicU64,
     pipeline_nanos: AtomicU64,
 }
@@ -163,6 +173,9 @@ impl Counters {
         KernelsStats {
             source_libraries: self.source_libraries.load(Ordering::Relaxed),
             source_library_time: time(&self.source_library_nanos),
+            aot_libraries: self.aot_libraries.load(Ordering::Relaxed),
+            aot_library_time: time(&self.aot_library_nanos),
+            aot_rejected: self.aot_rejected.load(Ordering::Relaxed),
             pipelines: self.pipelines.load(Ordering::Relaxed),
             pipeline_time: time(&self.pipeline_nanos),
         }
@@ -179,16 +192,52 @@ fn log_compile() -> bool {
     *LOG.get_or_init(|| get_env_bool(LOG_COMPILE_ENV, false))
 }
 
-#[derive(Debug, Default)]
+/// `CANDLE_METAL_ENABLE_AOT` (default on): use the libraries that were compiled when the crate
+/// was built, if there are any (cargo feature `aot`). With `0` every library is compiled from
+/// source when it is first used, as it is without the feature. Libraries that were compiled ahead
+/// of time have the default floating point options, so they are not used either when
+/// `CANDLE_METAL_ENABLE_FAST_MATH=0` asks for others.
+const ENABLE_AOT_ENV: &str = "CANDLE_METAL_ENABLE_AOT";
+
+fn aot_enabled_by_env() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        get_env_bool(ENABLE_AOT_ENV, true) && get_env_bool("CANDLE_METAL_ENABLE_FAST_MATH", true)
+    })
+}
+
+#[derive(Debug)]
 pub struct Kernels {
     libraries: Cache<LibraryKey, Library>,
     pipelines: Cache<PipelineKey, ComputePipeline>,
     counters: Counters,
+    use_aot: bool,
+}
+
+impl Default for Kernels {
+    fn default() -> Self {
+        #[cfg(test)]
+        if let Some(use_aot) = tests::AOT_OVERRIDE.with(std::cell::Cell::get) {
+            return Self::with_aot(use_aot);
+        }
+        Self::with_aot(aot_enabled_by_env())
+    }
 }
 
 impl Kernels {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Like [`Kernels::new`], but `use_aot` decides whether the libraries that were compiled
+    /// ahead of time are used, instead of `CANDLE_METAL_ENABLE_AOT`.
+    pub fn with_aot(use_aot: bool) -> Self {
+        Self {
+            libraries: Cache::default(),
+            pipelines: Cache::default(),
+            counters: Counters::default(),
+            use_aot,
+        }
     }
 
     /// The libraries and pipelines created so far and the time it took, see [`KernelsStats`].
@@ -242,6 +291,24 @@ impl Kernels {
         self.libraries
             .get_or_create((source, defines), |&(source, defines)| {
                 let start = Instant::now();
+                if let Some(library) = self.load_aot_library(device, source, defines) {
+                    let elapsed = start.elapsed();
+                    Counters::add(
+                        &self.counters.aot_libraries,
+                        &self.counters.aot_library_nanos,
+                        elapsed,
+                    );
+                    if log_compile() {
+                        eprintln!(
+                            "candle-metal: library {source:?}{} loaded from its precompiled data \
+                             in {:.1} ms",
+                            defines_label(defines),
+                            elapsed.as_secs_f64() * 1e3
+                        );
+                    }
+                    return Ok(library);
+                }
+                let start = Instant::now();
                 let library = self.compile_library(device, source, defines)?;
                 let elapsed = start.elapsed();
                 Counters::add(
@@ -258,6 +325,42 @@ impl Kernels {
                 }
                 Ok(library)
             })
+    }
+
+    /// The library as it was compiled when the crate was built, if it was and the system accepts it.
+    fn load_aot_library(
+        &self,
+        device: &Device,
+        source: Source,
+        defines: Defines,
+    ) -> Option<Library> {
+        if !self.use_aot {
+            return None;
+        }
+        self.library_from_data(device, source, defines, crate::aot::find(source, defines)?)
+    }
+
+    /// The library in `data`, or `None` if the system does not accept it: for instance a library
+    /// that a newer Xcode compiled for a newer system than this one.
+    pub(crate) fn library_from_data(
+        &self,
+        device: &Device,
+        source: Source,
+        defines: Defines,
+        data: &'static [u8],
+    ) -> Option<Library> {
+        match device.new_library_with_data(data) {
+            Ok(library) => Some(library),
+            Err(e) => {
+                self.counters.aot_rejected.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "candle-metal: the precompiled library {source:?}{} was rejected ({e}), \
+                     compiling it from source",
+                    defines_label(defines)
+                );
+                None
+            }
+        }
     }
 
     /// Compiles the source of a library, specialized by `defines`, with the run time compiler.
@@ -380,13 +483,28 @@ fn get_compile_options() -> Retained<MTLCompileOptions> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Barrier};
     use std::time::Duration;
 
     const LONG: Duration = Duration::from_secs(30);
+
+    thread_local! {
+        /// Makes `Kernels::new()` on this thread use (`Some(true)`) or not use (`Some(false)`)
+        /// the libraries that were compiled ahead of time, whatever the environment says.
+        pub(super) static AOT_OVERRIDE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with `Kernels::new()` forced to use the libraries compiled ahead of time or not.
+    pub(crate) fn with_aot<R>(use_aot: bool, f: impl FnOnce() -> R) -> R {
+        let before = AOT_OVERRIDE.with(|c| c.replace(Some(use_aot)));
+        let result = f();
+        AOT_OVERRIDE.with(|c| c.set(before));
+        result
+    }
 
     #[test]
     fn a_slow_creation_blocks_neither_hits_nor_other_creations() {
@@ -449,9 +567,10 @@ mod tests {
             .load_pipeline(&device, Source::Unary, "sin_f32")
             .unwrap();
         let stats = kernels.stats();
-        assert_eq!(stats.source_libraries, 1);
+        // the library comes from precompiled data or is compiled, according to the build
+        assert_eq!(stats.source_libraries + stats.aot_libraries, 1);
         assert_eq!(stats.pipelines, 2);
-        assert!(stats.source_library_time > Duration::ZERO);
+        assert!(stats.source_library_time + stats.aot_library_time > Duration::ZERO);
         assert!(stats.pipeline_time > Duration::ZERO);
     }
 

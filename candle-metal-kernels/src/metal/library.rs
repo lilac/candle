@@ -16,6 +16,15 @@ impl Library {
         Library { raw }
     }
 
+    /// The names of the functions in the library.
+    pub fn function_names(&self) -> Vec<String> {
+        self.raw
+            .functionNames()
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    }
+
     pub fn get_function(
         &self,
         name: &str,

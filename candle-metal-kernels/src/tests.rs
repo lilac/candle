@@ -3347,3 +3347,107 @@ fn allocator_poison_recycles_only_blocks_that_queued_work_cannot_use() {
         assert_eq!(stats.hits, if poison.is_some() { 1 } else { 2 });
     }
 }
+
+/// The bytes of a slice of plain numbers.
+fn bytes_of<T>(v: &[T]) -> &[u8] {
+    // SAFETY: the slice is valid for `size_of_val(v)` bytes and `u8` has no alignment or validity
+    // requirements; the numbers of the tests have no padding.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
+}
+
+/// Runs `f` with `Kernels::new()` using the libraries compiled ahead of time and with it using
+/// libraries compiled from source (see the feature `aot`) and requires the same bits. Without
+/// precompiled libraries this compares the source with itself.
+fn assert_same_bits<T>(what: &str, f: impl Fn() -> Vec<T>) {
+    let precompiled = kernel::tests::with_aot(true, &f);
+    let compiled = kernel::tests::with_aot(false, &f);
+    assert!(
+        !precompiled.is_empty() && bytes_of(&precompiled) == bytes_of(&compiled),
+        "{what}: the results of the precompiled and of the compiled kernels differ"
+    );
+}
+
+/// The kernels that were compiled ahead of time give bit for bit the results of the kernels
+/// compiled from source: a few kernels of every source that the common operations use.
+#[test]
+fn precompiled_kernels_give_bit_identical_results() {
+    let (libraries, bytes) = crate::aot::embedded_libraries();
+    eprintln!("{libraries} libraries ({bytes} bytes) compiled ahead of time in this build");
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 6.0
+    };
+    let x: Vec<f32> = (0..4096).map(|_| next()).collect();
+    let y: Vec<f32> = (0..4096).map(|_| next() + 3.5).collect();
+    let xh: Vec<f16> = x.iter().map(|v| f16::from_f32(*v)).collect();
+    let yh: Vec<f16> = y.iter().map(|v| f16::from_f32(*v)).collect();
+    let xb: Vec<bf16> = x.iter().map(|v| bf16::from_f32(*v)).collect();
+    let yb: Vec<bf16> = y.iter().map(|v| bf16::from_f32(*v)).collect();
+
+    for name in [
+        "badd_f32",
+        "bmul_f32",
+        "bdiv_f32",
+        "bsub_f32",
+        "bmaximum_f32",
+    ] {
+        assert_same_bits(name, || run_binary(&x, &y, name));
+    }
+    for name in ["badd_f16", "bmul_f16", "bdiv_f16"] {
+        assert_same_bits(name, || run_binary(&xh, &yh, name));
+    }
+    for name in ["badd_bf16", "bmul_bf16"] {
+        assert_same_bits(name, || run_binary(&xb, &yb, name));
+    }
+    assert_same_bits("cast_f32_f16", || run_cast::<f32, f16>(&x, "cast_f32_f16"));
+    assert_same_bits("cast_f16_f32", || run_cast::<f16, f32>(&xh, "cast_f16_f32"));
+    assert_same_bits("cast_f32_bf16", || {
+        run_cast::<f32, bf16>(&x, "cast_f32_bf16")
+    });
+    assert_same_bits("affine_f32", || run_affine(&x, 1.7, -0.3));
+    assert_same_bits("fast_sum_f32", || {
+        run_reduce::<f32, f32>(&x, x.len(), 1, "fast_sum_f32")
+    });
+    assert_same_bits("fast_max_f32", || {
+        run_reduce::<f32, f32>(&x, x.len(), 1, "fast_max_f32")
+    });
+    assert_same_bits("fast_argmax_f32", || {
+        run_reduce::<f32, u32>(&x, x.len(), 1, "fast_argmax_f32")
+    });
+    assert_same_bits("softmax_f32", || run_softmax(&x, 128, "softmax_f32"));
+    assert_same_bits("softmax_f16", || run_softmax(&xh, 64, "softmax_f16"));
+    assert_same_bits("softmax_bf16", || run_softmax(&xb, 256, "softmax_bf16"));
+    assert_same_bits("mlx_sort", || run_mlx_sort(&x, 512));
+    let (b, m, n, k) = (2, 17, 33, 29);
+    let lhs: Vec<f32> = x[..b * m * k].to_vec();
+    let rhs: Vec<f32> = y[..b * n * k].to_vec();
+    assert_same_bits("mlx_gemm f32", || {
+        run_mlx_gemm(
+            GemmDType::F32,
+            (b, m, n, k),
+            &lhs,
+            &[m * k, k, 1],
+            0,
+            &rhs,
+            &[n * k, 1, k],
+            0,
+        )
+    });
+    let lhs: Vec<f16> = xh[..b * m * k].to_vec();
+    let rhs: Vec<f16> = yh[..b * n * k].to_vec();
+    assert_same_bits("mlx_gemm f16", || {
+        run_mlx_gemm(
+            GemmDType::F16,
+            (b, m, n, k),
+            &lhs,
+            &[m * k, k, 1],
+            0,
+            &rhs,
+            &[n * k, 1, k],
+            0,
+        )
+    });
+}

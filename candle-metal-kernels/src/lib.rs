@@ -1,3 +1,5 @@
+pub mod aot;
+mod aot_spec;
 pub mod err;
 pub mod kernel;
 pub mod kernels;
@@ -6,7 +8,7 @@ pub mod source;
 pub mod utils;
 
 pub use err::MetalKernelError;
-pub use kernel::Kernels;
+pub use kernel::{Kernels, KernelsStats};
 pub use kernels::{
     affine::*, affine_quantized::*, call_binary_contiguous, call_binary_strided, call_mlx_gemm,
     cast::*, convolution::*, fill::*, indexing::*, quantized::*, quantized_moe::*, random::*,

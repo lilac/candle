@@ -36,3 +36,50 @@ pub enum Source {
     Unary,
     Sdpa,
 }
+
+impl Source {
+    /// Every source, in the order of the enum.
+    pub const ALL: [Source; 17] = [
+        Source::Affine,
+        Source::AffineQuantized,
+        Source::Binary,
+        Source::Cast,
+        Source::Conv,
+        Source::Fill,
+        Source::Gemm,
+        Source::Gemv,
+        Source::Indexing,
+        Source::MlxSort,
+        Source::Quantized,
+        Source::Random,
+        Source::Reduce,
+        Source::Sort,
+        Source::Ternary,
+        Source::Unary,
+        Source::Sdpa,
+    ];
+
+    /// The name of the `.metal` file that holds the source, without the extension. The libraries
+    /// that are compiled ahead of time are identified by it.
+    pub const fn file_stem(self) -> &'static str {
+        match self {
+            Source::Affine => "affine",
+            Source::AffineQuantized => "affine_quantized",
+            Source::Binary => "binary",
+            Source::Cast => "cast",
+            Source::Conv => "conv",
+            Source::Fill => "fill",
+            Source::Gemm => "mlx_gemm",
+            Source::Gemv => "gemv",
+            Source::Indexing => "indexing",
+            Source::MlxSort => "mlx_sort",
+            Source::Quantized => "quantized",
+            Source::Random => "random",
+            Source::Reduce => "reduce",
+            Source::Sort => "sort",
+            Source::Ternary => "ternary",
+            Source::Unary => "unary",
+            Source::Sdpa => "scaled_dot_product_attention",
+        }
+    }
+}

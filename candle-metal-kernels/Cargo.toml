@@ -14,6 +14,10 @@ license = "MIT OR Apache-2.0"
 default = []
 # Emit per-dispatch Metal debug groups for Xcode GPU captures / Instruments.
 debug-labels = []
+# Compile the Metal kernels when this crate is built (with `xcrun metal`, part of Xcode and of
+# its Metal toolchain component) instead of when they are first used. See `build.rs`; without the
+# compiler the build just goes on and the kernels are compiled at run time.
+aot = []
 
 [dependencies]
 half = { version = "2.5.0", features = [
@@ -27,6 +31,7 @@ tracing = "0.1.41"
 objc2-metal = { version = "0.3.2", features = ["block2"] }
 block2 = { version = ">=0.6.1, <0.8.0", features = ["alloc"], default-features = false }
 objc2 = "0.6.3"
+dispatch2 = { version = ">=0.3.0, <0.5.0", default-features = false, features = ["alloc", "block2", "objc2"] }
 objc2-foundation = "0.3.2"
 
 [dev-dependencies]

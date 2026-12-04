@@ -135,6 +135,16 @@ impl Device {
         Ok(Library::new(raw))
     }
 
+    /// Creates a library from the data of a `.metallib` file.
+    pub fn new_library_with_data(&self, data: &'static [u8]) -> Result<Library, MetalKernelError> {
+        let data = dispatch2::DispatchData::from_static_bytes(data);
+        let raw = self
+            .as_ref()
+            .newLibraryWithData_error(&data)
+            .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))?;
+        Ok(Library::new(raw))
+    }
+
     pub fn new_compute_pipeline_state_with_function(
         &self,
         function: &Function,
