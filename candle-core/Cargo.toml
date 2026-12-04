@@ -58,6 +58,9 @@ metal = [
     "dep:candle-metal-kernels",
 ]
 metal-debug-labels = ["metal", "candle-metal-kernels/debug-labels"]
+# Compile the Metal kernels when the crate is built instead of when they are first used, if the
+# Metal compiler (Xcode) is available: see the documentation of `candle-metal-kernels`.
+metal-aot = ["metal", "candle-metal-kernels/aot"]
 
 [[bench]]
 name = "bench_main"

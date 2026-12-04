@@ -1,4 +1,6 @@
 use crate::metal::FastBuildHasher;
+use crate::pipeline_cache::{self, PipelineCache, PipelineCacheStats};
+use crate::pipeline_spec::{write_manifest, PipelineSpec, MANIFEST_HEADER};
 use crate::source::{
     AFFINE, AFFINE_QUANTIZED, BINARY, CAST, CONV, FILL, GEMV, INDEXING, MLX_GEMM, MLX_SORT,
     QK_NORM_ROPE, QK_ROPE_SDPA_RAGGED, QUANTIZED, RANDOM, REDUCE, SDPA, SDPA_RAGGED, SORT, TERNARY,
@@ -6,7 +8,7 @@ use crate::source::{
 };
 use crate::utils::get_env_bool;
 use crate::{
-    ComputePipeline, ConstantValues, Device, Function, Library, MTLCompileOptions,
+    ComputePipeline, ConstantValues, Device, Library, MTLCompileOptions,
     MTLMathFloatingPointFunctions, MTLMathMode, MetalKernelError, Source,
 };
 use objc2::available;
@@ -14,7 +16,10 @@ use objc2::rc::Retained;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::RwLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum KernelName {
@@ -66,12 +71,11 @@ impl From<String> for KernelName {
 /// before it is compiled. Libraries compiled with different definitions are distinct.
 pub type Defines = Option<&'static str>;
 
-type Libraries = HashMap<(Source, Defines), Library, FastBuildHasher>;
-type Pipelines = HashMap<PipelineKey, ComputePipeline, FastBuildHasher>;
+type LibraryKey = (Source, Defines);
 
 /// Identifies a pipeline: the library (source and definitions), the function and the values of
 /// its function constants.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PipelineKey {
     source: Source,
     defines: Defines,
@@ -147,26 +151,263 @@ impl<'a> Borrow<dyn KeyView + 'a> for PipelineKey {
     }
 }
 
+/// A map that is filled on first use, where creating a value can take seconds (compiling a
+/// library) and must not hold up the lookups of the values that exist, nor the creation of
+/// other values.
+///
+/// Looking up a value that exists only takes the shared lock of the map (and the cheap hasher of
+/// the encoder's tables: it is what every dispatch does to find its pipeline), see
+/// [`Cache::get`]. A value that is missing is created under the lock of its own key, so that
+/// threads that want the same value wait for it instead of creating it twice, and threads that
+/// want other values do not wait at all.
+#[derive(Debug)]
+struct Cache<K, V> {
+    ready: RwLock<HashMap<K, V, FastBuildHasher>>,
+    /// The keys being created, with the lock that the creator holds until it is done.
+    pending: Mutex<HashMap<K, Arc<Mutex<()>>>>,
+}
+
+impl<K, V> Default for Cache<K, V> {
+    fn default() -> Self {
+        Self {
+            ready: RwLock::new(HashMap::default()),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
+    /// The value of a key, which can be given as borrowed parts (`Q` is the key or a view of it,
+    /// see [`KeyView`]): nothing is allocated or copied but the value that is returned.
+    fn get<Q>(&self, key: &Q) -> Result<Option<V>, MetalKernelError>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        Ok(self.ready.read()?.get(key).cloned())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ready.read().map_or(0, |ready| ready.len())
+    }
+
+    /// The value of `key`, created by `create` if there is none yet. An error leaves no trace:
+    /// the next call tries again.
+    fn get_or_create(
+        &self,
+        key: K,
+        create: impl FnOnce(&K) -> Result<V, MetalKernelError>,
+    ) -> Result<V, MetalKernelError> {
+        if let Some(value) = self.get(&key)? {
+            return Ok(value);
+        }
+        let creating = self.pending.lock()?.entry(key.clone()).or_default().clone();
+        let _creating = creating.lock()?;
+        // The thread that held the lock before us may have created the value.
+        if let Some(value) = self.get(&key)? {
+            return Ok(value);
+        }
+        let result = create(&key);
+        if let Ok(value) = &result {
+            self.ready.write()?.insert(key.clone(), value.clone());
+        }
+        self.pending.lock()?.remove(&key);
+        result
+    }
+}
+
+/// What a [`Kernels`] has done so far to provide libraries and pipelines, see
+/// [`Kernels::stats`].
+///
+/// The times add up the duration of every call, so with several threads creating kernels at the
+/// same time they can exceed the elapsed time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelsStats {
+    /// Libraries compiled from source: from 30 ms to several seconds each.
+    pub source_libraries: u64,
+    pub source_library_time: Duration,
+    /// Libraries created from the data that was compiled when the crate was built (feature
+    /// `aot`): about a millisecond each.
+    pub aot_libraries: u64,
+    pub aot_library_time: Duration,
+    /// Libraries that were compiled ahead of time but that the system refused to load, and that
+    /// were compiled from source instead.
+    pub aot_rejected: u64,
+    /// Compute pipelines created: the function (with its constants) and the pipeline state.
+    pub pipelines: u64,
+    pub pipeline_time: Duration,
+}
+
+/// What [`Kernels::prewarm`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrewarmReport {
+    /// The pipelines that were asked for.
+    pub requested: usize,
+    /// The pipelines that did not exist yet and were created.
+    pub created: usize,
+    /// The pipelines that could not be created (a function that the library does not have, for
+    /// instance, in a manifest of another version of the crate).
+    pub failed: usize,
+    /// Wall time of the whole call.
+    pub elapsed: Duration,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    source_libraries: AtomicU64,
+    source_library_nanos: AtomicU64,
+    aot_libraries: AtomicU64,
+    aot_library_nanos: AtomicU64,
+    aot_rejected: AtomicU64,
+    pipelines: AtomicU64,
+    pipeline_nanos: AtomicU64,
+}
+
+impl Counters {
+    fn add(count: &AtomicU64, nanos: &AtomicU64, elapsed: Duration) {
+        count.fetch_add(1, Ordering::Relaxed);
+        nanos.fetch_add(
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn snapshot(&self) -> KernelsStats {
+        let time = |nanos: &AtomicU64| Duration::from_nanos(nanos.load(Ordering::Relaxed));
+        KernelsStats {
+            source_libraries: self.source_libraries.load(Ordering::Relaxed),
+            source_library_time: time(&self.source_library_nanos),
+            aot_libraries: self.aot_libraries.load(Ordering::Relaxed),
+            aot_library_time: time(&self.aot_library_nanos),
+            aot_rejected: self.aot_rejected.load(Ordering::Relaxed),
+            pipelines: self.pipelines.load(Ordering::Relaxed),
+            pipeline_time: time(&self.pipeline_nanos),
+        }
+    }
+}
+
+/// `CANDLE_METAL_LOG_COMPILE`: print a line to stderr for every library and every pipeline that
+/// is created, with the time it took. This is how to find out what a slow start spends its time
+/// on.
+const LOG_COMPILE_ENV: &str = "CANDLE_METAL_LOG_COMPILE";
+
+fn log_compile() -> bool {
+    static LOG: OnceLock<bool> = OnceLock::new();
+    *LOG.get_or_init(|| get_env_bool(LOG_COMPILE_ENV, false))
+}
+
+/// `CANDLE_METAL_RECORD_PIPELINES=<file>`: append a line to the file for every pipeline that is
+/// created, in the format of [`Kernels::manifest`], to record which pipelines a program uses
+/// (several runs make one file, see [`merge_manifests`]).
+const RECORD_PIPELINES_ENV: &str = "CANDLE_METAL_RECORD_PIPELINES";
+
+fn record_pipelines_file() -> Option<&'static Path> {
+    static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        std::env::var_os(RECORD_PIPELINES_ENV)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_deref()
+}
+
+/// Appends the manifest line of a pipeline to `file`, with the header if the file is new.
+fn record_pipeline(file: &Path, spec: &PipelineSpec) {
+    use std::io::Write;
+    let Ok(mut out) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(file)
+    else {
+        return;
+    };
+    let new = out.metadata().is_ok_and(|m| m.len() == 0);
+    let header = if new {
+        format!("{MANIFEST_HEADER}\n")
+    } else {
+        String::new()
+    };
+    // one write: lines of several processes do not mix
+    let _ = out.write_all(format!("{header}{spec}\n").as_bytes());
+}
+
+/// `CANDLE_METAL_ENABLE_AOT` (default on): use the libraries that were compiled when the crate
+/// was built, if there are any (cargo feature `aot`). With `0` every library is compiled from
+/// source when it is first used, as it is without the feature. Libraries that were compiled ahead
+/// of time have the default floating point options, so they are not used either when
+/// `CANDLE_METAL_ENABLE_FAST_MATH=0` asks for others.
+const ENABLE_AOT_ENV: &str = "CANDLE_METAL_ENABLE_AOT";
+
+fn aot_enabled_by_env() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        get_env_bool(ENABLE_AOT_ENV, true) && get_env_bool("CANDLE_METAL_ENABLE_FAST_MATH", true)
+    })
+}
+
 #[derive(Debug)]
 pub struct Kernels {
-    libraries: RwLock<Libraries>,
-    pipelines: RwLock<Pipelines>,
+    libraries: Cache<LibraryKey, Library>,
+    pipelines: Cache<PipelineKey, ComputePipeline>,
+    counters: Counters,
+    use_aot: bool,
+    /// The pipelines in the order in which they were created, for the manifest.
+    created: Mutex<Vec<PipelineKey>>,
+    /// The file that keeps the compiled pipelines between runs, if there is one.
+    pipeline_cache: RwLock<Option<PipelineCache>>,
+    /// `CANDLE_METAL_PIPELINE_CACHE` is looked at once, when the first pipeline is created.
+    pipeline_cache_env: Once,
+}
+
+impl Drop for Kernels {
+    fn drop(&mut self) {
+        // The archive of compiled pipelines is written while the libraries are still alive.
+        let cache = self
+            .pipeline_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(cache) = cache {
+            if let Err(e) = cache.close() {
+                eprintln!("candle-metal: {e}");
+            }
+        }
+    }
 }
 
 impl Default for Kernels {
     fn default() -> Self {
-        Self::new()
+        #[cfg(test)]
+        if let Some(use_aot) = tests::AOT_OVERRIDE.with(std::cell::Cell::get) {
+            return Self::with_aot(use_aot);
+        }
+        Self::with_aot(aot_enabled_by_env())
     }
 }
 
 impl Kernels {
     pub fn new() -> Self {
-        let libraries = RwLock::new(Libraries::default());
-        let pipelines = RwLock::new(Pipelines::default());
+        Self::default()
+    }
+
+    /// Like [`Kernels::new`], but `use_aot` decides whether the libraries that were compiled
+    /// ahead of time are used, instead of `CANDLE_METAL_ENABLE_AOT`.
+    pub fn with_aot(use_aot: bool) -> Self {
         Self {
-            libraries,
-            pipelines,
+            libraries: Cache::default(),
+            pipelines: Cache::default(),
+            counters: Counters::default(),
+            use_aot,
+            created: Mutex::new(Vec::new()),
+            pipeline_cache: RwLock::new(None),
+            pipeline_cache_env: Once::new(),
         }
+    }
+
+    /// The libraries and pipelines created so far and the time it took, see [`KernelsStats`].
+    pub fn stats(&self) -> KernelsStats {
+        self.counters.snapshot()
     }
 
     fn get_library_source(&self, source: Source) -> &'static str {
@@ -215,45 +456,98 @@ impl Kernels {
         source: Source,
         defines: Defines,
     ) -> Result<Library, MetalKernelError> {
-        let key = (source, defines);
-        if let Some(lib) = self.libraries.read()?.get(&key) {
-            return Ok(lib.clone());
-        }
-
-        let mut libraries = self.libraries.write()?;
-        // Recheck after acquiring the write lock in case another thread inserted it.
-        if let Some(lib) = libraries.get(&key) {
-            Ok(lib.clone())
-        } else {
-            let lib = {
-                let source_content = self.get_library_source(source);
-                let compile_options = get_compile_options();
-                match defines {
-                    None => device.new_library_with_source(source_content, Some(&compile_options)),
-                    Some(defines) => device.new_library_with_source(
-                        &format!("{defines}\n{source_content}"),
-                        Some(&compile_options),
-                    ),
+        self.libraries
+            .get_or_create((source, defines), |&(source, defines)| {
+                let start = Instant::now();
+                if let Some(library) = self.load_aot_library(device, source, defines) {
+                    let elapsed = start.elapsed();
+                    Counters::add(
+                        &self.counters.aot_libraries,
+                        &self.counters.aot_library_nanos,
+                        elapsed,
+                    );
+                    if log_compile() {
+                        eprintln!(
+                            "candle-metal: library {source:?}{} loaded from its precompiled data \
+                             in {:.1} ms",
+                            defines_label(defines),
+                            elapsed.as_secs_f64() * 1e3
+                        );
+                    }
+                    return Ok(library);
                 }
-                .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))?
-            };
-            libraries.insert(key, lib.clone());
-            Ok(lib)
-        }
+                let start = Instant::now();
+                let library = self.compile_library(device, source, defines)?;
+                let elapsed = start.elapsed();
+                Counters::add(
+                    &self.counters.source_libraries,
+                    &self.counters.source_library_nanos,
+                    elapsed,
+                );
+                if log_compile() {
+                    eprintln!(
+                        "candle-metal: library {source:?}{} compiled from source in {:.1} ms",
+                        defines_label(defines),
+                        elapsed.as_secs_f64() * 1e3
+                    );
+                }
+                Ok(library)
+            })
     }
 
-    fn load_function(
+    /// The library as it was compiled when the crate was built, if it was and the system accepts it.
+    fn load_aot_library(
         &self,
         device: &Device,
         source: Source,
         defines: Defines,
-        name: &str,
-        constants: Option<&ConstantValues>,
-    ) -> Result<Function, MetalKernelError> {
-        let func = self
-            .load_library_with_defines(device, source, defines)?
-            .get_function(name, constants)?;
-        Ok(func)
+    ) -> Option<Library> {
+        if !self.use_aot {
+            return None;
+        }
+        self.library_from_data(device, source, defines, crate::aot::find(source, defines)?)
+    }
+
+    /// The library in `data`, or `None` if the system does not accept it: for instance a library
+    /// that a newer Xcode compiled for a newer system than this one.
+    pub(crate) fn library_from_data(
+        &self,
+        device: &Device,
+        source: Source,
+        defines: Defines,
+        data: &'static [u8],
+    ) -> Option<Library> {
+        match device.new_library_with_data(data) {
+            Ok(library) => Some(library),
+            Err(e) => {
+                self.counters.aot_rejected.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "candle-metal: the precompiled library {source:?}{} was rejected ({e}), \
+                     compiling it from source",
+                    defines_label(defines)
+                );
+                None
+            }
+        }
+    }
+
+    /// Compiles the source of a library, specialized by `defines`, with the run time compiler.
+    fn compile_library(
+        &self,
+        device: &Device,
+        source: Source,
+        defines: Defines,
+    ) -> Result<Library, MetalKernelError> {
+        let source_content = self.get_library_source(source);
+        let compile_options = get_compile_options();
+        match defines {
+            None => device.new_library_with_source(source_content, Some(&compile_options)),
+            Some(defines) => device.new_library_with_source(
+                &format!("{defines}\n{source_content}"),
+                Some(&compile_options),
+            ),
+        }
+        .map_err(|e| MetalKernelError::LoadLibraryError(e.to_string()))
     }
 
     /// Load the give pipeline
@@ -321,6 +615,9 @@ impl Kernels {
         )
     }
 
+    /// The pipeline if it exists: the lookup that every dispatch makes. It finds the pipeline
+    /// with a view of the key (no allocation, no copy of the name or of the constants) and never
+    /// waits for the creation of another pipeline or library.
     fn cached_pipeline(
         &self,
         source: Source,
@@ -334,31 +631,185 @@ impl Kernels {
             name,
             constants,
         };
-        Ok(self.pipelines.read()?.get(&probe as &dyn KeyView).cloned())
+        self.pipelines.get(&probe as &dyn KeyView)
     }
 
+    /// The pipeline of `key`, created if it does not exist yet: under the lock of the key (see
+    /// [`Cache`]), so a library that compiles for seconds holds up nothing but the creation of
+    /// what needs it.
     fn create_pipeline(
         &self,
         device: &Device,
         key: PipelineKey,
     ) -> Result<ComputePipeline, MetalKernelError> {
-        let mut pipelines = self.pipelines.write()?;
-        // Recheck after acquiring the write lock in case another thread inserted it.
-        if let Some(pipeline) = pipelines.get(&key as &dyn KeyView) {
-            return Ok(pipeline.clone());
-        }
-        let func = self.load_function(
-            device,
-            key.source,
-            key.defines,
-            key.name.as_ref(),
-            key.constants.as_ref(),
-        )?;
-        let pipeline = device
-            .new_compute_pipeline_state_with_function(&func)
+        self.pipelines.get_or_create(key, |key| {
+            // The library (which can compile for seconds) is not part of the pipeline's time.
+            let library = self.load_library_with_defines(device, key.source, key.defines)?;
+            let start = Instant::now();
+            let func = library.get_function(key.name.as_ref(), key.constants.as_ref())?;
+            let pipeline = match self.pipeline_cache(device) {
+                Some(cache) => cache.pipeline(device, &func),
+                None => device.new_compute_pipeline_state_with_function(&func),
+            }
             .map_err(|e| MetalKernelError::FailedToCreatePipeline(e.to_string()))?;
-        pipelines.insert(key, pipeline.clone());
-        Ok(pipeline)
+            let elapsed = start.elapsed();
+            Counters::add(
+                &self.counters.pipelines,
+                &self.counters.pipeline_nanos,
+                elapsed,
+            );
+            self.created.lock()?.push(key.clone());
+            if let Some(file) = record_pipelines_file() {
+                record_pipeline(file, &spec_of(key));
+            }
+            if log_compile() {
+                eprintln!(
+                    "candle-metal: pipeline {:?}{} {}{} created in {:.1} ms",
+                    key.source,
+                    defines_label(key.defines),
+                    key.name.as_ref(),
+                    constants_label(key.constants.as_ref()),
+                    elapsed.as_secs_f64() * 1e3
+                );
+            }
+            Ok(pipeline)
+        })
+    }
+
+    /// Keeps the compiled pipelines in a file in `directory` (by default `candle-metal` in the
+    /// user's caches directory), so that the next run of the program finds them there instead
+    /// of having the system compile them again; see [`PipelineCache`] for what it does and
+    /// does not do. Call it before the first pipeline is created, the ones that exist are not
+    /// added. `CANDLE_METAL_PIPELINE_CACHE` (`1` or a directory) does this when nothing else
+    /// did. Returns the file.
+    pub fn enable_pipeline_cache(
+        &self,
+        device: &Device,
+        directory: Option<&Path>,
+    ) -> Result<PathBuf, MetalKernelError> {
+        let path = self.open_pipeline_cache(device, directory)?;
+        // an explicit choice wins over the environment (which is not looked at after this)
+        self.pipeline_cache_env.call_once(|| ());
+        Ok(path)
+    }
+
+    fn open_pipeline_cache(
+        &self,
+        device: &Device,
+        directory: Option<&Path>,
+    ) -> Result<PathBuf, MetalKernelError> {
+        let directory = match directory {
+            Some(d) => d.to_path_buf(),
+            None => pipeline_cache::default_directory().ok_or_else(|| {
+                MetalKernelError::LoadLibraryError(
+                    "pipeline cache: the system has no caches directory".to_string(),
+                )
+            })?,
+        };
+        let cache = PipelineCache::open(device, &directory, crate::aot::KERNELS_ID)?;
+        let path = cache.path().to_path_buf();
+        *self.pipeline_cache.write()? = Some(cache);
+        Ok(path)
+    }
+
+    /// The cache of the pipelines, if there is one, see [`Kernels::enable_pipeline_cache`].
+    fn pipeline_cache(&self, device: &Device) -> Option<PipelineCache> {
+        self.pipeline_cache_env.call_once(|| {
+            if let Some(directory) = pipeline_cache::directory_from_env() {
+                if let Err(e) = self.open_pipeline_cache(device, Some(&directory)) {
+                    eprintln!("candle-metal: no pipeline cache: {e}");
+                }
+            }
+        });
+        self.pipeline_cache.read().ok()?.clone()
+    }
+
+    /// The file of the pipeline cache, if it is on.
+    pub fn pipeline_cache_path(&self) -> Option<PathBuf> {
+        Some(
+            self.pipeline_cache
+                .read()
+                .ok()?
+                .as_ref()?
+                .path()
+                .to_path_buf(),
+        )
+    }
+
+    /// What the pipeline cache found and added so far.
+    pub fn pipeline_cache_stats(&self) -> Option<PipelineCacheStats> {
+        Some(self.pipeline_cache.read().ok()?.as_ref()?.stats())
+    }
+
+    /// Writes the pipeline cache to its file now, if there is anything to write (this is done
+    /// anyway a moment after the last pipeline was added, and when the cache goes away).
+    /// Returns whether it wrote.
+    pub fn flush_pipeline_cache(&self) -> Result<bool, MetalKernelError> {
+        let cache = self.pipeline_cache.read()?.clone();
+        cache.map_or(Ok(false), |c| c.flush())
+    }
+
+    /// The pipelines that were created so far, in the order of their creation.
+    pub fn used_pipelines(&self) -> Vec<PipelineSpec> {
+        let created = self.created.lock().map(|c| c.clone()).unwrap_or_default();
+        created.iter().map(spec_of).collect()
+    }
+
+    /// The pipelines that were created so far as the text of a manifest (see
+    /// [`PipelineSpec`]), to be given to [`parse_manifest`] and [`Kernels::prewarm`] by the next
+    /// run of the program.
+    pub fn manifest(&self) -> String {
+        write_manifest(&self.used_pipelines())
+    }
+
+    /// Creates the pipelines of `specs` that do not exist yet, on `threads` threads at the same
+    /// time. A program that knows which kernels it is going to use (it recorded them with
+    /// [`Kernels::manifest`] in an earlier run) can do this on a background thread while it
+    /// loads its weights: the Metal compiler works for all the threads at once, and what takes a
+    /// second when the kernels are created one by one as the model needs them takes the time of
+    /// the slowest one. Pipelines that cannot be created are counted in the report and skipped;
+    /// they are tried again, and fail again, when something uses them.
+    pub fn prewarm(
+        &self,
+        device: &Device,
+        specs: &[PipelineSpec],
+        threads: usize,
+    ) -> PrewarmReport {
+        let start = Instant::now();
+        // The slowest libraries to compile (the biggest sources) first, so that they are not
+        // the last to start when the libraries are not precompiled.
+        let mut order: Vec<&PipelineSpec> = specs.iter().collect();
+        order.sort_by_key(|spec| std::cmp::Reverse(self.get_library_source(spec.source).len()));
+        let next = AtomicUsize::new(0);
+        let created = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let workers = threads.clamp(1, order.len().max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(spec) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let key = PipelineKey {
+                            source: spec.source,
+                            defines: spec.defines.as_deref().map(intern),
+                            name: KernelName::from(spec.name.clone()),
+                            constants: spec.constant_values(),
+                        };
+                        let existed = self.pipelines.get(&key).ok().flatten().is_some();
+                        match self.create_pipeline(device, key) {
+                            Ok(_) if !existed => created.fetch_add(1, Ordering::Relaxed),
+                            Ok(_) => 0,
+                            Err(_) => failed.fetch_add(1, Ordering::Relaxed),
+                        };
+                    }
+                });
+            }
+        });
+        PrewarmReport {
+            requested: specs.len(),
+            created: created.into_inner(),
+            failed: failed.into_inner(),
+            elapsed: start.elapsed(),
+        }
     }
 
     /// Load the give pipeline
@@ -372,6 +823,43 @@ impl Kernels {
     ) -> Result<ComputePipeline, MetalKernelError> {
         self.load_pipeline_with_constants(device, source, name, None)
     }
+}
+
+fn spec_of(key: &PipelineKey) -> PipelineSpec {
+    PipelineSpec {
+        source: key.source,
+        defines: key.defines.map(str::to_string),
+        name: key.name.as_ref().to_string(),
+        constants: key
+            .constants
+            .as_ref()
+            .map(|c| c.values().to_vec())
+            .unwrap_or_default(),
+    }
+}
+
+/// The text of definitions, as a string that lives for as long as the program: the same string
+/// for the same text, so there is one leaked string per distinct specialization at most.
+fn intern(text: &str) -> &'static str {
+    static STRINGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut strings = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = strings.iter().find(|s| **s == text) {
+        return s;
+    }
+    let s: &'static str = Box::leak(text.to_string().into_boxed_str());
+    strings.push(s);
+    s
+}
+
+/// ` [#define A 1, #define B 2]` for the log line of a library specialized by definitions.
+fn defines_label(defines: Defines) -> String {
+    defines.map_or_else(String::new, |d| {
+        format!(" [{}]", d.trim().replace('\n', ", "))
+    })
+}
+
+fn constants_label(constants: Option<&ConstantValues>) -> String {
+    constants.map_or_else(String::new, |c| format!(" {c:?}"))
 }
 
 fn get_compile_options() -> Retained<MTLCompileOptions> {
@@ -398,9 +886,215 @@ fn get_compile_options() -> Retained<MTLCompileOptions> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Barrier};
+    use std::time::Duration;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    thread_local! {
+        /// Makes `Kernels::new()` on this thread use (`Some(true)`) or not use (`Some(false)`)
+        /// the libraries that were compiled ahead of time, whatever the environment says.
+        pub(super) static AOT_OVERRIDE: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` with `Kernels::new()` forced to use the libraries compiled ahead of time or not.
+    pub(crate) fn with_aot<R>(use_aot: bool, f: impl FnOnce() -> R) -> R {
+        let before = AOT_OVERRIDE.with(|c| c.replace(Some(use_aot)));
+        let result = f();
+        AOT_OVERRIDE.with(|c| c.set(before));
+        result
+    }
+
+    #[test]
+    fn a_slow_creation_blocks_neither_hits_nor_other_creations() {
+        let cache = Cache::<u32, u32>::default();
+        let created = AtomicUsize::new(0);
+        let (cache_ref, created_ref) = (&cache, &created);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Thread A creates the value of key 1 and stays in `create` until released.
+            let slow = scope.spawn(move || {
+                cache_ref
+                    .get_or_create(1, |_| {
+                        created_ref.fetch_add(1, Ordering::SeqCst);
+                        started_tx.send(()).unwrap();
+                        release_rx.recv_timeout(LONG).unwrap();
+                        Ok(10)
+                    })
+                    .unwrap()
+            });
+            started_rx.recv_timeout(LONG).unwrap();
+            // The value of key 2 is created and found again while key 1 is being created.
+            assert_eq!(cache.get_or_create(2, |_| Ok(20)).unwrap(), 20);
+            assert_eq!(
+                cache.get_or_create(2, |_| panic!("created twice")).unwrap(),
+                20
+            );
+            assert_eq!(cache.get(&1).unwrap(), None);
+            // Thread B wants key 1 too: it waits for A and must not create the value again.
+            let waiter = scope.spawn(move || {
+                cache_ref
+                    .get_or_create(1, |_| {
+                        created_ref.fetch_add(1, Ordering::SeqCst);
+                        Ok(11)
+                    })
+                    .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiter.is_finished());
+            release_tx.send(()).unwrap();
+            assert_eq!(slow.join().unwrap(), 10);
+            assert_eq!(waiter.join().unwrap(), 10);
+        });
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stats_count_what_is_created_and_not_what_is_found() {
+        let device = Device::system_default().unwrap();
+        let kernels = Kernels::new();
+        assert_eq!(kernels.stats(), KernelsStats::default());
+        for _ in 0..3 {
+            kernels
+                .load_pipeline(&device, Source::Unary, "cos_f32")
+                .unwrap();
+        }
+        kernels
+            .load_pipeline(&device, Source::Unary, "sin_f32")
+            .unwrap();
+        let stats = kernels.stats();
+        // the library comes from precompiled data or is compiled, according to the build
+        assert_eq!(stats.source_libraries + stats.aot_libraries, 1);
+        assert_eq!(stats.pipelines, 2);
+        assert!(stats.source_library_time + stats.aot_library_time > Duration::ZERO);
+        assert!(stats.pipeline_time > Duration::ZERO);
+    }
+
+    #[test]
+    fn a_manifest_of_the_used_pipelines_prewarms_a_new_kernels() {
+        let device = Device::system_default().unwrap();
+        let used = Kernels::new();
+        let constants = || {
+            Some(ConstantValues::new(vec![
+                (20, crate::Value::Bool(true)),
+                (22, crate::Value::Bool(false)),
+            ]))
+        };
+        used.load_pipeline(&device, Source::Unary, "cos_f32")
+            .unwrap();
+        used.load_pipeline(&device, Source::Binary, "badd_f32")
+            .unwrap();
+        used.load_pipeline(&device, Source::Reduce, "fast_sum_f32")
+            .unwrap();
+        used.load_pipeline_with_constants(
+            &device,
+            Source::Sdpa,
+            "sdpa_vector_float16_t_128",
+            constants(),
+        )
+        .unwrap();
+        used.load_pipeline_with_defines(
+            &device,
+            Source::AffineQuantized,
+            Some("#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n"),
+            "affine_dequantize",
+            None,
+        )
+        .unwrap();
+        // creating the same pipeline again does not list it twice
+        used.load_pipeline(&device, Source::Unary, "cos_f32")
+            .unwrap();
+        let specs = used.used_pipelines();
+        assert_eq!(specs.len(), 5);
+        let (read_back, rejected) = crate::parse_manifest(&used.manifest());
+        assert!(rejected.is_empty());
+        assert_eq!(read_back, specs);
+
+        // a function that does not exist is reported, the others are created
+        let mut wanted = read_back;
+        wanted.push(PipelineSpec {
+            source: Source::Unary,
+            defines: None,
+            name: "no_such_kernel".to_string(),
+            constants: Vec::new(),
+        });
+        let fresh = Kernels::new();
+        let report = fresh.prewarm(&device, &wanted, 4);
+        assert_eq!(report.requested, 6);
+        assert_eq!(report.created, 5);
+        assert_eq!(report.failed, 1);
+        assert_eq!(fresh.stats().pipelines, 5);
+        // everything the first one used exists now; asking again creates nothing
+        fresh
+            .load_pipeline(&device, Source::Unary, "cos_f32")
+            .unwrap();
+        fresh
+            .load_pipeline_with_constants(
+                &device,
+                Source::Sdpa,
+                "sdpa_vector_float16_t_128",
+                constants(),
+            )
+            .unwrap();
+        assert_eq!(fresh.stats().pipelines, 5);
+        let again = fresh.prewarm(&device, &wanted, 2);
+        assert_eq!((again.created, again.failed), (0, 1));
+        assert_eq!(fresh.used_pipelines().len(), 5);
+    }
+
+    #[test]
+    fn recorded_pipelines_make_a_manifest_that_reads_back() {
+        let file = std::env::temp_dir().join(format!(
+            "candle-metal-record-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&file);
+        let specs = [
+            PipelineSpec {
+                source: Source::Unary,
+                defines: None,
+                name: "cos_f32".to_string(),
+                constants: Vec::new(),
+            },
+            PipelineSpec {
+                source: Source::Sdpa,
+                defines: None,
+                name: "sdpa_vector_float16_t_128".to_string(),
+                constants: vec![(20, crate::Value::Bool(true))],
+            },
+        ];
+        for spec in &specs {
+            record_pipeline(&file, spec);
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(text.matches(MANIFEST_HEADER).count(), 1);
+        let (read_back, rejected) = crate::parse_manifest(&text);
+        assert!(rejected.is_empty());
+        assert_eq!(read_back, specs);
+    }
+
+    #[test]
+    fn a_failed_creation_leaves_no_trace() {
+        let cache = Cache::<&str, u32>::default();
+        let err = cache
+            .get_or_create("a", |_| {
+                Err(MetalKernelError::LoadLibraryError("boom".into()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, MetalKernelError::LoadLibraryError(_)));
+        assert_eq!(cache.get(&"a").unwrap(), None);
+        assert!(cache.pending.lock().unwrap().is_empty());
+        assert_eq!(cache.get_or_create("a", |_| Ok(1)).unwrap(), 1);
+    }
 
     #[test]
     fn libraries_with_different_defines_are_distinct() {
@@ -423,8 +1117,8 @@ mod tests {
         assert!(std::ptr::eq(a.as_ref(), a_again.as_ref()));
         assert!(!std::ptr::eq(a.as_ref(), plain.as_ref()));
         assert!(!std::ptr::eq(a.as_ref(), b.as_ref()));
-        assert_eq!(kernels.libraries.read().unwrap().len(), 3);
-        assert_eq!(kernels.pipelines.read().unwrap().len(), 3);
+        assert_eq!(kernels.libraries.len(), 3);
+        assert_eq!(kernels.pipelines.len(), 3);
         // A definition that the source does not use is ignored, a broken one is reported.
         assert!(kernels
             .load_pipeline_with_defines(&device, Source::Unary, Some("#define\n"), "cos_f32", None)
@@ -468,7 +1162,7 @@ mod tests {
         assert!(pipelines
             .iter()
             .all(|pipeline| std::ptr::eq(pipelines[0].as_ref(), pipeline.as_ref())));
-        assert_eq!(kernels.libraries.read().unwrap().len(), 1);
-        assert_eq!(kernels.pipelines.read().unwrap().len(), 1);
+        assert_eq!(kernels.libraries.len(), 1);
+        assert_eq!(kernels.pipelines.len(), 1);
     }
 }

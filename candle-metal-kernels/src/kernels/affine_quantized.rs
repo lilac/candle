@@ -115,12 +115,11 @@ impl AffineQuantSpec {
                 msl_type(self.dtype).expect("checked above"),
                 msl_type(self.scale_dtype).expect("checked above"),
             );
+            // The text is the key of the precompiled library of this specialisation (feature
+            // `aot`): the build script and this function share it.
             Box::leak(
-                format!(
-                    "#define AFFINE_BITS {}\n#define AFFINE_GROUP {}\n#define AFFINE_T {t}\n#define AFFINE_S {s}\n",
-                    self.bits, self.group_size
-                )
-                .into_boxed_str(),
+                crate::aot_spec::affine_defines(self.bits, self.group_size, t, s)
+                    .into_boxed_str(),
             )
         }))
     }

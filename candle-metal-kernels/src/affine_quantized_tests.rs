@@ -979,3 +979,49 @@ fn kernels_stay_in_bounds() {
         }
     }
 }
+
+/// The kernels that were compiled ahead of time (cargo feature `aot`) give bit for bit the
+/// products of the kernels compiled from source, for every kernel that the heuristics pick from
+/// one row to 128 rows, and for the selection of rows. Without precompiled libraries both sides
+/// are compiled from source and the test does not prove anything.
+#[test]
+fn precompiled_kernels_give_bit_identical_products() {
+    let device = device();
+    let precompiled = Kernels::with_aot(true);
+    let compiled = Kernels::with_aot(false);
+    let mut rng = Rng(0x0A07);
+    let mut compared = 0;
+    for (bits, group_size, dtype) in [
+        (4, 64, DType::F16),
+        (8, 64, DType::F16),
+        (4, 32, DType::BF16),
+        (8, 128, DType::F32),
+    ] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        let (n, k) = (1536, 1024);
+        let q = HostQ::random(&mut rng, spec, n, k);
+        let selection = random_selection(&mut rng, n, 40);
+        for m in [1, 2, 3, 5, 8, 13, 16, 17, 33, 64, 128] {
+            let x: Vec<f64> = (0..m * k).map(|_| round_to(dtype, rng.normal())).collect();
+            for rows in [None, Some(&selection[..])] {
+                let a = run_plain_matmul(&device, &precompiled, &q, &x, m, rows);
+                let b = run_plain_matmul(&device, &compiled, &q, &x, m, rows);
+                assert!(
+                    a == b,
+                    "{bits} bits g{group_size} {dtype:?} m={m} rows={rows:?}"
+                );
+                compared += 1;
+            }
+        }
+    }
+    eprintln!(
+        "{compared} products compared, {} libraries from precompiled data, {} compiled",
+        precompiled.stats().aot_libraries,
+        compiled.stats().source_libraries
+    );
+}

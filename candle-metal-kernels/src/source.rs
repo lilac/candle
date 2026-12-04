@@ -42,3 +42,87 @@ pub enum Source {
     QkNormRope,
     QkRopeSdpaRagged,
 }
+
+impl Source {
+    /// Every source, in the order of the enum.
+    pub const ALL: [Source; 20] = [
+        Source::Affine,
+        Source::AffineQuantized,
+        Source::Binary,
+        Source::Cast,
+        Source::Conv,
+        Source::Fill,
+        Source::Gemm,
+        Source::Gemv,
+        Source::Indexing,
+        Source::MlxSort,
+        Source::Quantized,
+        Source::Random,
+        Source::Reduce,
+        Source::Sort,
+        Source::Ternary,
+        Source::Unary,
+        Source::Sdpa,
+        Source::SdpaRagged,
+        Source::QkNormRope,
+        Source::QkRopeSdpaRagged,
+    ];
+
+    /// The name of the variant, as it is written in manifests of pipelines.
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Affine => "Affine",
+            Source::AffineQuantized => "AffineQuantized",
+            Source::Binary => "Binary",
+            Source::Cast => "Cast",
+            Source::Conv => "Conv",
+            Source::Fill => "Fill",
+            Source::Gemm => "Gemm",
+            Source::Gemv => "Gemv",
+            Source::Indexing => "Indexing",
+            Source::MlxSort => "MlxSort",
+            Source::Quantized => "Quantized",
+            Source::Random => "Random",
+            Source::Reduce => "Reduce",
+            Source::Sort => "Sort",
+            Source::Ternary => "Ternary",
+            Source::Unary => "Unary",
+            Source::Sdpa => "Sdpa",
+            Source::SdpaRagged => "SdpaRagged",
+            Source::QkNormRope => "QkNormRope",
+            Source::QkRopeSdpaRagged => "QkRopeSdpaRagged",
+        }
+    }
+
+    /// The source with this [`name`](Self::name).
+    pub fn from_name(name: &str) -> Option<Source> {
+        Source::ALL.into_iter().find(|s| s.name() == name)
+    }
+
+    /// The name of the `.metal` file that holds the source, without the extension. The libraries
+    /// that are compiled ahead of time are identified by it.
+    pub const fn file_stem(self) -> &'static str {
+        match self {
+            Source::Affine => "affine",
+            Source::AffineQuantized => "affine_quantized",
+            Source::Binary => "binary",
+            Source::Cast => "cast",
+            Source::Conv => "conv",
+            Source::Fill => "fill",
+            Source::Gemm => "mlx_gemm",
+            Source::Gemv => "gemv",
+            Source::Indexing => "indexing",
+            Source::MlxSort => "mlx_sort",
+            Source::Quantized => "quantized",
+            Source::Random => "random",
+            Source::Reduce => "reduce",
+            Source::Sort => "sort",
+            Source::Ternary => "ternary",
+            Source::Unary => "unary",
+            Source::Sdpa => "scaled_dot_product_attention",
+            Source::SdpaRagged => "sdpa_ragged",
+            Source::QkNormRope => "qk_norm_rope",
+            Source::QkRopeSdpaRagged => "qk_rope_sdpa_ragged",
+        }
+    }
+}

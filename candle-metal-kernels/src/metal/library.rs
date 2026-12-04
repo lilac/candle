@@ -16,6 +16,15 @@ impl Library {
         Library { raw }
     }
 
+    /// The names of the functions in the library.
+    pub fn function_names(&self) -> Vec<String> {
+        self.raw
+            .functionNames()
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
+    }
+
     pub fn get_function(
         &self,
         name: &str,
@@ -113,6 +122,11 @@ pub struct ConstantValues(Vec<(usize, Value)>);
 impl ConstantValues {
     pub fn new(values: Vec<(usize, Value)>) -> Self {
         Self(values)
+    }
+
+    /// The `(function constant index, value)` pairs.
+    pub fn values(&self) -> &[(usize, Value)] {
+        &self.0
     }
 
     fn function_constant_values(&self) -> FunctionConstantValues {
