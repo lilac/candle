@@ -202,6 +202,14 @@ fn fusion_operands<'a>(fusion: &Fusion<'a>) -> Vec<&'a Tensor> {
     .collect()
 }
 
+/// The Metal device of the activations (checked by the caller to be a Metal tensor).
+fn x_device(x: &Tensor) -> &candle_metal_kernels::metal::Device {
+    match x.device() {
+        candle::Device::Metal(device) => device.metal_device(),
+        _ => unreachable!("fused_supported checks that the activations are on Metal first"),
+    }
+}
+
 /// Whether one kernel runs `x @ W^T` with `fusion` for `m` rows: the sizes and the dtype are
 /// covered, the operands are on the device and there are at most two operand tensors (the kernel op
 /// takes the activations and two more tensors).
@@ -217,6 +225,7 @@ pub(super) fn fused_supported(
     x.device().is_metal()
         && fusion_operands(fusion).len() <= 2
         && candle_metal_kernels::affine_fused_matmul_supported(
+            x_device(x),
             spec,
             (m, q.n, q.k),
             &kernel_fusion(fusion),

@@ -45,7 +45,8 @@
 //!   call (the SIMD and portable kernels differ in the last bits). The Metal kernels are chosen by
 //!   the number of rows of the call, the shape and the GPU, and add up in different orders: there
 //!   the last bits of a row can depend on the number of rows (and columns) of the call, within the
-//!   bound above. The results are not those of MLX bit for bit, and not always within the same
+//!   bound above (plus `2 * u_w * B` for the products that run on the neural accelerators, see
+//!   below). The results are not those of MLX bit for bit, and not always within the same
 //!   distance of MLX's, see below.
 //!
 //! # Comparing with MLX
@@ -124,6 +125,15 @@
 //! (`gather_dequantize`, `matmul_t_rows`) are checked on the host by default, see
 //! [Row numbers](#row-numbers) for the cost of that when they live on the GPU and for the calls
 //! that skip it.
+//!
+//! On the GPUs with neural accelerators (Apple generation 17, M5, with macOS 26.2 or later) the products
+//! of 4 to 48 rows of F16 or BF16 activations with matrices of 2 to 6 or 8 bits whose `k` is a multiple of
+//! 128 run on Metal 4 tensor operations (`candle_metal_kernels::affine_quantized_nax`): the weights are
+//! decoded to the activation dtype (one rounding, like `mx.dequantize` of that dtype) and the products
+//! are accumulated in f32 by the accelerators, so those results have the weight rounding term
+//! `2 * u_w * B` in the bound of [`AffineQTensor::matmul_t`] (as the matrix kernels of MLX). The
+//! environment variable `CANDLE_METAL_DISABLE_NAX=1` selects the other kernels, which do not round the
+//! weights (and the accelerator kernels also give way to them where the system cannot build them).
 //!
 //! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements

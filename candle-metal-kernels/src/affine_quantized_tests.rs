@@ -454,7 +454,7 @@ fn check_product(
         ),
         (Some(plan), ids) => dispatch_matmul(
             device,
-            encoder,
+            &encoder,
             kernels,
             spec,
             plan,
@@ -504,9 +504,20 @@ fn check_product(
         }
     }
     let depth = (spec.group_size / 8 + q.k / spec.group_size + 8) as f64;
+    // The NAX kernels round the dequantized weights to the activation dtype first (twice the unit
+    // roundoff of the dtype per value, as the matrix kernels of MLX).
+    let rounds_weights = matches!(forced, Some(Plan::Nax { .. }))
+        || (forced.is_none()
+            && selection.is_none()
+            && affine_matmul_t_kernel_name(device, spec, mnk).starts_with("affine_qmv_nax"));
+    let weight_rounding = if rounds_weights {
+        2.0 * unit_roundoff(spec.dtype)
+    } else {
+        0.0
+    };
     let mut worst = 0f64;
     for i in 0..got.len() {
-        let acc_err = depth * 2f64.powi(-24) * budget[i];
+        let acc_err = (depth * 2f64.powi(-24) + weight_rounding) * budget[i];
         let allowed =
             acc_err + unit_roundoff(spec.dtype) * (want[i].abs() + acc_err) + 2f64.powi(-24); // smallest f16 subnormal floor
         let err = (got[i] - want[i]).abs();
@@ -1045,6 +1056,7 @@ fn reference_fused(
     p: &FusedProblem,
     m: usize,
     fusion: &AffineFusion,
+    weight_rounding: f64,
 ) -> (Vec<f64>, Vec<f64>) {
     let k = q.k;
     let gated = fusion.act == AffineAct::GatedSilu;
@@ -1073,7 +1085,7 @@ fn reference_fused(
                 y += xv * w;
                 budget += xv.abs() * wabs;
             }
-            (y, depth * 2f64.powi(-24) * budget)
+            (y, (depth * 2f64.powi(-24) + weight_rounding) * budget)
         };
         for c in 0..n_out {
             let (mut v, mut e) = dot(c);
@@ -1147,7 +1159,7 @@ fn check_fused(
         }),
     };
     assert!(
-        affine_fused_matmul_supported(spec, (m, q.n, q.k), fusion),
+        affine_fused_matmul_supported(device, spec, (m, q.n, q.k), fusion),
         "{spec:?} m={m} n={} k={} {fusion:?} is not supported",
         q.n,
         q.k
@@ -1167,7 +1179,15 @@ fn check_fused(
         )
     });
     let got = to_f64(spec.dtype, &outb, m * n_out);
-    let (want, acc_err) = reference_fused(q, &p, m, fusion);
+    // The NAX kernels round the dequantized weights to the activation dtype first.
+    let weight_rounding = if affine_fused_matmul_kernel_name(device, spec, (m, q.n, q.k), fusion)
+        .starts_with("affine_qmv_nax")
+    {
+        2.0 * unit_roundoff(spec.dtype)
+    } else {
+        0.0
+    };
+    let (want, acc_err) = reference_fused(q, &p, m, fusion, weight_rounding);
     let u = unit_roundoff(spec.dtype);
     let mut worst = 0f64;
     for i in 0..got.len() {
@@ -1271,13 +1291,14 @@ fn fused_work_matches_the_reference() {
             let q = HostQ::random(&mut rng, spec, n, k);
             for m in [1usize, 2, 4, 5, 8, 9, 16, 17, 24, 33, 48] {
                 for fusion in fusions() {
-                    if affine_fused_matmul_supported(spec, (m, n, k), &fusion) {
+                    if affine_fused_matmul_supported(&device, spec, (m, n, k), &fusion) {
                         worst = worst.max(check_fused(
                             &mut rng, &device, &kernels, &q, m, &fusion, false,
                         ));
                         cases += 1;
                     } else {
-                        // Only the gated activation has a limit on the row count.
+                        // Only the gated activation of the simdgroup-matrix kernel has a limit on the
+                        // row count (the NAX kernels, for the shapes they cover, take 48).
                         assert!(
                             fusion.act == AffineAct::GatedSilu && m > 24,
                             "{spec:?} m={m} {fusion:?} should be supported"
@@ -1322,6 +1343,7 @@ fn fused_residual_in_place() {
 /// Products that the fused kernel does not take are refused instead of computed wrongly.
 #[test]
 fn fused_work_is_refused_where_there_is_no_kernel() {
+    let device = device();
     let spec = AffineQuantSpec {
         bits: 4,
         group_size: 64,
@@ -1337,28 +1359,114 @@ fn fused_work_is_refused_where_there_is_no_kernel() {
         ..AffineFusion::default()
     };
     // k not a multiple of 128, columns not a multiple of 8, too many rows, 1 bit.
-    assert!(!affine_fused_matmul_supported(spec, (8, 64, 192), &norm));
-    assert!(!affine_fused_matmul_supported(spec, (8, 60, 256), &norm));
-    assert!(!affine_fused_matmul_supported(spec, (49, 64, 256), &norm));
-    assert!(!affine_fused_matmul_supported(spec, (0, 64, 256), &norm));
     assert!(!affine_fused_matmul_supported(
+        &device,
+        spec,
+        (8, 64, 192),
+        &norm
+    ));
+    assert!(!affine_fused_matmul_supported(
+        &device,
+        spec,
+        (8, 60, 256),
+        &norm
+    ));
+    assert!(!affine_fused_matmul_supported(
+        &device,
+        spec,
+        (49, 64, 256),
+        &norm
+    ));
+    assert!(!affine_fused_matmul_supported(
+        &device,
+        spec,
+        (0, 64, 256),
+        &norm
+    ));
+    assert!(!affine_fused_matmul_supported(
+        &device,
         AffineQuantSpec { bits: 1, ..spec },
         (8, 64, 256),
         &norm
     ));
     // The gated activation: n / 2 columns, up to 24 rows.
-    assert!(affine_fused_matmul_supported(spec, (24, 128, 256), &gated));
-    assert!(!affine_fused_matmul_supported(spec, (25, 128, 256), &gated));
-    assert!(!affine_fused_matmul_supported(spec, (8, 100, 256), &gated));
-    assert!(!affine_fused_matmul_supported(spec, (8, 120, 256), &gated));
+    assert!(affine_fused_matmul_supported(
+        &device,
+        spec,
+        (24, 128, 256),
+        &gated
+    ));
+    // (the NAX kernels take up to 48 rows)
+    assert_eq!(
+        affine_fused_matmul_supported(&device, spec, (25, 128, 256), &gated),
+        nax_supported(&device)
+    );
+    assert!(!affine_fused_matmul_supported(
+        &device,
+        spec,
+        (8, 100, 256),
+        &gated
+    ));
+    assert!(!affine_fused_matmul_supported(
+        &device,
+        spec,
+        (8, 120, 256),
+        &gated
+    ));
     // No bias with the gated activation.
     let gated_bias = AffineFusion {
         bias: true,
         ..gated
     };
     assert!(!affine_fused_matmul_supported(
+        &device,
         spec,
         (8, 128, 256),
         &gated_bias
     ));
+}
+
+/// Every configuration of the NAX matrix-vector kernel (when the GPU has the accelerators) for every format
+/// and the two activation dtypes, with row counts around the tiles of 16 rows.
+#[test]
+fn matmul_nax_kernels() {
+    let device = device();
+    if !nax_supported(&device) {
+        eprintln!("[affine nax] skipped: no neural accelerators here");
+        return;
+    }
+    let kernels = Kernels::new();
+    let mut rng = Rng(21);
+    let mut worst = 0f64;
+    for bits in [2usize, 3, 4, 5, 6, 8] {
+        for group_size in [32usize, 64, 128] {
+            for dtype in [DType::F16, DType::BF16] {
+                for scale_dtype in [dtype, DType::F32] {
+                    let spec = AffineQuantSpec {
+                        bits,
+                        group_size,
+                        dtype,
+                        scale_dtype,
+                    };
+                    for (wk, bn) in [(4usize, 32usize), (8, 32), (4, 16), (8, 16)] {
+                        let (n, k) = (128, 256);
+                        let q = HostQ::random(&mut rng, spec, n, k);
+                        for m in [1usize, 4, 5, 16, 17, 33, 48] {
+                            worst = worst.max(check_product(
+                                &mut rng,
+                                &device,
+                                &kernels,
+                                &q,
+                                m,
+                                None,
+                                Some(Plan::Nax { wk, bn }),
+                                false,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("[affine nax] worst error / allowed: {worst:.3}");
 }

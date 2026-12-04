@@ -542,8 +542,17 @@ fn load_q(
 }
 
 /// Weight rounding error to allow for on devices that go through dense weights (the generic path
-/// of devices without a kernel, CPU and Metal kernels do not round the weights).
+/// of devices without a kernel) and on the Metal GPUs with neural accelerators, whose kernels round
+/// the dequantized weights to the activation dtype (F16 and BF16) for some sizes. The other kernels
+/// of Metal and the CPU kernels do not round the weights: run this suite with
+/// `CANDLE_METAL_DISABLE_NAX=1` to check them against the strict bound on such a GPU.
 fn weight_rounding(device: &Device, dtype: DType) -> Option<DType> {
+    #[cfg(feature = "metal")]
+    if let Device::Metal(d) = device {
+        return (matches!(dtype, DType::F16 | DType::BF16)
+            && candle_metal_kernels::nax_supported(d.metal_device()))
+        .then_some(dtype);
+    }
     (!device.is_cpu() && !device.is_metal()).then_some(dtype)
 }
 
@@ -2174,10 +2183,15 @@ fn production_shapes_agree_with_the_cpu(device: &Device) -> Result<()> {
                 let got = to_f64(&got)?;
                 let want = to_f64(&want)?;
                 let rms = (want.iter().map(|v| v * v).sum::<f64>() / want.len() as f64).sqrt();
+                // Kernels that round the dequantized weights (the NAX kernels) are further from the CPU.
+                let rounding =
+                    weight_rounding(device, dtype).map_or(0.0, |d| 8.0 * unit_roundoff(d)) * rms;
                 for mi in 0..m {
                     for (j, &r) in sample.iter().enumerate() {
                         let (a, b) = (got[mi * n + r as usize], want[mi * sample.len() + j]);
-                        let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs()) + 1e-4 * rms;
+                        let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs())
+                            + 1e-4 * rms
+                            + rounding;
                         assert!(
                             (a - b).abs() <= tol,
                             "{bits}b {n}x{k} {dtype:?} m={m} row {r}: device {a} cpu {b}"
@@ -2193,8 +2207,9 @@ fn production_shapes_agree_with_the_cpu(device: &Device) -> Result<()> {
                     for mi in 0..m {
                         for (j, &r) in sample.iter().enumerate() {
                             let (a, b) = (got[mi * n + r as usize], by_rows[mi * sample.len() + j]);
-                            let tol =
-                                2.0 * unit_roundoff(dtype) * a.abs().max(b.abs()) + 1e-4 * rms;
+                            let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs())
+                                + 1e-4 * rms
+                                + rounding;
                             assert!(
                                 (a - b).abs() <= tol,
                                 "{bits}b {n}x{k} {dtype:?} rows m={m} row {r}: full {a} rows {b}"
@@ -2858,8 +2873,12 @@ fn fused_matches_the_reference(device: &Device) -> Result<()> {
                     let u = unit_roundoff(dtype);
                     let depth = (group / 8 + k / group + 8) as f64;
                     // Separate operations round the normalized activations to the dtype of x first.
-                    let acc_of =
-                        |b: f64| (depth * 2f64.powi(-24) + if case.norm { u } else { 0.0 }) * b;
+                    let weight_round =
+                        weight_rounding(device, dtype).map_or(0.0, |d| 2.0 * unit_roundoff(d));
+                    let acc_of = |b: f64| {
+                        (depth * 2f64.powi(-24) + if case.norm { u } else { 0.0 } + weight_round)
+                            * b
+                    };
                     for mi in 0..m {
                         for c in 0..n_out {
                             let mut mag = 0f64;

@@ -54,7 +54,8 @@ use crate::{
 };
 use objc2_metal::MTLSize;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// The format of a quantized matrix and the data types it is used with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -256,6 +257,9 @@ pub(crate) enum Plan {
     Mma { wk: usize, bn: usize, tm: usize },
     /// 32 x 32 tiles, split along K when there are too few of them.
     Qmm,
+    /// The neural accelerators of the generation 17 GPUs (`affine_qmv_nax_*`): tiles of 16 rows of the
+    /// activations, `bn` output columns and `wk` simdgroups splitting K per threadgroup.
+    Nax { wk: usize, bn: usize },
 }
 
 /// Number of activation rows up to which the simdgroup-matrix vector kernel can beat the tile
@@ -312,6 +316,87 @@ fn mma_beats_the_others(spec: AffineQuantSpec, m: usize, n: usize, k: usize) -> 
     }
 }
 
+/// Set when a kernel of `affine_quantized_nax.metal` failed to build (an older system or
+/// compiler): the other kernels run from then on.
+static NAX_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// What [`set_nax_override`] says: 0 follows the environment, 1 forces the accelerators on (where there are some),
+/// 2 forces them off.
+static NAX_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the neural-accelerator kernels (`affine_quantized_nax.metal`) can run on this GPU:
+/// generation 17 (M5) or later and a system with Metal 4 (macOS 26.2), unless the environment variable
+/// `CANDLE_METAL_DISABLE_NAX` says otherwise (or [`set_nax_override`] does) or the kernels failed to build earlier
+/// in the process.
+pub fn nax_supported(device: &Device) -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    nax_not_disabled(NAX_OVERRIDE.load(Ordering::Relaxed), || {
+        *DISABLED.get_or_init(|| crate::utils::get_env_bool("CANDLE_METAL_DISABLE_NAX", false))
+    }) && !NAX_FAILED.load(Ordering::Relaxed)
+        && gpu_generation(device).0 >= 17
+        && objc2::available!(macos = 26.2)
+}
+
+/// Whether the accelerators are allowed: the override (1 on, 2 off), else the environment.
+fn nax_not_disabled(override_state: u8, env_disabled: impl FnOnce() -> bool) -> bool {
+    match override_state {
+        1 => true,
+        2 => false,
+        _ => !env_disabled(),
+    }
+}
+
+/// Overrides `CANDLE_METAL_DISABLE_NAX` for the whole process from now on: `Some(false)` turns the
+/// neural-accelerator kernels off, `Some(true)` turns them on (they still need a GPU and a system that have them),
+/// `None` goes back to the environment. For benchmarks and tests that compare the kernels in one process, one
+/// product after the other; the products that are being encoded on other threads at the time may use either.
+pub fn set_nax_override(enabled: Option<bool>) {
+    NAX_OVERRIDE.store(
+        match enabled {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Rows of the activations from which, and up to which, the NAX matrix-vector kernel is the choice
+/// where it applies (measured on an M5 Max against the kernels of the other generations: even with 4
+/// rows it is ahead, and it stays ahead of the tile kernel up to a few tiles of 16 rows).
+const NAX_MIN_ROWS: usize = 4;
+const NAX_MAX_ROWS: usize = 48;
+
+/// The NAX plan for this product format and shape, if the kernels cover it (see [`nax_config`]).
+fn nax_plan(spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> Option<Plan> {
+    let ok = matches!(spec.dtype, DType::F16 | DType::BF16)
+        && matches!(spec.bits, 2..=6 | 8)
+        && k.is_multiple_of(128)
+        && m >= 1;
+    if !ok {
+        return None;
+    }
+    let (wk, bn) = nax_config(m, n);
+    if n.is_multiple_of(bn) {
+        Some(Plan::Nax { wk, bn })
+    } else if n.is_multiple_of(16) {
+        Some(Plan::Nax { wk, bn: 16 })
+    } else {
+        None
+    }
+}
+
+/// `(simdgroups splitting K, columns per threadgroup)` of the NAX matrix-vector kernel for `m` rows of a matrix of
+/// `n` rows. Measured on an M5 Max with 4-bit matrices of 1024 to 6144 rows and K from 1024 to 3072: every
+/// simdgroup should have a block or two of K (8 simdgroups for narrow matrices, 4 for wide ones), and 16
+/// columns per threadgroup (twice the threadgroups, which a narrow matrix needs to fill the GPU) are 10 % faster
+/// than 32 for up to 16 rows, except for matrices of 6144 rows and more, where there is no difference.
+fn nax_config(m: usize, n: usize) -> (usize, usize) {
+    let wk = if n >= 4096 { 4 } else { 8 };
+    let bn = if m <= 16 && n < 6144 { 16 } else { 32 };
+    (wk, bn)
+}
+
 /// Chooses the kernel for a product.
 ///
 /// On GPUs of generation 15 and later the table comes from measurements on an M5 Max (see the
@@ -328,6 +413,11 @@ pub(crate) fn plan(
     spec: AffineQuantSpec,
     (m, n, k): (usize, usize, usize),
 ) -> Plan {
+    if (NAX_MIN_ROWS..=NAX_MAX_ROWS).contains(&m) && nax_supported(device) {
+        if let Some(plan) = nax_plan(spec, (m, n, k)) {
+            return plan;
+        }
+    }
     plan_for(gpu_generation(device), spec, (m, n, k))
 }
 
@@ -497,12 +587,35 @@ pub struct AffineFusionArgs<'a> {
 /// multiple of 8 (with the gated activation `n` is a multiple of 16, there are up to 24 rows and no
 /// bias).
 fn fused_plan(
+    device: &Device,
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+    fusion: &AffineFusion,
+) -> Option<Plan> {
+    fused_plan_with(nax_supported(device), spec, (m, n, k), fusion)
+}
+
+/// [`fused_plan`] without or with the NAX kernels (which take the fusions from 4 rows, 48 at most, and are
+/// the better choice where they exist).
+fn fused_plan_with(
+    nax: bool,
     spec: AffineQuantSpec,
     (m, n, k): (usize, usize, usize),
     fusion: &AffineFusion,
 ) -> Option<Plan> {
     let gated = fusion.act == AffineAct::GatedSilu;
     let n_out = fusion.out_columns(n);
+    if nax && (NAX_MIN_ROWS..=NAX_MAX_ROWS).contains(&m) && !(gated && fusion.bias) {
+        if let Some(Plan::Nax { wk, bn }) = nax_plan(spec, (m, n, k)) {
+            // Gated: 16 columns of the result (16 gate and 16 up rows) per threadgroup.
+            if (gated && n.is_multiple_of(32)) || (!gated && n_out.is_multiple_of(bn)) {
+                return Some(Plan::Nax {
+                    wk,
+                    bn: if gated { 32 } else { bn },
+                });
+            }
+        }
+    }
     let ok = spec.bits >= 2
         && k.is_multiple_of(128)
         && (1..=MMA_MAX_ROWS).contains(&m)
@@ -525,11 +638,25 @@ fn fused_plan(
 
 /// Whether [`call_affine_matmul_t_fused`] has a kernel for this product and fusion.
 pub fn affine_fused_matmul_supported(
+    device: &Device,
     spec: AffineQuantSpec,
     (m, n, k): (usize, usize, usize),
     fusion: &AffineFusion,
 ) -> bool {
-    fused_plan(spec, (m, n, k), fusion).is_some()
+    fused_plan(device, spec, (m, n, k), fusion).is_some()
+}
+
+/// Name of the kernel that [`call_affine_matmul_t_fused`] runs for this product and fusion (`"none"` if
+/// there is none), for benchmarks and diagnostics.
+pub fn affine_fused_matmul_kernel_name(
+    device: &Device,
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+    fusion: &AffineFusion,
+) -> &'static str {
+    fused_plan(device, spec, (m, n, k), fusion)
+        .and_then(|plan| kernel_name(plan, spec, (n, k), false).ok())
+        .unwrap_or("none")
 }
 
 /// `out = x . W^T` with the work of `fusion` around it (see [`AffineFusion`]). `out` has `m *
@@ -548,7 +675,7 @@ pub fn call_affine_matmul_t_fused(
     fusion: &AffineFusion,
     args: &AffineFusionArgs,
 ) -> Result<(), MetalKernelError> {
-    let Some(plan) = fused_plan(spec, (m, n, k), fusion) else {
+    let Some(plan) = fused_plan(device, spec, (m, n, k), fusion) else {
         return Err(MetalKernelError::InvalidInput(format!(
             "affine matmul: no fused kernel for {fusion:?} with {m} rows of a matrix of {n} x {k} values at {} bits",
             spec.bits
@@ -566,12 +693,13 @@ pub fn call_affine_matmul_t_fused(
     if fusion.residual && args.residual.is_none() {
         return Err(missing("a residual"));
     }
-    dispatch_matmul(
+    dispatch_with_fallback(
         device,
-        ep,
+        &ep,
         kernels,
         spec,
         plan,
+        || fused_plan_with(false, spec, (m, n, k), fusion),
         (m, n, k),
         x,
         (w, scales, biases),
@@ -580,6 +708,48 @@ pub fn call_affine_matmul_t_fused(
         out,
         None,
     )
+}
+
+/// [`dispatch_matmul`] with the kernels of `plan`; if they are the NAX kernels and their source does not
+/// build here (an older system or compiler), the failure is remembered, so that later products plan
+/// without them, and this one runs with the plan of `fallback`.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_with_fallback(
+    device: &Device,
+    ep: &impl EncoderProvider,
+    kernels: &Kernels,
+    spec: AffineQuantSpec,
+    plan: Plan,
+    fallback: impl FnOnce() -> Option<Plan>,
+    mnk: (usize, usize, usize),
+    x: BufferOffset,
+    weights: (BufferOffset, BufferOffset, BufferOffset),
+    rows: Option<Rows>,
+    fusion: Option<(&AffineFusion, &AffineFusionArgs)>,
+    out: BufferOffset,
+    workspace: Option<&Buffer>,
+) -> Result<(), MetalKernelError> {
+    let result = dispatch_matmul(
+        device, ep, kernels, spec, plan, mnk, x, weights, rows, fusion, out, workspace,
+    );
+    match result {
+        Err(
+            MetalKernelError::LoadLibraryError(_)
+            | MetalKernelError::FailedToCreatePipeline(_)
+            | MetalKernelError::LoadFunctionError(_),
+        ) if matches!(plan, Plan::Nax { .. }) => {
+            NAX_FAILED.store(true, Ordering::Relaxed);
+            let Some(plan) = fallback() else {
+                return Err(MetalKernelError::InvalidInput(format!(
+                    "affine matmul: the NAX kernels do not build here and there is no other kernel for {mnk:?}"
+                )));
+            };
+            dispatch_matmul(
+                device, ep, kernels, spec, plan, mnk, x, weights, rows, fusion, out, workspace,
+            )
+        }
+        other => other,
+    }
 }
 
 /// Dequantizes a whole matrix of `n_elements` values (`n * k`, a multiple of 32) into `out`
@@ -721,6 +891,7 @@ fn kernel_name(
             }
         },
         Plan::Mma { wk, bn, tm } => mma_kernel_name(wk, bn, tm)?,
+        Plan::Nax { wk, bn } => nax_kernel_name(wk, bn)?,
         Plan::Qmm => match (n % 32 == 0, split) {
             (true, false) => "affine_qmm_t_aligned",
             (false, false) => "affine_qmm_t_unaligned",
@@ -741,6 +912,22 @@ pub fn affine_matmul_t_kernel_name(
     let plan = plan(device, spec, (m, n, k));
     let split = affine_matmul_t_workspace_bytes(device, spec, (m, n, k)) > 0;
     kernel_name(plan, spec, (n, k), split).unwrap_or("none")
+}
+
+/// Name of the instantiation of the NAX matrix-vector kernel with `wk` simdgroups per threadgroup and `bn`
+/// columns per threadgroup.
+fn nax_kernel_name(wk: usize, bn: usize) -> Result<&'static str, MetalKernelError> {
+    Ok(match (wk, bn) {
+        (4, 32) => "affine_qmv_nax_wk4_bn32",
+        (8, 32) => "affine_qmv_nax_wk8_bn32",
+        (4, 16) => "affine_qmv_nax_wk4_bn16",
+        (8, 16) => "affine_qmv_nax_wk8_bn16",
+        _ => {
+            return Err(MetalKernelError::InvalidInput(format!(
+                "affine matmul: no NAX kernel for wk={wk}, bn={bn}"
+            )))
+        }
+    })
 }
 
 /// Name of the instantiation of the simdgroup-matrix kernel with `wk` simdgroups per threadgroup,
@@ -783,13 +970,14 @@ pub fn call_affine_matmul_t(
     out: BufferOffset,
     workspace: Option<&Buffer>,
 ) -> Result<(), MetalKernelError> {
-    let plan = plan(device, spec, (m, n, k));
-    dispatch_matmul(
+    let chosen = plan(device, spec, (m, n, k));
+    dispatch_with_fallback(
         device,
-        ep,
+        &ep,
         kernels,
         spec,
-        plan,
+        chosen,
+        || Some(plan_for(gpu_generation(device), spec, (m, n, k))),
         (m, n, k),
         x,
         (w, scales, biases),
@@ -824,7 +1012,8 @@ pub fn call_affine_matmul_t_rows(
             "affine matmul: a matrix of {n_src} rows cannot be selected from"
         )));
     }
-    let plan = match plan(device, spec, (m, n, k)) {
+    // (The NAX kernels do not select rows.)
+    let plan = match plan_for(gpu_generation(device), spec, (m, n, k)) {
         // MLX's vector kernel reads consecutive rows. The one that does not care about the
         // alignment of k selects them as easily.
         Plan::Qmv => Plan::Qmv1 { rows_per_group: 2 },
@@ -832,7 +1021,7 @@ pub fn call_affine_matmul_t_rows(
     };
     dispatch_matmul(
         device,
-        ep,
+        &ep,
         kernels,
         spec,
         plan,
@@ -848,6 +1037,7 @@ pub fn call_affine_matmul_t_rows(
 
 /// A selection of rows of the matrix a product uses: `ids` holds a `u32` row number per output
 /// column, `n_src` is the number of rows of the matrix.
+#[derive(Clone, Copy)]
 pub(crate) struct Rows<'a> {
     pub(crate) ids: BufferOffset<'a>,
     pub(crate) n_src: usize,
@@ -858,7 +1048,7 @@ pub(crate) struct Rows<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_matmul(
     device: &Device,
-    ep: impl EncoderProvider,
+    ep: &impl EncoderProvider,
     kernels: &Kernels,
     spec: AffineQuantSpec,
     plan: Plan,
@@ -942,7 +1132,9 @@ pub(crate) fn dispatch_matmul(
             set_param(encoder, 15, residual);
         }
     };
-    if !fusion_kind.is_none() && !matches!(plan, Plan::Mma { .. }) {
+    if (!fusion_kind.is_none() && !matches!(plan, Plan::Mma { .. } | Plan::Nax { .. }))
+        || (rows.is_some() && matches!(plan, Plan::Nax { .. }))
+    {
         return Err(MetalKernelError::InvalidInput(format!(
             "affine matmul: {plan:?} cannot fuse {fusion_kind:?}"
         )));
@@ -1106,6 +1298,59 @@ pub(crate) fn dispatch_matmul(
                 },
             );
         }
+        Plan::Nax { wk, bn } => {
+            let name = kernel_name(plan, spec, (n, k), false)?;
+            let pipeline = kernels.load_pipeline_with_defines(
+                device,
+                Source::AffineQuantizedNax,
+                Some(defines),
+                name,
+                Some(ConstantValues::new(vec![
+                    (1, Value::Bool(fusion_kind.norm)),
+                    (2, Value::U16(fusion_kind.act.constant())),
+                    (3, Value::Bool(fusion_kind.bias)),
+                    (4, Value::Bool(fusion_kind.residual)),
+                ])),
+            )?;
+            encoder.set_compute_pipeline_state(&pipeline);
+            debug_group!(
+                encoder,
+                "{name} {plan:?} {}b g{} m={m} n={n} k={k}",
+                spec.bits,
+                spec.group_size
+            );
+            set_params!(
+                encoder,
+                (
+                    &w,
+                    &scales,
+                    &biases,
+                    &x,
+                    Output::from_buffer_offset(&out),
+                    ki,
+                    ni,
+                    mi
+                )
+            );
+            set_fusion(encoder);
+            let columns = if fusion_kind.act == AffineAct::GatedSilu {
+                n / 2 / 16
+            } else {
+                n / bn
+            };
+            encoder.dispatch_thread_groups(
+                MTLSize {
+                    width: columns,
+                    height: ceil_div(m, 16),
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32,
+                    height: wk,
+                    depth: 1,
+                },
+            );
+        }
         Plan::Qmm => {
             // Tile kernel: 32 x 32 output tiles.
             let tiles = MTLSize {
@@ -1199,6 +1444,14 @@ pub(crate) fn dispatch_matmul(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_override_beats_the_environment() {
+        assert!(nax_not_disabled(1, || true));
+        assert!(!nax_not_disabled(2, || false));
+        assert!(nax_not_disabled(0, || false));
+        assert!(!nax_not_disabled(0, || true));
+    }
 
     fn spec(bits: usize) -> AffineQuantSpec {
         AffineQuantSpec {

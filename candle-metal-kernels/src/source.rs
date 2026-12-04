@@ -1,5 +1,6 @@
 pub const AFFINE: &str = include_str!("metal_src/affine.metal");
 pub const AFFINE_QUANTIZED: &str = include_str!("metal_src/affine_quantized.metal");
+pub const AFFINE_QUANTIZED_NAX: &str = include_str!("metal_src/affine_quantized_nax.metal");
 pub const BINARY: &str = include_str!("metal_src/binary.metal");
 pub const CAST: &str = include_str!("metal_src/cast.metal");
 pub const CONV: &str = include_str!("metal_src/conv.metal");
@@ -20,6 +21,8 @@ pub const SDPA: &str = include_str!("metal_src/scaled_dot_product_attention.meta
 pub enum Source {
     Affine,
     AffineQuantized,
+    /// Needs Metal 4 and a GPU with neural accelerators (see `affine_quantized_nax.metal`).
+    AffineQuantizedNax,
     Binary,
     Cast,
     Conv,

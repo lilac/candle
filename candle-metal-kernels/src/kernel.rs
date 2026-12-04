@@ -1,11 +1,11 @@
 use crate::source::{
-    AFFINE, AFFINE_QUANTIZED, BINARY, CAST, CONV, FILL, GEMV, INDEXING, MLX_GEMM, MLX_SORT,
-    QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
+    AFFINE, AFFINE_QUANTIZED, AFFINE_QUANTIZED_NAX, BINARY, CAST, CONV, FILL, GEMV, INDEXING,
+    MLX_GEMM, MLX_SORT, QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
 };
 use crate::utils::get_env_bool;
 use crate::{
     ComputePipeline, ConstantValues, Device, Function, Library, MTLCompileOptions,
-    MTLMathFloatingPointFunctions, MTLMathMode, MetalKernelError, Source,
+    MTLLanguageVersion, MTLMathFloatingPointFunctions, MTLMathMode, MetalKernelError, Source,
 };
 use objc2::available;
 use objc2::rc::Retained;
@@ -91,6 +91,7 @@ impl Kernels {
         match source {
             Source::Affine => AFFINE,
             Source::AffineQuantized => AFFINE_QUANTIZED,
+            Source::AffineQuantizedNax => AFFINE_QUANTIZED_NAX,
             Source::Binary => BINARY,
             Source::Cast => CAST,
             Source::Conv => CONV,
@@ -143,6 +144,10 @@ impl Kernels {
             let lib = {
                 let source_content = self.get_library_source(source);
                 let compile_options = get_compile_options();
+                if source == Source::AffineQuantizedNax {
+                    // The tensor operations of the accelerators are part of Metal 4.
+                    compile_options.setLanguageVersion(MTLLanguageVersion::Version4_0);
+                }
                 match defines {
                     None => device.new_library_with_source(source_content, Some(&compile_options)),
                     Some(defines) => device.new_library_with_source(
