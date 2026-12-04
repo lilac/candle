@@ -157,7 +157,7 @@ impl candle::CustomOp3 for QkNormRope {
 
 /// The shapes of a fused q / k norm + rope + cache write, validated: `(batch, seq, n_q, n_kv, d)`.
 #[allow(clippy::too_many_arguments)]
-fn check(
+pub(crate) fn check(
     q: &Tensor,
     k: &Tensor,
     v: &Tensor,

@@ -11,7 +11,10 @@
 //!   rows (stride 0 on the batch), with an additive mask `[rows, 1, 1, kv_len]` that hides the
 //!   keys a row does not see;
 //! - `ragged` / `ragged<N>`: `call_sdpa_ragged` over a plan of key positions per row, with the
-//!   automatic number of simdgroups or `N` of them.
+//!   automatic number of simdgroups or `N` of them;
+//! - `f2f3`: the whole attention of a layer as two dispatches (`call_qk_norm_rope_kv_append`,
+//!   which normalizes and rotates q and k and writes K / V to the cache, then `call_sdpa_ragged`);
+//! - `mega`: the same in one dispatch (`call_qk_rope_sdpa_ragged`).
 //!
 //! ```text
 //! cargo run --release --example sdpa_ragged_benchmarks -- \
@@ -29,9 +32,10 @@
 use anyhow::{bail, Result};
 use candle_metal_kernels::metal::{Buffer, CommandBuffer, Device};
 use candle_metal_kernels::{
-    call_sdpa_ragged_with_simdgroups, call_sdpa_vector, call_sdpa_vector_2pass,
-    sdpa_vector_2pass_blocks, sdpa_vector_2pass_scratch_bytes, Kernels, SdpaDType, SdpaOperand,
-    RESOURCE_OPTIONS,
+    call_qk_norm_rope_kv_append, call_qk_rope_sdpa_ragged, call_sdpa_ragged_with_simdgroups,
+    call_sdpa_vector, call_sdpa_vector_2pass, sdpa_vector_2pass_blocks,
+    sdpa_vector_2pass_scratch_bytes, DType, Kernels, QkRopeCache, QkRopeInput, SdpaDType,
+    SdpaOperand, RESOURCE_OPTIONS,
 };
 use clap::Parser;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
@@ -168,6 +172,50 @@ fn main() -> Result<()> {
                             .collect::<Vec<_>>(),
                     )?;
                     let mask_buf = buffer(&to_bytes(dtype, &mask))?;
+                    // the raw projections, tables, positions and the cache of the fused variants:
+                    // the new tokens go to the slots `kv_len - rows ..`, which the plan lists last
+                    let first_slot = kv_len - rows;
+                    let kv_raw = buffer(&to_bytes(dtype, &rand(&mut rng, rows * 2 * hkv * d)))?;
+                    let weights = buffer(&to_bytes(dtype, &vec![1.0f32; d]))?;
+                    let half_d = d / 2;
+                    let max_pos = 512usize;
+                    let table: Vec<u8> = (0..max_pos * half_d)
+                        .flat_map(|i| ((i as f32) * 1e-3).cos().to_le_bytes())
+                        .collect();
+                    let cos = buffer(&table)?;
+                    let sin = buffer(&table)?;
+                    let pos_buf = buffer(
+                        &(0..rows as i32)
+                            .flat_map(|r| (5 + r).to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    )?;
+                    let offset_buf = buffer(&(first_slot as i32).to_le_bytes())?;
+                    // the own slot of every row is the last extra position of the fused variants
+                    let fused_stride = stride + 1;
+                    let fused_plan: Vec<u32> = (0..rows)
+                        .flat_map(|r| {
+                            let mut row = plan[r * stride..(r + 1) * stride].to_vec();
+                            row[2] += 1;
+                            row.push((first_slot + r) as u32);
+                            row
+                        })
+                        .collect();
+                    let fused_plan_buf = buffer(
+                        &fused_plan
+                            .iter()
+                            .flat_map(|w| w.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    )?;
+                    let k_cache =
+                        buffer(&to_bytes(dtype, &rand(&mut rng, hkv * (kv_len + rows) * d)))?;
+                    let v_cache =
+                        buffer(&to_bytes(dtype, &rand(&mut rng, hkv * (kv_len + rows) * d)))?;
+                    let q_tmp = device.new_buffer(rows * hq * d * esize, RESOURCE_OPTIONS)?;
+                    let kernel_dtype = match dtype {
+                        SdpaDType::F16 => DType::F16,
+                        SdpaDType::BF16 => DType::BF16,
+                        SdpaDType::F32 => DType::F32,
+                    };
                     let gqa = hq / hkv;
                     let blocks = sdpa_vector_2pass_blocks(kv_len, 1, gqa, d);
                     let scratch = match blocks {
@@ -236,6 +284,115 @@ fn main() -> Result<()> {
                                             false,
                                             dtype,
                                         )?,
+                                    }
+                                }
+                                other if other == "f2f3" || other.starts_with("mega") => {
+                                    let cap = kv_len + rows;
+                                    let q_raw = QkRopeInput {
+                                        buffer: qb,
+                                        offset_in_bytes: 0,
+                                        strides: [hq * d, hq * d, d],
+                                    };
+                                    let kv_input = |offset_elems: usize| QkRopeInput {
+                                        buffer: &kv_raw,
+                                        offset_in_bytes: offset_elems * esize,
+                                        strides: [2 * hkv * d, 2 * hkv * d, d],
+                                    };
+                                    let cache = |b| QkRopeCache {
+                                        buffer: b,
+                                        offset_in_bytes: 0,
+                                        strides: [cap * d, d],
+                                    };
+                                    let norm = Some((&weights, 0));
+                                    if variant.starts_with("mega") {
+                                        let nsg = match variant.trim_start_matches("mega") {
+                                            "" => None,
+                                            n => Some(n.parse::<usize>()?),
+                                        };
+                                        call_qk_rope_sdpa_ragged(
+                                            &device,
+                                            &encoder,
+                                            &kernels,
+                                            kernel_dtype,
+                                            rows,
+                                            (hq, hkv, d),
+                                            q_raw,
+                                            kv_input(0),
+                                            kv_input(hkv * d),
+                                            norm,
+                                            norm,
+                                            1e-6,
+                                            ((&cos, 0), (&sin, 0), max_pos),
+                                            (&pos_buf, 0),
+                                            (&offset_buf, 0),
+                                            (
+                                                (&fused_plan_buf, 0),
+                                                fused_stride,
+                                                prefix + extra_n + 1,
+                                                kv_len,
+                                            ),
+                                            cache(&k_cache),
+                                            cache(&v_cache),
+                                            cap,
+                                            ob,
+                                            scale,
+                                            nsg,
+                                        )?;
+                                    } else {
+                                        call_qk_norm_rope_kv_append(
+                                            &device,
+                                            &encoder,
+                                            &kernels,
+                                            kernel_dtype,
+                                            (rows, 1),
+                                            (hq, hkv, d),
+                                            q_raw,
+                                            kv_input(0),
+                                            kv_input(hkv * d),
+                                            norm,
+                                            norm,
+                                            1e-6,
+                                            ((&cos, 0), (&sin, 0), max_pos),
+                                            (&pos_buf, 0),
+                                            (&offset_buf, 0),
+                                            &q_tmp,
+                                            cache(&k_cache),
+                                            cache(&v_cache),
+                                            cap,
+                                        )?;
+                                        let kv_shape = [1, hkv, cap, d];
+                                        let kv_strides = [hkv * cap * d, cap * d, d, 1];
+                                        let k_op = SdpaOperand {
+                                            buffer: &k_cache,
+                                            offset_in_bytes: 0,
+                                            shape: &kv_shape,
+                                            strides: &kv_strides,
+                                        };
+                                        let v_op = SdpaOperand {
+                                            buffer: &v_cache,
+                                            ..k_op
+                                        };
+                                        let q_op = SdpaOperand {
+                                            buffer: &q_tmp,
+                                            offset_in_bytes: 0,
+                                            shape: &[rows, hq, 1, d],
+                                            strides: &[hq * d, d, d, 1],
+                                        };
+                                        call_sdpa_ragged_with_simdgroups(
+                                            &device,
+                                            &encoder,
+                                            &kernels,
+                                            q_op,
+                                            k_op,
+                                            v_op,
+                                            (&fused_plan_buf, 0),
+                                            fused_stride,
+                                            None,
+                                            prefix + extra_n + 1,
+                                            ob,
+                                            scale,
+                                            dtype,
+                                        )?;
                                     }
                                 }
                                 other => {
