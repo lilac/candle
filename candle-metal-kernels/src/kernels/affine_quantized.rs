@@ -416,6 +416,172 @@ pub fn affine_matmul_t_workspace_bytes(
     splitk_plan(spec, (m, n, k)).map_or(0, |(split, _)| split * m * n * 4)
 }
 
+/// The activation that [`AffineFusion`] applies to the result of the product (after the bias).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AffineAct {
+    /// No activation.
+    #[default]
+    None,
+    /// The rows of the matrix are `n / 2` gate rows followed by `n / 2` up rows of a gated
+    /// activation and the result has `n / 2` columns: `silu(gate) * up`.
+    GatedSilu,
+    /// The exact (erf) GELU.
+    GeluErf,
+    /// SiLU.
+    Silu,
+}
+
+impl AffineAct {
+    fn constant(self) -> u16 {
+        match self {
+            AffineAct::None => 0,
+            AffineAct::GatedSilu => 1,
+            AffineAct::GeluErf => 2,
+            AffineAct::Silu => 3,
+        }
+    }
+}
+
+/// Work that the product kernels do around `out = x . W^T`, so that it needs no kernels of its own:
+///
+/// 1. `norm`: the activations are RMS-normalized over `k` first: `x / sqrt(mean(x^2) + eps) *
+///    norm_weight` (the weight has `k` values of the activation type), without writing the
+///    normalized activations anywhere;
+/// 2. `bias`: a vector of `n_out` values (of the activation type) is added to every row;
+/// 3. `act`: the activation;
+/// 4. `residual`: a matrix like the result is added (it may be the same buffer as the result).
+///
+/// The sums are in `f32` and the result is rounded once. See [`AffineFusionArgs`] for the operands and
+/// [`affine_fused_matmul_supported`] for the products that have a kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct AffineFusion {
+    pub norm: bool,
+    pub bias: bool,
+    pub act: AffineAct,
+    pub residual: bool,
+}
+
+impl AffineFusion {
+    /// Whether nothing is fused.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Number of columns of the result of a product with a matrix of `n` rows.
+    pub fn out_columns(&self, n: usize) -> usize {
+        if self.act == AffineAct::GatedSilu {
+            n / 2
+        } else {
+            n
+        }
+    }
+}
+
+/// The operands of an [`AffineFusion`]: what it asks for must be there.
+#[derive(Default)]
+pub struct AffineFusionArgs<'a> {
+    /// `k` values of the activation type, 16-byte aligned (`norm`).
+    pub norm_weight: Option<BufferOffset<'a>>,
+    /// The `eps` of the norm (`norm`).
+    pub norm_eps: f32,
+    /// `n_out` values of the activation type (`bias`).
+    pub bias: Option<BufferOffset<'a>>,
+    /// `m * n_out` values of the activation type, laid out like the result (`residual`).
+    pub residual: Option<BufferOffset<'a>>,
+}
+
+/// The kernel that runs a product with fused work, `None` if there is none (the caller then
+/// composes the product from the plain kernels and operations of its own). The fused work lives in
+/// the simdgroup-matrix kernel ([`Plan::Mma`], which every GPU generation can run): it needs 2 to 8
+/// bits, `k` a multiple of 128, 1 to 48 activation rows and a number of result columns that is a
+/// multiple of 8 (with the gated activation `n` is a multiple of 16, there are up to 24 rows and no
+/// bias).
+fn fused_plan(
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+    fusion: &AffineFusion,
+) -> Option<Plan> {
+    let gated = fusion.act == AffineAct::GatedSilu;
+    let n_out = fusion.out_columns(n);
+    let ok = spec.bits >= 2
+        && k.is_multiple_of(128)
+        && (1..=MMA_MAX_ROWS).contains(&m)
+        && n_out.is_multiple_of(8)
+        && (!gated || (n.is_multiple_of(2) && m <= 24 && !fusion.bias));
+    if !ok {
+        return None;
+    }
+    let tm = ceil_div(m, 8);
+    Some(if gated {
+        Plan::Mma { wk: 8, bn: 16, tm }
+    } else {
+        Plan::Mma {
+            wk: if k >= 3072 && m <= 8 { 16 } else { 8 },
+            bn: 8,
+            tm,
+        }
+    })
+}
+
+/// Whether [`call_affine_matmul_t_fused`] has a kernel for this product and fusion.
+pub fn affine_fused_matmul_supported(
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+    fusion: &AffineFusion,
+) -> bool {
+    fused_plan(spec, (m, n, k), fusion).is_some()
+}
+
+/// `out = x . W^T` with the work of `fusion` around it (see [`AffineFusion`]). `out` has `m *
+/// fusion.out_columns(n)` values; everything else is as for [`call_affine_matmul_t`] (no workspace
+/// is needed). The caller checks [`affine_fused_matmul_supported`] first.
+#[allow(clippy::too_many_arguments)]
+pub fn call_affine_matmul_t_fused(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+    x: BufferOffset,
+    (w, scales, biases): (BufferOffset, BufferOffset, BufferOffset),
+    out: BufferOffset,
+    fusion: &AffineFusion,
+    args: &AffineFusionArgs,
+) -> Result<(), MetalKernelError> {
+    let Some(plan) = fused_plan(spec, (m, n, k), fusion) else {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "affine matmul: no fused kernel for {fusion:?} with {m} rows of a matrix of {n} x {k} values at {} bits",
+            spec.bits
+        )));
+    };
+    let missing = |what: &str| {
+        MetalKernelError::InvalidInput(format!("affine matmul: the fusion asks for {what}"))
+    };
+    if fusion.norm && args.norm_weight.is_none() {
+        return Err(missing("a norm weight"));
+    }
+    if fusion.bias && args.bias.is_none() {
+        return Err(missing("a bias"));
+    }
+    if fusion.residual && args.residual.is_none() {
+        return Err(missing("a residual"));
+    }
+    dispatch_matmul(
+        device,
+        ep,
+        kernels,
+        spec,
+        plan,
+        (m, n, k),
+        x,
+        (w, scales, biases),
+        None,
+        Some((fusion, args)),
+        out,
+        None,
+    )
+}
+
 /// Dequantizes a whole matrix of `n_elements` values (`n * k`, a multiple of 32) into `out`
 /// (`n_elements` values of `spec.dtype`).
 #[allow(clippy::too_many_arguments)]
@@ -591,6 +757,7 @@ fn mma_kernel_name(wk: usize, bn: usize, tm: usize) -> Result<&'static str, Meta
         (16, 8, 1) => "affine_qmv_mma_wk16_tm1",
         (8, 16, 1) => "affine_qmv_mma_wk8_bn16_tm1",
         (8, 16, 2) => "affine_qmv_mma_wk8_bn16_tm2",
+        (8, 16, 3) => "affine_qmv_mma_wk8_bn16_tm3",
         _ => {
             return Err(MetalKernelError::InvalidInput(format!(
                 "affine matmul: no simdgroup-matrix kernel for wk={wk}, bn={bn}, tm={tm}"
@@ -626,6 +793,7 @@ pub fn call_affine_matmul_t(
         (m, n, k),
         x,
         (w, scales, biases),
+        None,
         None,
         out,
         workspace,
@@ -672,6 +840,7 @@ pub fn call_affine_matmul_t_rows(
         x,
         (w, scales, biases),
         Some(Rows { ids: rows, n_src }),
+        None,
         out,
         workspace,
     )
@@ -697,6 +866,7 @@ pub(crate) fn dispatch_matmul(
     x: BufferOffset,
     (w, scales, biases): (BufferOffset, BufferOffset, BufferOffset),
     rows: Option<Rows>,
+    fusion: Option<(&AffineFusion, &AffineFusionArgs)>,
     out: BufferOffset,
     workspace: Option<&Buffer>,
 ) -> Result<(), MetalKernelError> {
@@ -730,12 +900,53 @@ pub(crate) fn dispatch_matmul(
             Some(ConstantValues::new(vec![(0, Value::Bool(rows.is_some()))])),
         )
     };
+    // The simdgroup-matrix kernel also has the function constants 1 to 4 of the fused work.
+    let none = AffineFusion::default();
+    let (fusion_kind, fusion_args) = match fusion {
+        Some((kind, args)) => (kind, Some(args)),
+        None => (&none, None),
+    };
+    let load_mma = |name: &'static str| {
+        kernels.load_pipeline_with_defines(
+            device,
+            Source::AffineQuantized,
+            Some(defines),
+            name,
+            Some(ConstantValues::new(vec![
+                (0, Value::Bool(rows.is_some())),
+                (1, Value::Bool(fusion_kind.norm)),
+                (2, Value::U16(fusion_kind.act.constant())),
+                (3, Value::Bool(fusion_kind.bias)),
+                (4, Value::Bool(fusion_kind.residual)),
+            ])),
+        )
+    };
     let set_rows = |encoder: &ComputeCommandEncoder| {
         if let Some(rows) = &rows {
             set_param(encoder, 10, &rows.ids);
             set_param(encoder, 11, rows.n_src as u32);
         }
     };
+    let set_fusion = |encoder: &ComputeCommandEncoder| {
+        let Some(args) = fusion_args else {
+            return;
+        };
+        if let (true, Some(weight)) = (fusion_kind.norm, &args.norm_weight) {
+            set_param(encoder, 12, weight);
+            set_param(encoder, 13, args.norm_eps);
+        }
+        if let (true, Some(bias)) = (fusion_kind.bias, &args.bias) {
+            set_param(encoder, 14, bias);
+        }
+        if let (true, Some(residual)) = (fusion_kind.residual, &args.residual) {
+            set_param(encoder, 15, residual);
+        }
+    };
+    if !fusion_kind.is_none() && !matches!(plan, Plan::Mma { .. }) {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "affine matmul: {plan:?} cannot fuse {fusion_kind:?}"
+        )));
+    }
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     let (ki, ni, mi) = (k as i32, n as i32, m as i32);
@@ -859,7 +1070,7 @@ pub(crate) fn dispatch_matmul(
         }
         Plan::Mma { wk, bn, .. } => {
             let name = kernel_name(plan, spec, (n, k), false)?;
-            let pipeline = load_selecting(name)?;
+            let pipeline = load_mma(name)?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
                 encoder,
@@ -881,6 +1092,7 @@ pub(crate) fn dispatch_matmul(
                 )
             );
             set_rows(encoder);
+            set_fusion(encoder);
             encoder.dispatch_thread_groups(
                 MTLSize {
                     width: n / bn,

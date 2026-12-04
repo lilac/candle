@@ -465,6 +465,7 @@ fn check_product(
                 ids: bo(ids),
                 n_src: q.n,
             }),
+            None,
             bo(&out),
             workspace.as_ref(),
         ),
@@ -978,4 +979,386 @@ fn kernels_stay_in_bounds() {
             }
         }
     }
+}
+
+/// The operands of a fusion, as host data, and the f64 reference of the whole computation.
+struct FusedProblem {
+    x: Vec<f64>,
+    norm_weight: Vec<f64>,
+    eps: f32,
+    bias: Vec<f64>,
+    residual: Vec<f64>,
+}
+
+impl FusedProblem {
+    fn random(rng: &mut Rng, spec: AffineQuantSpec, m: usize, k: usize, n_out: usize) -> Self {
+        let round = |v: f64| round_to(spec.dtype, v);
+        Self {
+            // A few rows with a large scale, so that the normalization has work to do.
+            x: (0..m * k)
+                .map(|i| round(rng.normal() * if (i / k) % 3 == 1 { 7.0 } else { 0.8 }))
+                .collect(),
+            norm_weight: (0..k).map(|_| round(0.5 + rng.uniform())).collect(),
+            eps: 1e-6,
+            bias: (0..n_out).map(|_| round(rng.normal() * 0.5)).collect(),
+            residual: (0..m * n_out).map(|_| round(rng.normal())).collect(),
+        }
+    }
+}
+
+fn silu(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+/// erf in f64 (series for small arguments, continued fraction otherwise).
+fn erf(x: f64) -> f64 {
+    if x.abs() < 3.0 {
+        let (mut sum, mut term) = (x, x);
+        for n in 1..80 {
+            term *= -x * x / n as f64;
+            sum += term / (2 * n + 1) as f64;
+        }
+        2.0 / std::f64::consts::PI.sqrt() * sum
+    } else {
+        let t = 1.0 / (1.0 + 0.5 * x.abs());
+        // Numerical Recipes erfc, relative error 1.2e-7 (far from the argument where the series works).
+        let y = t
+            * (-x * x - 1.26551223
+                + t * (1.00002368
+                    + t * (0.37409196
+                        + t * (0.09678418
+                            + t * (-0.18628806
+                                + t * (0.27886807
+                                    + t * (-1.13520398
+                                        + t * (1.48851587
+                                            + t * (-0.82215223 + t * 0.17087277)))))))))
+                .exp();
+        (1.0 - y) * x.signum()
+    }
+}
+
+/// Reference of `fusion` for the matrix `q` in f64 together with the bound of the accumulated
+/// error of the f32 arithmetic of the kernel (`budget`: `sum |x| (|scale| q + |bias|)` of the product
+/// of the normalized activations, for the gate and for the up row with a gated activation).
+fn reference_fused(
+    q: &HostQ,
+    p: &FusedProblem,
+    m: usize,
+    fusion: &AffineFusion,
+) -> (Vec<f64>, Vec<f64>) {
+    let k = q.k;
+    let gated = fusion.act == AffineAct::GatedSilu;
+    let n_out = fusion.out_columns(q.n);
+    let mut want = vec![0f64; m * n_out];
+    let mut err = vec![0f64; m * n_out];
+    let depth = (q.spec.group_size / 8 + k / q.spec.group_size + 8) as f64;
+    for mi in 0..m {
+        let xr = &p.x[mi * k..(mi + 1) * k];
+        let xn: Vec<f64> = if fusion.norm {
+            let ms = xr.iter().map(|v| v * v).sum::<f64>() / k as f64;
+            let inv = 1.0 / (ms + f64::from(p.eps)).sqrt();
+            xr.iter()
+                .zip(&p.norm_weight)
+                .map(|(v, w)| v * inv * w)
+                .collect()
+        } else {
+            xr.to_vec()
+        };
+        let dot = |row: usize| -> (f64, f64) {
+            let mut y = 0.0;
+            let mut budget = 0.0;
+            for (i, xv) in xn.iter().enumerate() {
+                let w = q.scale(row, i) * q.q(row, i) as f64 + q.bias(row, i);
+                let wabs = q.scale(row, i).abs() * q.q(row, i) as f64 + q.bias(row, i).abs();
+                y += xv * w;
+                budget += xv.abs() * wabs;
+            }
+            (y, depth * 2f64.powi(-24) * budget)
+        };
+        for c in 0..n_out {
+            let (mut v, mut e) = dot(c);
+            if gated {
+                let (u, eu) = dot(n_out + c);
+                // d(silu(g) * u) = silu'(g) u dg + silu(g) du, |silu'| <= 1.1.
+                e = 1.1 * u.abs() * e + silu(v).abs() * eu;
+                v = silu(v) * u;
+            } else {
+                if fusion.bias {
+                    v += p.bias[c];
+                }
+                match fusion.act {
+                    AffineAct::Silu => {
+                        e *= 1.1;
+                        v = silu(v);
+                    }
+                    AffineAct::GeluErf => {
+                        // |gelu'| <= 1.13; the erf of the kernel is off by 1.5e-7 (times |x| / 2).
+                        e = 1.13 * e + 1.5e-7 * v.abs();
+                        v = 0.5 * v * (1.0 + erf(v * std::f64::consts::FRAC_1_SQRT_2));
+                    }
+                    _ => {}
+                }
+            }
+            if fusion.residual {
+                v += p.residual[mi * n_out + c];
+            }
+            want[mi * n_out + c] = v;
+            err[mi * n_out + c] = e;
+        }
+    }
+    (want, err)
+}
+
+/// Runs `fusion` on the GPU and returns the worst ratio of the error to the allowed error.
+#[allow(clippy::too_many_arguments)]
+fn check_fused(
+    rng: &mut Rng,
+    device: &Device,
+    kernels: &Kernels,
+    q: &HostQ,
+    m: usize,
+    fusion: &AffineFusion,
+    in_place_residual: bool,
+) -> f64 {
+    let spec = q.spec;
+    let n_out = fusion.out_columns(q.n);
+    let p = FusedProblem::random(rng, spec, m, q.k, n_out);
+    let (w, s, b) = q.buffers(device);
+    let xb = from_f64(spec.dtype, device, &p.x);
+    let nwb = from_f64(spec.dtype, device, &p.norm_weight);
+    let biasb = from_f64(spec.dtype, device, &p.bias);
+    let resb = from_f64(spec.dtype, device, &p.residual);
+    // The residual can be the result's own buffer (y += ...).
+    let outb = if in_place_residual {
+        from_f64(spec.dtype, device, &p.residual)
+    } else {
+        zero_buffer(device, m * n_out * dtype_size(spec.dtype))
+    };
+    let args = AffineFusionArgs {
+        norm_weight: fusion.norm.then(|| bo(&nwb)),
+        norm_eps: p.eps,
+        bias: fusion.bias.then(|| bo(&biasb)),
+        residual: fusion.residual.then(|| {
+            if in_place_residual {
+                bo(&outb)
+            } else {
+                bo(&resb)
+            }
+        }),
+    };
+    assert!(
+        affine_fused_matmul_supported(spec, (m, q.n, q.k), fusion),
+        "{spec:?} m={m} n={} k={} {fusion:?} is not supported",
+        q.n,
+        q.k
+    );
+    run(device, |encoder| {
+        call_affine_matmul_t_fused(
+            device,
+            encoder,
+            kernels,
+            spec,
+            (m, q.n, q.k),
+            bo(&xb),
+            (bo(&w), bo(&s), bo(&b)),
+            bo(&outb),
+            fusion,
+            &args,
+        )
+    });
+    let got = to_f64(spec.dtype, &outb, m * n_out);
+    let (want, acc_err) = reference_fused(q, &p, m, fusion);
+    let u = unit_roundoff(spec.dtype);
+    let mut worst = 0f64;
+    for i in 0..got.len() {
+        // The accumulated error of the kernel, the rounding of the result (also of the residual
+        // that is added to a result that is not yet rounded) and a floor.
+        let allowed = acc_err[i]
+            + 2.0 * u * want[i].abs()
+            + 4.0
+                * u
+                * if fusion.residual {
+                    p.residual[i].abs()
+                } else {
+                    0.0
+                }
+            + 1e-6 * want[i].abs()
+            + 2f64.powi(-24);
+        let err = (got[i] - want[i]).abs();
+        worst = worst.max(err / allowed);
+        assert!(
+            err <= allowed,
+            "{spec:?} {fusion:?} m={m} n={} k={} element {i} (row {} column {}): got {} want {} (error {err:e} > {allowed:e})",
+            q.n,
+            q.k,
+            i / n_out,
+            i % n_out,
+            got[i],
+            want[i]
+        );
+    }
+    worst
+}
+
+fn fusions() -> Vec<AffineFusion> {
+    let none = AffineFusion::default();
+    vec![
+        AffineFusion { norm: true, ..none },
+        AffineFusion { bias: true, ..none },
+        AffineFusion {
+            residual: true,
+            ..none
+        },
+        AffineFusion {
+            norm: true,
+            residual: true,
+            ..none
+        },
+        AffineFusion {
+            bias: true,
+            act: AffineAct::GeluErf,
+            ..none
+        },
+        AffineFusion {
+            norm: true,
+            bias: true,
+            act: AffineAct::Silu,
+            residual: true,
+        },
+        AffineFusion {
+            act: AffineAct::GatedSilu,
+            ..none
+        },
+        AffineFusion {
+            norm: true,
+            act: AffineAct::GatedSilu,
+            ..none
+        },
+        AffineFusion {
+            norm: true,
+            act: AffineAct::GatedSilu,
+            residual: true,
+            bias: false,
+        },
+    ]
+}
+
+/// The work fused into the simdgroup-matrix kernel against an f64 reference, for formats, dtypes,
+/// row counts around the tile boundaries and shapes with a K of one, three and eight blocks.
+#[test]
+fn fused_work_matches_the_reference() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(11);
+    let mut worst = 0f64;
+    let mut cases = 0;
+    for (bits, group_size, dtype) in [
+        (4usize, 64usize, DType::F16),
+        (8, 64, DType::F16),
+        (4, 64, DType::BF16),
+        (3, 32, DType::F16),
+        (6, 128, DType::F32),
+        (2, 32, DType::F16),
+        (5, 64, DType::BF16),
+    ] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        for (n, k) in [(96usize, 128usize), (64, 384), (272, 1024)] {
+            let q = HostQ::random(&mut rng, spec, n, k);
+            for m in [1usize, 2, 4, 5, 8, 9, 16, 17, 24, 33, 48] {
+                for fusion in fusions() {
+                    if affine_fused_matmul_supported(spec, (m, n, k), &fusion) {
+                        worst = worst.max(check_fused(
+                            &mut rng, &device, &kernels, &q, m, &fusion, false,
+                        ));
+                        cases += 1;
+                    } else {
+                        // Only the gated activation has a limit on the row count.
+                        assert!(
+                            fusion.act == AffineAct::GatedSilu && m > 24,
+                            "{spec:?} m={m} {fusion:?} should be supported"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("[affine fused] {cases} cases, worst error / allowed: {worst:.3}");
+}
+
+/// The residual may be the buffer of the result (`y += x W^T`).
+#[test]
+fn fused_residual_in_place() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(12);
+    let spec = AffineQuantSpec {
+        bits: 4,
+        group_size: 64,
+        dtype: DType::F16,
+        scale_dtype: DType::F16,
+    };
+    let q = HostQ::random(&mut rng, spec, 128, 512);
+    for m in [1usize, 6, 8, 18, 40] {
+        check_fused(
+            &mut rng,
+            &device,
+            &kernels,
+            &q,
+            m,
+            &AffineFusion {
+                residual: true,
+                ..AffineFusion::default()
+            },
+            true,
+        );
+    }
+}
+
+/// Products that the fused kernel does not take are refused instead of computed wrongly.
+#[test]
+fn fused_work_is_refused_where_there_is_no_kernel() {
+    let spec = AffineQuantSpec {
+        bits: 4,
+        group_size: 64,
+        dtype: DType::F16,
+        scale_dtype: DType::F16,
+    };
+    let norm = AffineFusion {
+        norm: true,
+        ..AffineFusion::default()
+    };
+    let gated = AffineFusion {
+        act: AffineAct::GatedSilu,
+        ..AffineFusion::default()
+    };
+    // k not a multiple of 128, columns not a multiple of 8, too many rows, 1 bit.
+    assert!(!affine_fused_matmul_supported(spec, (8, 64, 192), &norm));
+    assert!(!affine_fused_matmul_supported(spec, (8, 60, 256), &norm));
+    assert!(!affine_fused_matmul_supported(spec, (49, 64, 256), &norm));
+    assert!(!affine_fused_matmul_supported(spec, (0, 64, 256), &norm));
+    assert!(!affine_fused_matmul_supported(
+        AffineQuantSpec { bits: 1, ..spec },
+        (8, 64, 256),
+        &norm
+    ));
+    // The gated activation: n / 2 columns, up to 24 rows.
+    assert!(affine_fused_matmul_supported(spec, (24, 128, 256), &gated));
+    assert!(!affine_fused_matmul_supported(spec, (25, 128, 256), &gated));
+    assert!(!affine_fused_matmul_supported(spec, (8, 100, 256), &gated));
+    assert!(!affine_fused_matmul_supported(spec, (8, 120, 256), &gated));
+    // No bias with the gated activation.
+    let gated_bias = AffineFusion {
+        bias: true,
+        ..gated
+    };
+    assert!(!affine_fused_matmul_supported(
+        spec,
+        (8, 128, 256),
+        &gated_bias
+    ));
 }
