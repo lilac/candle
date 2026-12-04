@@ -118,8 +118,7 @@ impl AffineQuantSpec {
             // The text is the key of the precompiled library of this specialisation (feature
             // `aot`): the build script and this function share it.
             Box::leak(
-                crate::aot_spec::affine_defines(self.bits, self.group_size, t, s)
-                    .into_boxed_str(),
+                crate::aot_spec::affine_defines(self.bits, self.group_size, t, s).into_boxed_str(),
             )
         }))
     }
