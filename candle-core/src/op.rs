@@ -1039,7 +1039,47 @@ impl UnaryOpT for GeluErf {
     fn f8e4m3(v: f8e4m3) -> f8e4m3 {
         f8e4m3::from_f32(Self::f32(v.to_f32()))
     }
+
+    // The half precision types have 65536 values: for a tensor of some size a table of the
+    // result of every one of them (computed once, with the function above) is much cheaper than
+    // the `f64` erf of every element, and gives the same bits.
+    fn bf16_vec(xs: &[bf16], ys: &mut [bf16]) {
+        if xs.len() < TABLE_MIN_LEN {
+            xs.iter().zip(ys).for_each(|(&x, y)| *y = Self::bf16(x));
+            return;
+        }
+        static TABLE: std::sync::OnceLock<Box<[u16]>> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            (0..=u16::MAX)
+                .map(|bits| Self::bf16(bf16::from_bits(bits)).to_bits())
+                .collect()
+        });
+        xs.iter()
+            .zip(ys)
+            .for_each(|(x, y)| *y = bf16::from_bits(table[x.to_bits() as usize]));
+    }
+
+    fn f16_vec(xs: &[f16], ys: &mut [f16]) {
+        if xs.len() < TABLE_MIN_LEN {
+            xs.iter().zip(ys).for_each(|(&x, y)| *y = Self::f16(x));
+            return;
+        }
+        static TABLE: std::sync::OnceLock<Box<[u16]>> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            (0..=u16::MAX)
+                .map(|bits| Self::f16(f16::from_bits(bits)).to_bits())
+                .collect()
+        });
+        xs.iter()
+            .zip(ys)
+            .for_each(|(x, y)| *y = f16::from_bits(table[x.to_bits() as usize]));
+    }
 }
+
+/// The number of elements from which a unary operation on a half precision type looks its result
+/// up in the table of all 65536 values. Building a table takes about half a millisecond (as long
+/// as the function needs for 25 thousand elements) once, and it is kept for the next calls.
+const TABLE_MIN_LEN: usize = 8192;
 
 impl UnaryOpT for Relu {
     const NAME: &'static str = "relu";
