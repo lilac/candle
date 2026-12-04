@@ -1,3 +1,4 @@
+use super::hazard::FastBuildHasher;
 use crate::metal::{
     BlitCommandEncoder, Buffer, CommandBuffer, ComputeCommandEncoder, ComputePipeline, Device,
     Fence, PrevCeOutputs, ResidencySet,
@@ -221,7 +222,7 @@ impl Commands {
             command_queue,
             compute_per_buffer,
             device,
-            prev_ce_outputs: Arc::new(Mutex::new(HashMap::new())),
+            prev_ce_outputs: Arc::new(Mutex::new(HashMap::with_hasher(FastBuildHasher::default()))),
             residency_set: residency_set.clone(),
             clock: SubmissionClock::new(),
         })
@@ -249,17 +250,7 @@ impl Commands {
             // Wait for all prior encoder fences before the first dispatch.
             // Using HazardTrackingModeUntracked implies that Metal does not automatically flush GPU caches
             // at encoder or command buffer boundaries.
-            {
-                use std::collections::HashSet;
-                let map = self.prev_ce_outputs.lock().unwrap();
-                let mut seen = HashSet::new();
-                for f in map.values() {
-                    let ptr = Arc::as_ptr(f) as usize;
-                    if seen.insert(ptr) {
-                        enc.wait_for_fence(f);
-                    }
-                }
-            }
+            self.wait_for_prior_fences(|f| enc.wait_for_fence(f));
             state_guard.current_encoder = Some(enc);
         }
 
@@ -288,17 +279,7 @@ impl Commands {
 
         // Wait for all prior encoder fences before any blit commands execute.
         // Required for HazardTrackingModeUntracked: GPU caches are not auto-flushed.
-        {
-            use std::collections::HashSet;
-            let map = self.prev_ce_outputs.lock().unwrap();
-            let mut seen = HashSet::new();
-            for f in map.values() {
-                let ptr = Arc::as_ptr(f) as usize;
-                if seen.insert(ptr) {
-                    encoder.wait_for_fence(f);
-                }
-            }
-        }
+        self.wait_for_prior_fences(|f| encoder.wait_for_fence(f));
 
         Ok(BlitCommandsGuard {
             _guard: state_guard,
@@ -311,6 +292,22 @@ impl Commands {
     #[cfg(test)]
     pub(crate) fn tracked_outputs(&self) -> usize {
         self.prev_ce_outputs.lock().unwrap().len()
+    }
+
+    /// Calls `wait` once for every distinct fence that the outputs not yet known to be complete
+    /// are registered with.
+    fn wait_for_prior_fences(&self, mut wait: impl FnMut(&Fence)) {
+        let map = self.prev_ce_outputs.lock().unwrap();
+        // A handful of fences are live at a time (one per encoder in flight) but many buffers
+        // map to them: comparing with the fences seen so far is cheaper than hashing every entry.
+        let mut seen: Vec<*const Fence> = Vec::with_capacity(8);
+        for f in map.values() {
+            let ptr = Arc::as_ptr(f);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                wait(f);
+            }
+        }
     }
 
     pub fn wait_until_completed(&self) -> Result<(), MetalKernelError> {
@@ -446,25 +443,28 @@ impl Commands {
         use objc2_metal::MTLCommandEncoder as _;
         use objc2_metal::MTLComputeCommandEncoder as _;
 
-        let all_outputs = {
-            let s = encoder.state.lock().unwrap();
-            s.all_outputs.clone()
-        };
+        let ComputeCommandEncoder {
+            raw,
+            command_buffer,
+            fence,
+            state,
+        } = encoder;
+        let all_outputs = state.into_inner().take_outputs();
 
-        {
+        if !all_outputs.is_empty() {
             let mut prev_ce_outputs = self.prev_ce_outputs.lock().unwrap();
             // Register our outputs so subsequent encoders can wait for us.
-            for output in all_outputs.iter() {
-                let _ = prev_ce_outputs.insert(*output, encoder.fence.clone());
+            for output in &all_outputs {
+                let _ = prev_ce_outputs.insert(*output, fence.clone());
             }
         }
 
         // Signal this encoder's completion fence and end encoding.
-        encoder.raw.updateFence(encoder.fence.raw());
+        raw.updateFence(fence.raw());
 
         // Schedule cleanup of our output entries once the GPU completes.
         if !all_outputs.is_empty() {
-            let fence_for_cleanup = Arc::clone(&encoder.fence);
+            let fence_for_cleanup = Arc::clone(&fence);
             let map_for_cleanup = Arc::clone(&self.prev_ce_outputs);
             let block = RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let mut map = map_for_cleanup.lock().unwrap();
@@ -476,14 +476,10 @@ impl Commands {
                     }
                 }
             });
-            unsafe {
-                encoder
-                    .command_buffer
-                    .addCompletedHandler(RcBlock::as_ptr(&block))
-            };
+            unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&block)) };
         }
 
-        encoder.raw.endEncoding();
+        raw.endEncoding();
     }
 }
 

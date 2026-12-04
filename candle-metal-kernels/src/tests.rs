@@ -3347,3 +3347,155 @@ fn allocator_poison_recycles_only_blocks_that_queued_work_cannot_use() {
         assert_eq!(stats.hits, if poison.is_some() { 1 } else { 2 });
     }
 }
+
+/// One step of a random program for [`run_random_program`].
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// `buffers[out] = op(buffers[lhs], buffers[rhs])`, element by element; `out` may be `lhs`
+    /// or `rhs`.
+    Binary {
+        op: &'static str,
+        lhs: usize,
+        rhs: usize,
+        out: usize,
+    },
+    /// `buffers[dst] = buffers[src]` with a blit (which ends the compute encoder).
+    Copy { src: usize, dst: usize },
+}
+
+/// A random program over `buffers` buffers of `len` `u32`: mostly dispatches, so that every kind
+/// of hazard (read after write, write after read, write after write, in place, independent
+/// siblings) shows up, and from time to time a blit.
+fn random_program(rng: &mut impl Rng, buffers: usize, steps: usize) -> Vec<Step> {
+    const OPS: [&str; 5] = [
+        "badd_u32",
+        "bsub_u32",
+        "bmul_u32",
+        "bminimum_u32",
+        "bmaximum_u32",
+    ];
+    (0..steps)
+        .map(|_| {
+            if rng.random_range(0..40) == 0 {
+                let src = rng.random_range(0..buffers);
+                let dst = (src + rng.random_range(1..buffers)) % buffers;
+                Step::Copy { src, dst }
+            } else {
+                Step::Binary {
+                    op: OPS[rng.random_range(0..OPS.len())],
+                    lhs: rng.random_range(0..buffers),
+                    rhs: rng.random_range(0..buffers),
+                    out: rng.random_range(0..buffers),
+                }
+            }
+        })
+        .collect()
+}
+
+fn run_reference(program: &[Step], data: &mut [Vec<u32>]) {
+    for step in program {
+        match *step {
+            Step::Binary { op, lhs, rhs, out } => {
+                let f: fn(u32, u32) -> u32 = match op {
+                    "badd_u32" => u32::wrapping_add,
+                    "bsub_u32" => u32::wrapping_sub,
+                    "bmul_u32" => u32::wrapping_mul,
+                    "bminimum_u32" => u32::min,
+                    "bmaximum_u32" => u32::max,
+                    _ => unreachable!(),
+                };
+                let res: Vec<u32> = data[lhs]
+                    .iter()
+                    .zip(&data[rhs])
+                    .map(|(&a, &b)| f(a, b))
+                    .collect();
+                data[out] = res;
+            }
+            Step::Copy { src, dst } => {
+                let copy = data[src].clone();
+                data[dst] = copy;
+            }
+        }
+    }
+}
+
+/// Executes `program` on the GPU, every step through the shared encoder (a new acquisition per
+/// step, like `candle-core` does), and returns the buffers.
+fn run_random_program(
+    dev: &Device,
+    kernels: &Kernels,
+    commands: &Commands,
+    program: &[Step],
+    initial: &[Vec<u32>],
+) -> Vec<Vec<u32>> {
+    let len = initial[0].len();
+    let buffers: Vec<Buffer> = initial.iter().map(|d| new_buffer(dev, d)).collect();
+    for step in program {
+        match *step {
+            Step::Binary { op, lhs, rhs, out } => {
+                let encoder = commands.command_encoder().unwrap();
+                call_binary_contiguous(
+                    dev,
+                    &encoder,
+                    kernels,
+                    op,
+                    4,
+                    len,
+                    BufferOffset::zero_offset(&buffers[lhs]),
+                    BufferOffset::zero_offset(&buffers[rhs]),
+                    &buffers[out],
+                )
+                .unwrap();
+            }
+            Step::Copy { src, dst } => {
+                let mut blit = commands.blit_command_encoder().unwrap();
+                blit.copy_from_buffer(&buffers[src], 0, &buffers[dst], 0, len * 4);
+            }
+        }
+    }
+    commands.wait_until_completed().unwrap();
+    buffers.iter().map(|b| read_to_vec::<u32>(b, len)).collect()
+}
+
+/// Random programs of dependent and independent dispatches (and blits), executed by the
+/// concurrent encoder with its hazard tracking, give exactly what a serial execution on the CPU
+/// gives. The dispatches are big enough (a million `u32`) for consecutive ones to overlap on the
+/// GPU when nothing orders them, and the programs are long enough to cross command buffers
+/// and encoders (50 dispatches each by default).
+#[test]
+fn random_dependency_programs_match_a_serial_reference() {
+    random_dependency_programs(1 << 20, 24, 3);
+}
+
+/// The same with small dispatches, many programs and a few buffers, where hazards are dense.
+#[test]
+fn random_dependency_programs_over_few_small_buffers() {
+    random_dependency_programs(4096, 60, 4);
+}
+
+fn random_dependency_programs(len: usize, programs: usize, max_buffers: usize) {
+    let dev = device();
+    let kernels = Kernels::new();
+    let commands = commands(&dev);
+    let mut rng = rng();
+    for p in 0..programs {
+        let buffers = rng.random_range(max_buffers.min(2)..=max_buffers + 3);
+        let steps = rng.random_range(10..260);
+        let program = random_program(&mut rng, buffers, steps);
+        let initial: Vec<Vec<u32>> = (0..buffers)
+            .map(|_| (0..len).map(|_| rng.random_range(0..1000u32)).collect())
+            .collect();
+        let mut expected = initial.clone();
+        run_reference(&program, &mut expected);
+        let got = run_random_program(&dev, &kernels, &commands, &program, &initial);
+        for (b, (g, e)) in got.iter().zip(&expected).enumerate() {
+            if let Some(i) = g.iter().zip(e).position(|(x, y)| x != y) {
+                panic!(
+                    "program {p} ({buffers} buffers, {steps} steps): buffer {b} differs at element {i}: \
+                     got {} expected {}\n{program:?}",
+                    g[i], e[i]
+                );
+            }
+        }
+    }
+}

@@ -1,3 +1,4 @@
+use super::hazard::{EncoderState, FastBuildHasher};
 use crate::metal::{Buffer, ComputePipeline, Fence};
 use block2::RcBlock;
 use objc2::{
@@ -10,7 +11,8 @@ use objc2_metal::{
     MTLComputeCommandEncoder, MTLSize,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    cell::RefCell,
+    collections::HashMap,
     ffi::c_void,
     ptr::{self, NonNull},
     sync::{Arc, Mutex},
@@ -18,49 +20,22 @@ use std::{
 
 /// Shared cross-encoder output map: maps buffer pointer -> fence of the last encoder that wrote it.
 /// Used by subsequent encoders to call waitForFence before reading those buffers.
-pub type PrevCeOutputs = Arc<Mutex<HashMap<usize, Arc<Fence>>>>;
+pub type PrevCeOutputs = Arc<Mutex<HashMap<usize, Arc<Fence>, FastBuildHasher>>>;
 
-/// Barrier tracking state for one encoder session.
-/// Owned by ComputeCommandEncoder via Arc<Mutex<>> so clones share state.
-pub struct EncoderState {
-    /// Buffer ptrs written since last barrier (RAW/WAW detection).
-    pub prev_outputs: HashSet<usize>,
-    pub next_outputs: HashSet<usize>,
-    /// Buffer ptrs read since last barrier (WAR detection).
-    pub prev_inputs: HashSet<usize>,
-    pub next_inputs: HashSet<usize>,
-    pub needs_barrier: bool,
-    /// All inputs seen this encoder session (cross-encoder fence coordination).
-    pub all_inputs: HashSet<usize>,
-    /// All outputs seen this encoder session (registered in global map at end_encoding).
-    pub all_outputs: HashSet<usize>,
-}
-
-impl EncoderState {
-    pub fn new() -> Self {
-        EncoderState {
-            prev_outputs: HashSet::new(),
-            next_outputs: HashSet::new(),
-            prev_inputs: HashSet::new(),
-            next_inputs: HashSet::new(),
-            needs_barrier: false,
-            all_inputs: HashSet::new(),
-            all_outputs: HashSet::new(),
-        }
-    }
-}
-
-#[derive(Clone)]
+/// A concurrent compute encoder that tracks which buffers its dispatches read and write and
+/// inserts a memory barrier before a dispatch that depends on an earlier one of the same encoder
+/// (see [`EncoderState`]).
+///
+/// The tracking state is not synchronized: an encoder is used by one thread at a time, which in
+/// practice means while its owner holds the lock of [`Commands`](super::Commands).
 pub struct ComputeCommandEncoder {
     pub(crate) raw: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     /// Retained so we can register completion handlers on this CB.
     pub(crate) command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     /// Per-encoder-session fence. Updated at end_encoding.
     pub(crate) fence: Arc<Fence>,
-    /// Hazard tracking state. Arc shared between the canonical encoder in EntryState
-    /// and the clone held by CommandsGuard. Uncontended in practice (CommandsGuard
-    /// holds the outer Commands mutex for the entire kernel dispatch).
-    pub(crate) state: Arc<Mutex<EncoderState>>,
+    /// Hazard tracking state.
+    pub(crate) state: RefCell<EncoderState>,
 }
 
 impl AsRef<ComputeCommandEncoder> for ComputeCommandEncoder {
@@ -79,7 +54,7 @@ impl ComputeCommandEncoder {
             raw,
             command_buffer,
             fence,
-            state: Arc::new(Mutex::new(EncoderState::new())),
+            state: RefCell::new(EncoderState::new()),
         }
     }
 
@@ -105,30 +80,17 @@ impl ComputeCommandEncoder {
         )
     }
 
+    #[inline]
     fn auto_barrier(&self) {
-        let mut s = self.state.lock().unwrap();
-        if s.needs_barrier {
+        if self.state.borrow_mut().dispatch() {
             self.raw.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            s.needs_barrier = false;
-            s.prev_outputs = std::mem::take(&mut s.next_outputs);
-            s.prev_inputs = std::mem::take(&mut s.next_inputs);
-        } else {
-            let next_out = std::mem::take(&mut s.next_outputs);
-            s.prev_outputs.extend(next_out);
-            let next_in = std::mem::take(&mut s.next_inputs);
-            s.prev_inputs.extend(next_in);
         }
     }
 
+    #[inline]
     pub fn set_input_buffer(&self, index: usize, buffer: Option<&Buffer>, offset: usize) {
         if let Some(buf) = buffer {
-            let ptr = buf.raw_ptr() as usize;
-            let mut s = self.state.lock().unwrap();
-            if s.prev_outputs.contains(&ptr) {
-                s.needs_barrier = true;
-            }
-            s.next_inputs.insert(ptr);
-            s.all_inputs.insert(ptr);
+            self.state.borrow_mut().read(buf.raw_ptr() as usize);
         }
         unsafe {
             self.raw
@@ -136,15 +98,10 @@ impl ComputeCommandEncoder {
         }
     }
 
+    #[inline]
     pub fn set_output_buffer(&self, index: usize, buffer: Option<&Buffer>, offset: usize) {
         if let Some(buf) = buffer {
-            let ptr = buf.raw_ptr() as usize;
-            let mut s = self.state.lock().unwrap();
-            if s.prev_outputs.contains(&ptr) || s.prev_inputs.contains(&ptr) {
-                s.needs_barrier = true;
-            }
-            s.next_outputs.insert(ptr);
-            s.all_outputs.insert(ptr);
+            self.state.borrow_mut().write(buf.raw_ptr() as usize);
         }
         unsafe {
             self.raw
