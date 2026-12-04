@@ -323,6 +323,9 @@ impl HostRows {
 struct Scratch {
     x: Vec<f32>,
     sumx: Vec<f32>,
+    /// The activations as half precision values (bf16 and f32 activations that are exact in
+    /// half precision), for the half precision kernel.
+    x16: Vec<f16>,
 }
 
 thread_local! {
@@ -332,27 +335,53 @@ thread_local! {
 /// Largest scratch kept between calls (the activations of a long prefill are not).
 const KEEP_SCRATCH: usize = 1 << 22;
 
-/// Runs `f` with the thread's scratch buffers sized for `x_len` and `sumx_len` values.
+/// Runs `f` with the thread's scratch buffers sized for `x_len` and `sumx_len` values (the third
+/// buffer, for half precision activations, has `x_len` values too).
 fn with_scratch<R>(
     x_len: usize,
     sumx_len: usize,
-    f: impl FnOnce(&mut [f32], &mut [f32]) -> R,
+    f: impl FnOnce(&mut [f32], &mut [f32], &mut [f16]) -> R,
 ) -> R {
     SCRATCH.with(|cell| match cell.try_borrow_mut() {
         Ok(mut s) => {
-            let Scratch { x, sumx } = &mut *s;
+            let Scratch { x, sumx, x16 } = &mut *s;
             // Every value is written before it is read: no need to clear the buffers.
             x.resize(x_len, 0.0);
             sumx.resize(sumx_len, 0.0);
-            let r = f(x, sumx);
+            x16.resize(x_len, f16::ZERO);
+            let r = f(x, sumx, x16);
             if x.capacity() > KEEP_SCRATCH {
                 *x = Vec::new();
+                *x16 = Vec::new();
             }
             r
         }
         // Re-entered (cannot happen from the kernels, which do not call back): own buffers.
-        Err(_) => f(&mut vec![0.0; x_len], &mut vec![0.0; sumx_len]),
+        Err(_) => f(
+            &mut vec![0.0; x_len],
+            &mut vec![0.0; sumx_len],
+            &mut vec![f16::ZERO; x_len],
+        ),
     })
+}
+
+/// Converts `x` to half precision into `dst` when that changes no value (every value is a half
+/// precision value: no rounding, no overflow, no subnormal bits lost), which is the case of
+/// bf16 activations of ordinary size. Returns `false`, with `dst` partly written, otherwise.
+#[cfg(target_arch = "aarch64")]
+fn exact_in_f16(x: &[f32], dst: &mut [f16]) -> bool {
+    use half::slice::HalfFloatSliceExt;
+    const CHUNK: usize = 512;
+    let mut back = [0f32; CHUNK];
+    for (xs, ds) in x.chunks(CHUNK).zip(dst.chunks_mut(CHUNK)) {
+        ds.convert_from_f32_slice(xs);
+        let back = &mut back[..xs.len()];
+        ds.convert_to_f32_slice(back);
+        if back != xs {
+            return false;
+        }
+    }
+    true
 }
 
 /// Converts the (contiguous, CPU) activations to f32 into `dst`.
@@ -649,22 +678,25 @@ impl AffineQTensor {
         let x = x.contiguous()?;
         let (xs, xl) = x.storage_and_layout();
         let groups = k / self.group_size;
-        with_scratch(m * k, m * groups, |xf, sumx| {
+        with_scratch(m * k, m * groups, |xf, sumx, x16buf| {
             x_to_f32(x.dtype(), &xs, xl, xf)?;
             qmm::group_sums_into(xf, m, k, self.group_size, sumx);
-            // Half precision activations are read as such by the half precision kernel.
+            // Half precision activations are read as such by the half precision kernel, and so
+            // are bf16 (and f32) activations that happen to be exact in half precision.
             #[cfg(target_arch = "aarch64")]
-            let x16 = if x.dtype() == DType::F16
-                && qmm::Kernel::best() == qmm::Kernel::Simd
-                && qmm_neon_f16::available()
-            {
+            let x16 = if qmm::Kernel::best() != qmm::Kernel::Simd || !qmm_neon_f16::available() {
+                None
+            } else if x.dtype() == DType::F16 {
                 use half::slice::HalfFloatSliceExt;
                 Some(cpu_slice::<f16>(&xs, xl)?.reinterpret_cast())
+            } else if exact_in_f16(xf, x16buf) {
+                use half::slice::HalfFloatSliceExt;
+                Some(x16buf.reinterpret_cast())
             } else {
                 None
             };
             #[cfg(not(target_arch = "aarch64"))]
-            let x16 = None;
+            let (x16, _) = (None, x16buf);
             self.with_cpu(|q| {
                 let p = qmm::Problem {
                     q,

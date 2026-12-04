@@ -672,6 +672,35 @@ mod tests {
         }
     }
 
+    /// bf16 values of ordinary size are exact in half precision, anything else is not.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn exactness_in_half_precision() {
+        use super::super::exact_in_f16;
+        use half::{bf16, f16};
+        let mut rng = Rng(9);
+        let mut buf = vec![f16::ZERO; 5000];
+        let bf: Vec<f32> = (0..5000)
+            .map(|_| bf16::from_f32(rng.normal_f32() * 20.0).to_f32())
+            .collect();
+        assert!(exact_in_f16(&bf, &mut buf));
+        // an f32 value with more than 11 significant bits
+        let mut x = bf.clone();
+        x[4321] += 1e-3;
+        assert!(!exact_in_f16(&x, &mut buf));
+        // beyond the range of half precision, and a value that is a half precision subnormal
+        for bad in [1e5f32, -7e4, 1e-8, f32::NAN] {
+            let mut x = bf.clone();
+            x[17] = bf16::from_f32(bad).to_f32();
+            assert!(!exact_in_f16(&x, &mut buf), "{bad}");
+        }
+        // an infinity is a half precision value, NaN is never taken for exact
+        let mut x = bf.clone();
+        x[5] = f32::INFINITY;
+        assert!(exact_in_f16(&x, &mut buf));
+        assert!(exact_in_f16(&[], &mut buf[..0]));
+    }
+
     /// A copy of `data` placed so that its last byte is the last readable byte before an
     /// inaccessible page: any read past the end of the packed weights faults.
     #[cfg(unix)]
