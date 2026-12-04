@@ -50,7 +50,7 @@ const THREAD_BUDGET: usize = 20_000;
 /// `max_keys` keys when `threadgroups` threadgroups (rows x kv heads) are launched: the keys of a
 /// row are spread over the simdgroups, which are merged at the end, so a short row wants few
 /// simdgroups (a cheap merge, none for a single one) and a long one many (latency hiding), as
-/// long as the dispatch stays within one wave of the GPU ([`THREAD_BUDGET`]) and the merge fits
+/// long as the dispatch stays within one wave of the GPU (`THREAD_BUDGET`) and the merge fits
 /// the threadgroup memory (`gqa_factor * nsg * (head_dim + 2)` floats).
 pub fn sdpa_ragged_simdgroups(
     max_keys: usize,
