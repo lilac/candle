@@ -68,6 +68,10 @@ name = "metal_basics"
 required-features = ["metal"]
 
 [[example]]
+name = "metal_encode_bench"
+required-features = ["metal"]
+
+[[example]]
 name = "cuda_basics"
 required-features = ["cuda"]
 
