@@ -1,6 +1,4 @@
-use super::{
-    BlitCommandEncoder, ComputeCommandEncoder, Device, EncoderState, Fence, PrevCeOutputs,
-};
+use super::{BlitCommandEncoder, ComputeCommandEncoder, Device, EncoderState, Fence};
 use block2::RcBlock;
 use objc2::{
     rc::{autoreleasepool, Retained},
@@ -42,14 +40,7 @@ impl CommandBuffer {
         autoreleasepool(|_| {
             self.as_ref()
                 .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
-                .map(|raw| {
-                    ComputeCommandEncoder::with_state(
-                        raw,
-                        self.raw.clone(),
-                        Arc::clone(fence),
-                        state,
-                    )
-                })
+                .map(|raw| ComputeCommandEncoder::with_state(raw, Arc::clone(fence), state))
                 .unwrap()
         })
     }
@@ -62,23 +53,16 @@ impl CommandBuffer {
         autoreleasepool(|_| {
             self.as_ref()
                 .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
-                .map(|raw| ComputeCommandEncoder::new(raw, self.raw.clone(), fence))
+                .map(|raw| ComputeCommandEncoder::new(raw, fence))
                 .unwrap()
         })
     }
 
-    pub fn blit_command_encoder(
-        &self,
-        fence: &Arc<Fence>,
-        prev_ce_outputs: &PrevCeOutputs,
-    ) -> BlitCommandEncoder {
+    pub fn blit_command_encoder(&self, fence: &Arc<Fence>) -> BlitCommandEncoder {
         autoreleasepool(|_| {
             self.as_ref()
                 .blitCommandEncoder()
-                .map(|raw| {
-                    BlitCommandEncoder::new(raw, Arc::clone(fence), Arc::clone(prev_ce_outputs))
-                        .with_command_buffer(self.raw.clone())
-                })
+                .map(|raw| BlitCommandEncoder::new(raw, Arc::clone(fence)))
                 .unwrap()
         })
     }

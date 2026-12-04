@@ -207,10 +207,6 @@ pub struct EncoderState {
     next_inputs: Vec<usize>,
     /// The dispatch being encoded needs a barrier before it.
     needs_barrier: bool,
-    /// Every buffer this encoder wrote, once each, in the order of the first write (they are
-    /// registered with the fence of the encoder when it ends, see `Commands`).
-    all_outputs: Vec<usize>,
-    seen_outputs: AddrSet,
 }
 
 impl Default for EncoderState {
@@ -227,8 +223,6 @@ impl EncoderState {
             next_outputs: Vec::with_capacity(8),
             next_inputs: Vec::with_capacity(8),
             needs_barrier: false,
-            all_outputs: Vec::with_capacity(64),
-            seen_outputs: AddrSet::new(),
         }
     }
 
@@ -248,9 +242,6 @@ impl EncoderState {
             self.needs_barrier = true;
         }
         self.next_outputs.push(addr);
-        if self.seen_outputs.insert(addr) {
-            self.all_outputs.push(addr);
-        }
     }
 
     /// To be called right before a dispatch is encoded: returns whether a barrier has to be
@@ -273,19 +264,12 @@ impl EncoderState {
         barrier
     }
 
-    /// The buffers this encoder wrote so far (each once, in the order of the first write).
-    pub(crate) fn outputs(&self) -> &[usize] {
-        &self.all_outputs
-    }
-
     /// Forgets everything, for the next encoder. The tables keep their size.
     pub(crate) fn reset(&mut self) {
         self.outputs.clear();
         self.inputs.clear();
-        self.seen_outputs.clear();
         self.next_outputs.clear();
         self.next_inputs.clear();
-        self.all_outputs.clear();
         self.needs_barrier = false;
     }
 }
@@ -403,7 +387,7 @@ mod tests {
 
     /// Random programs of dispatches (0 to 5 buffers read, 0 to 3 written, drawn from a pool of
     /// 2 to 60 buffers so that all three kinds of hazard are common) must get a barrier in
-    /// exactly the same places as with the original tracker, and the same set of written buffers.
+    /// exactly the same places as with the original tracker.
     #[test]
     fn tracker_decides_like_the_hash_set_tracker() {
         let mut rng = StdRng::seed_from_u64(42);
@@ -412,7 +396,6 @@ mod tests {
             let pool = rng.random_range(2..60usize);
             let mut tracker = EncoderState::new();
             let mut reference = Reference::default();
-            let mut written = HashSet::new();
             // some trials have long barrier-free runs, to grow the tables of a segment
             let reads_max = if trial % 10 == 0 { 2 } else { 5 };
             for _ in 0..rng.random_range(1..400) {
@@ -425,20 +408,12 @@ mod tests {
                     let ptr = 0x7000_0000 + 256 * rng.random_range(0..pool);
                     tracker.write(ptr);
                     reference.write(ptr);
-                    written.insert(ptr);
                 }
                 let (got, want) = (tracker.dispatch(), reference.dispatch());
                 assert_eq!(got, want, "trial {trial}");
                 total_barriers += got as usize;
                 total_dispatches += 1;
             }
-            let outputs: HashSet<usize> = tracker.outputs().iter().copied().collect();
-            assert_eq!(outputs, written, "trial {trial}");
-            assert_eq!(
-                outputs.len(),
-                tracker.outputs().len(),
-                "outputs are listed once"
-            );
         }
         // the programs exercise both outcomes
         assert!(
@@ -503,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn a_barrier_forgets_the_segment_but_not_the_encoder_outputs() {
+    fn a_reset_state_starts_a_new_encoder() {
         let mut t = EncoderState::new();
         for i in 0..100usize {
             // a chain: every dispatch reads what the previous one wrote
@@ -511,13 +486,13 @@ mod tests {
             t.write(0x1000 + 16 * (i + 1));
             assert_eq!(t.dispatch(), i > 0);
         }
-        assert_eq!(t.outputs().len(), 100);
         t.reset();
-        assert!(t.outputs().is_empty());
-        // a reset state starts a new encoder: no segment, nothing written
-        t.read(0x1000 + 16 * 50);
-        t.write(0x1000 + 16 * 51);
+        // no segment: the buffer written before the reset is not a hazard
+        t.read(0x1000 + 16 * 100);
+        t.write(0x1000 + 16 * 101);
         assert!(!t.dispatch());
-        assert_eq!(t.outputs(), &[0x1000 + 16 * 51]);
+        t.read(0x1000 + 16 * 101);
+        t.write(0x1000 + 16 * 102);
+        assert!(t.dispatch());
     }
 }

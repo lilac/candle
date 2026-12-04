@@ -3047,39 +3047,6 @@ fn reuse_after_queued_work(poison: Option<u8>) -> (usize, AllocatorStats) {
     (iterations, alloc.stats())
 }
 
-/// Encoders forget the buffers they wrote once their command buffer has completed (compute and
-/// blit alike), without anything having to clear the map from the outside.
-#[test]
-fn commands_forget_outputs_of_completed_encoders() {
-    let dev = device();
-    let kernels = Kernels::new();
-    let commands = commands(&dev);
-    let len = 1024;
-    let a = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
-    let b = dev.new_buffer(len * 4, RESOURCE_OPTIONS).unwrap();
-    {
-        let encoder = commands.command_encoder().unwrap();
-        call_const_fill(&dev, &encoder, &kernels, "fill_f32", len, &a, 3f32).unwrap();
-    }
-    {
-        let mut blit = commands.blit_command_encoder().unwrap();
-        blit.copy_from_buffer(&a, 0, &b, 0, len * 4);
-    }
-    assert!(commands.tracked_outputs() >= 2);
-    commands.wait_until_completed().unwrap();
-    assert!(read_to_vec::<f32>(&b, len).iter().all(|&v| v == 3.0));
-    // The completion handlers run on a Metal thread shortly after the command buffer completes.
-    let start = std::time::Instant::now();
-    while commands.tracked_outputs() != 0 {
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "{} outputs are still tracked",
-            commands.tracked_outputs()
-        );
-        thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
 #[test]
 fn submission_clock_follows_encoded_and_completed_work() {
     let dev = device();
@@ -3464,19 +3431,54 @@ fn run_random_program(
 /// and encoders (50 dispatches each by default).
 #[test]
 fn random_dependency_programs_match_a_serial_reference() {
-    random_dependency_programs(1 << 20, 24, 3);
+    random_dependency_programs(1 << 20, 24, 3, None, None);
 }
 
 /// The same with small dispatches, many programs and a few buffers, where hazards are dense.
 #[test]
 fn random_dependency_programs_over_few_small_buffers() {
-    random_dependency_programs(4096, 60, 4);
+    random_dependency_programs(4096, 60, 4, None, None);
 }
 
-fn random_dependency_programs(len: usize, programs: usize, max_buffers: usize) {
+/// The same with a command buffer, and so an encoder, for every dispatch (and for every two):
+/// the order of the encoders then depends on nothing but the fences between them.
+#[test]
+fn random_dependency_programs_with_tiny_command_buffers() {
+    random_dependency_programs(1 << 18, 12, 3, Some((1, 1)), None);
+    random_dependency_programs(4096, 40, 4, Some((2, 1)), None);
+    random_dependency_programs(1 << 16, 20, 5, Some((5, 3)), None);
+}
+
+/// The same while the fence that orders the encoders is replaced by a new one every few
+/// encoders (it is after 2^20 updates, a few minutes of decoding): the first encoder after a
+/// replacement must still wait for the last update of the old fence.
+#[test]
+fn random_dependency_programs_across_fence_rotations() {
+    random_dependency_programs(1 << 18, 12, 3, Some((1, 1)), Some(3));
+    random_dependency_programs(4096, 40, 4, Some((2, 1)), Some(1));
+    random_dependency_programs(1 << 16, 20, 5, Some((5, 3)), Some(2));
+}
+
+fn random_dependency_programs(
+    len: usize,
+    programs: usize,
+    max_buffers: usize,
+    limits: Option<(usize, usize)>,
+    rotate_fence_every: Option<usize>,
+) {
     let dev = device();
     let kernels = Kernels::new();
-    let commands = commands(&dev);
+    let commands = match limits {
+        None => commands(&dev),
+        Some((per_buffer, first)) => {
+            let queue = dev.new_command_queue().unwrap();
+            let residency_set = ResidencySet::new(&dev);
+            Commands::with_limits(queue, &residency_set, per_buffer, first).unwrap()
+        }
+    };
+    if let Some(every) = rotate_fence_every {
+        commands.set_fence_rotation(every);
+    }
     let mut rng = rng();
     for p in 0..programs {
         let buffers = rng.random_range(max_buffers.min(2)..=max_buffers + 3);
@@ -3491,12 +3493,19 @@ fn random_dependency_programs(len: usize, programs: usize, max_buffers: usize) {
         for (b, (g, e)) in got.iter().zip(&expected).enumerate() {
             if let Some(i) = g.iter().zip(e).position(|(x, y)| x != y) {
                 panic!(
-                    "program {p} ({buffers} buffers, {steps} steps): buffer {b} differs at element {i}: \
+                    "program {p} ({buffers} buffers, {steps} steps, limits {limits:?}): buffer {b} differs at element {i}: \
                      got {} expected {}\n{program:?}",
                     g[i], e[i]
                 );
             }
         }
+    }
+    if rotate_fence_every.is_some() {
+        assert!(
+            commands.fence_rotations() > 100,
+            "{}",
+            commands.fence_rotations()
+        );
     }
 }
 
