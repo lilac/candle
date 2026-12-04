@@ -86,6 +86,9 @@ pub(crate) struct Problem<'a> {
     pub q: &'a CpuQ<'a>,
     /// Activations, `[m, k]` row major.
     pub x: &'a [f32],
+    /// The same activations as the bits of `f16` values, when they are half precision and the CPU
+    /// has the half precision kernel (`qmm_neon_f16`): that kernel reads them instead of `x`.
+    pub x16: Option<&'a [u16]>,
     /// Per-group sums of the activations, `[m, k / group_size]`.
     pub sumx: &'a [f32],
     /// Number of activation rows.
@@ -218,6 +221,8 @@ unsafe fn run_columns<const BITS: usize, O: FloatElem>(
 use super::qmm_avx2 as simd;
 #[cfg(target_arch = "aarch64")]
 use super::qmm_neon as simd;
+#[cfg(target_arch = "aarch64")]
+use super::qmm_neon_f16 as simd16;
 
 /// Runs the SIMD kernel on up to `simd::MAX_ROWS` activation rows starting at `m0`, returns how
 /// many rows it handled.
@@ -249,7 +254,48 @@ fn simd_block<const BITS: usize>(
         unsafe { simd::row_dot::<BITS, R>(words, sc, bi, p.q.group_size, x, sumx, &mut out) };
         y[..R].copy_from_slice(&out);
     }
+    #[cfg(target_arch = "aarch64")]
+    fn block16<const BITS: usize, const R: usize>(
+        words: &[u32],
+        sc: &[f32],
+        bi: &[f32],
+        (p, x16): (&Problem, &[u16]),
+        m0: usize,
+        y: &mut [f32],
+    ) {
+        let (k, gpr) = (p.q.k, sc.len());
+        let x: [&[u16]; R] = std::array::from_fn(|i| &x16[(m0 + i) * k..(m0 + i + 1) * k]);
+        let sumx: [&[f32]; R] =
+            std::array::from_fn(|i| &p.sumx[(m0 + i) * gpr..(m0 + i + 1) * gpr]);
+        let mut out = [0f32; R];
+        // SAFETY: `x16` is only set when `simd16::available()` (checked in `matmul_cpu`), and the
+        // slice lengths are asserted inside.
+        unsafe { simd16::row_dot::<BITS, R>(words, sc, bi, p.q.group_size, x, sumx, &mut out) };
+        y[..R].copy_from_slice(&out);
+    }
     debug_assert!(m0 + remaining.min(simd::MAX_ROWS) <= p.m && p.x.len() >= p.m * p.q.k);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(x16) = p.x16 {
+        let a = (p, x16);
+        return match remaining.min(simd::MAX_ROWS) {
+            8.. => {
+                block16::<BITS, 8>(words, sc, bi, a, m0, y);
+                8
+            }
+            4.. => {
+                block16::<BITS, 4>(words, sc, bi, a, m0, y);
+                4
+            }
+            2 | 3 => {
+                block16::<BITS, 2>(words, sc, bi, a, m0, y);
+                2
+            }
+            _ => {
+                block16::<BITS, 1>(words, sc, bi, a, m0, y);
+                1
+            }
+        };
+    }
     match remaining.min(simd::MAX_ROWS) {
         #[cfg(target_arch = "aarch64")]
         8.. => {
@@ -475,6 +521,7 @@ mod tests {
                             let p = Problem {
                                 q: &q,
                                 x: &x,
+                                x16: None,
                                 sumx: &sumx,
                                 m,
                                 rows,
@@ -541,6 +588,7 @@ mod tests {
                 let p = Problem {
                     q: &q,
                     x: &x[..m * k],
+                    x16: None,
                     sumx: &sumx[..m * gpr],
                     m,
                     rows: None,
@@ -553,6 +601,68 @@ mod tests {
             for m in [1usize, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31] {
                 let part = run(m);
                 assert_eq!(part[..], full[..m * n], "{kernel:?} m={m}");
+            }
+        }
+    }
+
+    /// The half precision kernel computes the same bits as the f32 kernel on activations that are
+    /// half precision values, for every width, group size and number of rows.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_half_precision_kernel_is_bit_exact_with_the_f32_kernel() {
+        use half::f16;
+        if !super::super::qmm_neon_f16::available() {
+            return;
+        }
+        let mut rng = Rng(8);
+        for bits in [1usize, 2, 3, 4, 5, 6, 8] {
+            for group in [32usize, 64, 128] {
+                let (n, k) = (9usize, 384usize);
+                let (gpr, rw) = (k / group, k * bits / 32);
+                let words: Vec<u32> = (0..n * rw).map(|_| rng.next() as u32).collect();
+                let scales: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32() * 0.1).collect();
+                let biases: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32()).collect();
+                let q = CpuQ {
+                    bits,
+                    group_size: group,
+                    n,
+                    k,
+                    words: &words,
+                    scales: FloatSlice::F32(&scales),
+                    biases: FloatSlice::F32(&biases),
+                };
+                for m in [1usize, 2, 3, 4, 5, 8, 9, 13, 16, 20] {
+                    // activations of every magnitude (half precision denormals included)
+                    let x16: Vec<f16> = (0..m * k)
+                        .map(|i| {
+                            let e = [1.0f32, 1e-3, 30.0, 1e-6][i % 4];
+                            f16::from_f32(rng.normal_f32() * e)
+                        })
+                        .collect();
+                    let x: Vec<f32> = x16.iter().map(|v| v.to_f32()).collect();
+                    let bits16: Vec<u16> = x16.iter().map(|v| v.to_bits()).collect();
+                    let sumx = group_sums(&x, m, k, group);
+                    let run = |x16: Option<&[u16]>| {
+                        let p = Problem {
+                            q: &q,
+                            x: &x,
+                            x16,
+                            sumx: &sumx,
+                            m,
+                            rows: None,
+                        };
+                        let mut out = vec![0f32; m * n];
+                        qmm_with(Kernel::Simd, &p, &mut out).unwrap();
+                        out
+                    };
+                    let (want, got) = (run(None), run(Some(&bits16)));
+                    assert!(
+                        want.iter()
+                            .zip(&got)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "bits={bits} group={group} m={m}"
+                    );
+                }
             }
         }
     }
@@ -652,6 +762,7 @@ mod tests {
                         let p = Problem {
                             q,
                             x: &x,
+                            x16: None,
                             sumx: &sumx,
                             m,
                             rows: None,

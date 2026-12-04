@@ -106,12 +106,15 @@
 //!
 //! CPU tensors use dedicated multi-threaded kernels that decode the packed weights one
 //! quantization group at a time and never materialize the dequantized matrix: portable Rust
-//! everywhere, NEON on aarch64 and AVX2 + FMA on x86_64 (selected at run time). Setting the
-//! environment variable `CANDLE_AFFINE_PORTABLE=1` forces the portable kernel, and
-//! `CANDLE_AFFINE_ASSUME_AVX2=1` assumes AVX2 and FMA on x86_64 without asking the CPU (Rosetta 2
-//! executes AVX2 code but does not report it). The threads are those of the barrier pool of
-//! candle-core (`CANDLE_NUM_THREADS`, `RAYON_NUM_THREADS`): a product of a model step takes
-//! microseconds, a fork/join through rayon pays more than that to wake its sleeping workers.
+//! everywhere, NEON on aarch64 and AVX2 + FMA on x86_64 (selected at run time). On aarch64 CPUs
+//! with the half precision extensions (FEAT_FP16 and FEAT_FHM) and half precision activations a
+//! kernel with the widening FMLAL is used, which gives the same bits as the f32 NEON kernel in
+//! less time (`CANDLE_AFFINE_NO_FP16=1` turns it off). Setting the environment variable
+//! `CANDLE_AFFINE_PORTABLE=1` forces the portable kernel, and `CANDLE_AFFINE_ASSUME_AVX2=1`
+//! assumes AVX2 and FMA on x86_64 without asking the CPU (Rosetta 2 executes AVX2 code but does
+//! not report it). The threads are those of the barrier pool of candle-core
+//! (`CANDLE_NUM_THREADS`, `RAYON_NUM_THREADS`): a product of a model step takes microseconds, a
+//! fork/join through rayon pays more than that to wake its sleeping workers.
 //!
 //! Metal tensors (feature `metal`) use dedicated GPU kernels (`candle_metal_kernels`) for every
 //! operation: matrix-vector kernels for one activation row and for a few (the weights are read once
@@ -172,6 +175,8 @@ mod qmm;
 mod qmm_avx2;
 #[cfg(target_arch = "aarch64")]
 mod qmm_neon;
+#[cfg(target_arch = "aarch64")]
+mod qmm_neon_f16;
 mod quantize;
 
 use candle::{bail, DType, Device, Result, Tensor};
@@ -647,10 +652,24 @@ impl AffineQTensor {
         with_scratch(m * k, m * groups, |xf, sumx| {
             x_to_f32(x.dtype(), &xs, xl, xf)?;
             qmm::group_sums_into(xf, m, k, self.group_size, sumx);
+            // Half precision activations are read as such by the half precision kernel.
+            #[cfg(target_arch = "aarch64")]
+            let x16 = if x.dtype() == DType::F16
+                && qmm::Kernel::best() == qmm::Kernel::Simd
+                && qmm_neon_f16::available()
+            {
+                use half::slice::HalfFloatSliceExt;
+                Some(cpu_slice::<f16>(&xs, xl)?.reinterpret_cast())
+            } else {
+                None
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let x16 = None;
             self.with_cpu(|q| {
                 let p = qmm::Problem {
                     q,
                     x: xf,
+                    x16,
                     sumx,
                     m,
                     rows,
