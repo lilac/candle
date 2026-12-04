@@ -59,6 +59,34 @@ impl Source {
         Source::Sdpa,
     ];
 
+    /// The name of the variant, as it is written in manifests of pipelines.
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Affine => "Affine",
+            Source::AffineQuantized => "AffineQuantized",
+            Source::Binary => "Binary",
+            Source::Cast => "Cast",
+            Source::Conv => "Conv",
+            Source::Fill => "Fill",
+            Source::Gemm => "Gemm",
+            Source::Gemv => "Gemv",
+            Source::Indexing => "Indexing",
+            Source::MlxSort => "MlxSort",
+            Source::Quantized => "Quantized",
+            Source::Random => "Random",
+            Source::Reduce => "Reduce",
+            Source::Sort => "Sort",
+            Source::Ternary => "Ternary",
+            Source::Unary => "Unary",
+            Source::Sdpa => "Sdpa",
+        }
+    }
+
+    /// The source with this [`name`](Self::name).
+    pub fn from_name(name: &str) -> Option<Source> {
+        Source::ALL.into_iter().find(|s| s.name() == name)
+    }
+
     /// The name of the `.metal` file that holds the source, without the extension. The libraries
     /// that are compiled ahead of time are identified by it.
     pub const fn file_stem(self) -> &'static str {

@@ -1,3 +1,4 @@
+use crate::pipeline_spec::{write_manifest, PipelineSpec};
 use crate::source::{
     AFFINE, AFFINE_QUANTIZED, BINARY, CAST, CONV, FILL, GEMV, INDEXING, MLX_GEMM, MLX_SORT,
     QUANTIZED, RANDOM, REDUCE, SDPA, SORT, TERNARY, UNARY,
@@ -11,7 +12,7 @@ use objc2::available;
 use objc2::rc::Retained;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -148,6 +149,20 @@ pub struct KernelsStats {
     pub pipeline_time: Duration,
 }
 
+/// What [`Kernels::prewarm`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrewarmReport {
+    /// The pipelines that were asked for.
+    pub requested: usize,
+    /// The pipelines that did not exist yet and were created.
+    pub created: usize,
+    /// The pipelines that could not be created (a function that the library does not have, for
+    /// instance, in a manifest of another version of the crate).
+    pub failed: usize,
+    /// Wall time of the whole call.
+    pub elapsed: Duration,
+}
+
 #[derive(Debug, Default)]
 struct Counters {
     source_libraries: AtomicU64,
@@ -212,6 +227,8 @@ pub struct Kernels {
     pipelines: Cache<PipelineKey, ComputePipeline>,
     counters: Counters,
     use_aot: bool,
+    /// The pipelines in the order in which they were created, for the manifest.
+    created: Mutex<Vec<PipelineKey>>,
 }
 
 impl Default for Kernels {
@@ -237,6 +254,7 @@ impl Kernels {
             pipelines: Cache::default(),
             counters: Counters::default(),
             use_aot,
+            created: Mutex::new(Vec::new()),
         }
     }
 
@@ -421,6 +439,9 @@ impl Kernels {
                     &self.counters.pipeline_nanos,
                     elapsed,
                 );
+                self.created
+                    .lock()?
+                    .push((*source, *defines, name.clone(), constants.clone()));
                 if log_compile() {
                     eprintln!(
                         "candle-metal: pipeline {source:?}{} {}{} created in {:.1} ms",
@@ -435,6 +456,80 @@ impl Kernels {
         )
     }
 
+    /// The pipelines that were created so far, in the order of their creation.
+    pub fn used_pipelines(&self) -> Vec<PipelineSpec> {
+        let created = self.created.lock().map(|c| c.clone()).unwrap_or_default();
+        created
+            .into_iter()
+            .map(|(source, defines, name, constants)| PipelineSpec {
+                source,
+                defines: defines.map(str::to_string),
+                name: name.as_ref().to_string(),
+                constants: constants.map(|c| c.values().to_vec()).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// The pipelines that were created so far as the text of a manifest (see
+    /// [`PipelineSpec`]), to be given to [`parse_manifest`] and [`Kernels::prewarm`] by the next
+    /// run of the program.
+    pub fn manifest(&self) -> String {
+        write_manifest(&self.used_pipelines())
+    }
+
+    /// Creates the pipelines of `specs` that do not exist yet, on `threads` threads at the same
+    /// time. A program that knows which kernels it is going to use (it recorded them with
+    /// [`Kernels::manifest`] in an earlier run) can do this on a background thread while it
+    /// loads its weights: the Metal compiler works for all the threads at once, and what takes a
+    /// second when the kernels are created one by one as the model needs them takes the time of
+    /// the slowest one. Pipelines that cannot be created are counted in the report and skipped;
+    /// they are tried again, and fail again, when something uses them.
+    pub fn prewarm(
+        &self,
+        device: &Device,
+        specs: &[PipelineSpec],
+        threads: usize,
+    ) -> PrewarmReport {
+        let start = Instant::now();
+        // The slowest libraries to compile (the biggest sources) first, so that they are not
+        // the last to start when the libraries are not precompiled.
+        let mut order: Vec<&PipelineSpec> = specs.iter().collect();
+        order.sort_by_key(|spec| std::cmp::Reverse(self.get_library_source(spec.source).len()));
+        let next = AtomicUsize::new(0);
+        let created = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let workers = threads.clamp(1, order.len().max(1));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(spec) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let key = (
+                            spec.source,
+                            spec.defines.as_deref().map(intern),
+                            KernelName::from(spec.name.clone()),
+                            spec.constant_values(),
+                        );
+                        let existed = self.pipelines.get(&key).ok().flatten().is_some();
+                        let (source, defines, name, constants) = key;
+                        match self
+                            .load_pipeline_with_defines(device, source, defines, name, constants)
+                        {
+                            Ok(_) if !existed => created.fetch_add(1, Ordering::Relaxed),
+                            Ok(_) => 0,
+                            Err(_) => failed.fetch_add(1, Ordering::Relaxed),
+                        };
+                    }
+                });
+            }
+        });
+        PrewarmReport {
+            requested: specs.len(),
+            created: created.into_inner(),
+            failed: failed.into_inner(),
+            elapsed: start.elapsed(),
+        }
+    }
+
     /// Load the give pipeline
     /// loads the library from source, then gets the function [`name`] from
     /// that source (without constants)
@@ -446,6 +541,19 @@ impl Kernels {
     ) -> Result<ComputePipeline, MetalKernelError> {
         self.load_pipeline_with_constants(device, source, name, None)
     }
+}
+
+/// The text of definitions, as a string that lives for as long as the program: the same string
+/// for the same text, so there is one leaked string per distinct specialization at most.
+fn intern(text: &str) -> &'static str {
+    static STRINGS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut strings = STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = strings.iter().find(|s| **s == text) {
+        return s;
+    }
+    let s: &'static str = Box::leak(text.to_string().into_boxed_str());
+    strings.push(s);
+    s
 }
 
 /// ` [#define A 1, #define B 2]` for the log line of a library specialized by definitions.
@@ -572,6 +680,78 @@ pub(crate) mod tests {
         assert_eq!(stats.pipelines, 2);
         assert!(stats.source_library_time + stats.aot_library_time > Duration::ZERO);
         assert!(stats.pipeline_time > Duration::ZERO);
+    }
+
+    #[test]
+    fn a_manifest_of_the_used_pipelines_prewarms_a_new_kernels() {
+        let device = Device::system_default().unwrap();
+        let used = Kernels::new();
+        let constants = || {
+            Some(ConstantValues::new(vec![
+                (20, crate::Value::Bool(true)),
+                (22, crate::Value::Bool(false)),
+            ]))
+        };
+        used.load_pipeline(&device, Source::Unary, "cos_f32")
+            .unwrap();
+        used.load_pipeline(&device, Source::Binary, "badd_f32")
+            .unwrap();
+        used.load_pipeline(&device, Source::Reduce, "fast_sum_f32")
+            .unwrap();
+        used.load_pipeline_with_constants(
+            &device,
+            Source::Sdpa,
+            "sdpa_vector_float16_t_128",
+            constants(),
+        )
+        .unwrap();
+        used.load_pipeline_with_defines(
+            &device,
+            Source::AffineQuantized,
+            Some("#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n"),
+            "affine_dequantize",
+            None,
+        )
+        .unwrap();
+        // creating the same pipeline again does not list it twice
+        used.load_pipeline(&device, Source::Unary, "cos_f32")
+            .unwrap();
+        let specs = used.used_pipelines();
+        assert_eq!(specs.len(), 5);
+        let (read_back, rejected) = crate::parse_manifest(&used.manifest());
+        assert!(rejected.is_empty());
+        assert_eq!(read_back, specs);
+
+        // a function that does not exist is reported, the others are created
+        let mut wanted = read_back;
+        wanted.push(PipelineSpec {
+            source: Source::Unary,
+            defines: None,
+            name: "no_such_kernel".to_string(),
+            constants: Vec::new(),
+        });
+        let fresh = Kernels::new();
+        let report = fresh.prewarm(&device, &wanted, 4);
+        assert_eq!(report.requested, 6);
+        assert_eq!(report.created, 5);
+        assert_eq!(report.failed, 1);
+        assert_eq!(fresh.stats().pipelines, 5);
+        // everything the first one used exists now; asking again creates nothing
+        fresh
+            .load_pipeline(&device, Source::Unary, "cos_f32")
+            .unwrap();
+        fresh
+            .load_pipeline_with_constants(
+                &device,
+                Source::Sdpa,
+                "sdpa_vector_float16_t_128",
+                constants(),
+            )
+            .unwrap();
+        assert_eq!(fresh.stats().pipelines, 5);
+        let again = fresh.prewarm(&device, &wanted, 2);
+        assert_eq!((again.created, again.failed), (0, 1));
+        assert_eq!(fresh.used_pipelines().len(), 5);
     }
 
     #[test]

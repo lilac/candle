@@ -124,6 +124,11 @@ impl ConstantValues {
         Self(values)
     }
 
+    /// The `(function constant index, value)` pairs.
+    pub fn values(&self) -> &[(usize, Value)] {
+        &self.0
+    }
+
     fn function_constant_values(&self) -> FunctionConstantValues {
         let f = FunctionConstantValues::new();
         for (index, value) in &self.0 {
