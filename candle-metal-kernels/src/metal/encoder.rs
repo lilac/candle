@@ -6,9 +6,10 @@ use objc2::{
     runtime::ProtocolObject,
 };
 use objc2_foundation::{NSRange, NSString};
+#[cfg(feature = "debug-labels")]
+use objc2_metal::MTLCommandEncoder as _;
 use objc2_metal::{
-    MTLBarrierScope, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder,
-    MTLComputeCommandEncoder, MTLSize,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLCommandBuffer, MTLComputeCommandEncoder, MTLSize,
 };
 use std::{
     cell::RefCell,
@@ -161,10 +162,19 @@ impl ComputeCommandEncoder {
         self.raw.setComputePipelineState(pipeline.as_ref());
     }
 
+    /// Labels the encoder (shown in Xcode captures and Instruments).
+    ///
+    /// The encoder is shared by every dispatch of a command buffer (50 by default), so the label
+    /// of one operation names all of them, and setting it (an `NSString`, an autorelease pool and
+    /// a driver call) is host time spent on every operation. It therefore only takes effect with
+    /// the `debug-labels` feature, which also scopes a debug group around every dispatch, a label
+    /// that is attributed correctly.
     pub fn set_label(&self, label: &str) {
-        // The driver may turn the label into a C string, which is autoreleased: scope a pool,
-        // this is called for every op.
-        autoreleasepool(|_| self.raw.setLabel(Some(&NSString::from_str(label))))
+        #[cfg(feature = "debug-labels")]
+        // The driver may turn the label into a C string, which is autoreleased: scope a pool.
+        autoreleasepool(|_| self.raw.setLabel(Some(&NSString::from_str(label))));
+        #[cfg(not(feature = "debug-labels"))]
+        let _ = label;
     }
 }
 
