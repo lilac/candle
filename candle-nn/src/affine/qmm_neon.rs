@@ -15,11 +15,11 @@ pub(crate) const MAX_ROWS: usize = 8;
 
 /// Byte shuffle tables turning the bytes of one 32-value chunk into `u16` lanes that contain the
 /// values (each value straddles at most two bytes) and the right shifts that align them.
-struct Tables<const BITS: usize>;
+pub(super) struct Tables<const BITS: usize>;
 
 impl<const BITS: usize> Tables<BITS> {
     /// For vector `v` (values `8v..8v+8`) and lane `l`: the two bytes holding value `8v + l`.
-    const IDX: [[u8; 16]; 4] = {
+    pub(super) const IDX: [[u8; 16]; 4] = {
         let mut t = [[0u8; 16]; 4];
         let mut v = 0;
         while v < 4 {
@@ -35,7 +35,7 @@ impl<const BITS: usize> Tables<BITS> {
         t
     };
     /// Negative shift counts (`vshlq_u16` shifts right for negative counts) per lane.
-    const SHIFT: [[i16; 8]; 4] = {
+    pub(super) const SHIFT: [[i16; 8]; 4] = {
         let mut t = [[0i16; 8]; 4];
         let mut v = 0;
         while v < 4 {
@@ -81,7 +81,7 @@ fn widen_u16(v: uint16x8_t) -> [float32x4_t; 2] {
 /// `p` must be valid for reads of `4 * BITS` bytes.
 #[inline]
 #[target_feature(enable = "neon")]
-unsafe fn load_chunk<const BITS: usize>(p: *const u8) -> uint8x16x2_t {
+pub(super) unsafe fn load_chunk<const BITS: usize>(p: *const u8) -> uint8x16x2_t {
     let zero = vdupq_n_u8(0);
     let (lo, hi) = match BITS {
         1 => (
