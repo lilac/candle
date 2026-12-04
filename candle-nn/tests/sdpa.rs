@@ -1626,3 +1626,362 @@ mod metal_sdpa_tests {
         Ok(())
     }
 }
+
+/// `candle_nn::ops::sdpa` against an f64 reference on every device of the build: no mask, causal,
+/// additive masks of every broadcast shape with removed keys, strided views of a longer cache,
+/// grouped-query heads, softcapping, and queries that see no key.
+mod sdpa_reference_tests {
+    use candle::{test_device, DType, Device, Result, Tensor};
+
+    fn noise(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0 * scale
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Mask {
+        None,
+        Causal,
+        /// `[b, 1, q, kv]` with removed keys and finite entries.
+        Rows,
+        /// `[1, 1, 1, kv]`.
+        Keys,
+        /// `[b, h, q, kv]`.
+        Full,
+    }
+
+    struct Case {
+        b: usize,
+        h: usize,
+        hk: usize,
+        q: usize,
+        kv: usize,
+        d: usize,
+        mask: Mask,
+        softcap: f32,
+        /// K and V are views of a cache with this many more positions.
+        slack: usize,
+    }
+
+    /// The additive mask (`-inf` removes a key) for `case`, `[mb, mh, mq, kv]` values.
+    fn mask_values(c: &Case) -> (Vec<usize>, Vec<f32>) {
+        let (mb, mh, mq) = match c.mask {
+            Mask::Rows => (c.b, 1, c.q),
+            Mask::Keys => (1, 1, 1),
+            Mask::Full => (c.b, c.h, c.q),
+            _ => (1, 1, 1),
+        };
+        let mut v = noise(mb * mh * mq * c.kv, 11, 0.5);
+        for (i, x) in v.iter_mut().enumerate() {
+            // remove about a third of the keys, but never the first one of a row
+            if i % c.kv != 0 && (i * 5 + i / c.kv * 3).is_multiple_of(3) {
+                *x = f32::NEG_INFINITY;
+            }
+        }
+        (vec![mb, mh, mq, c.kv], v)
+    }
+
+    fn reference(
+        c: &Case,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        mask: &[f32],
+        mdims: &[usize],
+    ) -> Vec<f32> {
+        let g = c.h / c.hk;
+        let scale = 1.0 / (c.d as f64).sqrt();
+        let mut out = vec![0f32; c.b * c.h * c.q * c.d];
+        for bi in 0..c.b {
+            for head in 0..c.h {
+                let kvh = head / g;
+                for ti in 0..c.q {
+                    let mut s = vec![f64::NEG_INFINITY; c.kv];
+                    for (j, sj) in s.iter_mut().enumerate() {
+                        let add = match c.mask {
+                            Mask::None => 0.0,
+                            Mask::Causal => {
+                                if j + c.q > ti + c.kv {
+                                    continue;
+                                }
+                                0.0
+                            }
+                            _ => {
+                                let (mb, mh, mq) = (mdims[0], mdims[1], mdims[2]);
+                                let at = ((if mb == 1 { 0 } else { bi } * mh
+                                    + if mh == 1 { 0 } else { head })
+                                    * mq
+                                    + if mq == 1 { 0 } else { ti })
+                                    * c.kv
+                                    + j;
+                                mask[at] as f64
+                            }
+                        };
+                        if add == f64::NEG_INFINITY {
+                            continue;
+                        }
+                        let dot: f64 = (0..c.d)
+                            .map(|x| {
+                                q[((bi * c.h + head) * c.q + ti) * c.d + x] as f64
+                                    * k[((bi * c.hk + kvh) * c.kv + j) * c.d + x] as f64
+                            })
+                            .sum();
+                        let mut score = dot * scale;
+                        if c.softcap != 1.0 {
+                            let cap = c.softcap as f64;
+                            score = cap * (score / cap).tanh();
+                        }
+                        *sj = score + add;
+                    }
+                    let max = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    if max == f64::NEG_INFINITY {
+                        continue;
+                    }
+                    let e: Vec<f64> = s.iter().map(|x| (x - max).exp()).collect();
+                    let sum: f64 = e.iter().sum();
+                    for x in 0..c.d {
+                        let o: f64 = (0..c.kv)
+                            .map(|j| {
+                                e[j] / sum * v[((bi * c.hk + kvh) * c.kv + j) * c.d + x] as f64
+                            })
+                            .sum();
+                        out[((bi * c.h + head) * c.q + ti) * c.d + x] = o as f32;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn run(device: &Device, c: &Case, dtype: DType, tol: f32) -> Result<()> {
+        let to = |v: &[f32], dims: &[usize]| -> Result<Tensor> {
+            Tensor::from_vec(v.to_vec(), dims.to_vec(), device)?.to_dtype(dtype)
+        };
+        let q = to(&noise(c.b * c.h * c.q * c.d, 1, 1.0), &[c.b, c.h, c.q, c.d])?;
+        // K and V are `kv` positions of a cache of `kv + slack`
+        let cache_k = to(
+            &noise(c.b * c.hk * (c.kv + c.slack) * c.d, 2, 1.0),
+            &[c.b, c.hk, c.kv + c.slack, c.d],
+        )?;
+        let cache_v = to(
+            &noise(c.b * c.hk * (c.kv + c.slack) * c.d, 3, 1.0),
+            &[c.b, c.hk, c.kv + c.slack, c.d],
+        )?;
+        let (k, v) = (cache_k.narrow(2, 0, c.kv)?, cache_v.narrow(2, 0, c.kv)?);
+        let (mdims, mvals) = mask_values(c);
+        let mask = match c.mask {
+            Mask::Rows | Mask::Keys | Mask::Full => Some(to(&mvals, &mdims)?),
+            _ => None,
+        };
+        let scale = 1.0 / (c.d as f32).sqrt();
+        let got = candle_nn::ops::sdpa(
+            &q,
+            &k,
+            &v,
+            mask.as_ref(),
+            matches!(c.mask, Mask::Causal),
+            scale,
+            c.softcap,
+        )?;
+        assert_eq!(got.dims(), &[c.b, c.h, c.q, c.d]);
+        assert_eq!(got.dtype(), dtype);
+        // the reference sees the values the dtype can hold
+        let host = |t: &Tensor| -> Result<Vec<f32>> {
+            t.to_dtype(DType::F32)?
+                .contiguous()?
+                .flatten_all()?
+                .to_vec1()
+        };
+        let mask_ref = mask.as_ref().map(host).transpose()?.unwrap_or_default();
+        let want = reference(c, &host(&q)?, &host(&k)?, &host(&v)?, &mask_ref, &mdims);
+        let got = host(&got)?;
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(worst <= tol, "{:?} {dtype:?}: max error {worst}", c.mask);
+        Ok(())
+    }
+
+    fn tolerance(device: &Device, dtype: DType) -> f32 {
+        match (dtype, device.is_cpu()) {
+            (DType::F32, true) => 2e-5,
+            (DType::F32, false) => 1e-4,
+            _ => 8e-3,
+        }
+    }
+
+    fn all_cases(device: &Device) -> Result<()> {
+        let cases = [
+            // a decode step of a Qwen3 model: one query, grouped heads
+            Case {
+                b: 2,
+                h: 16,
+                hk: 8,
+                q: 1,
+                kv: 33,
+                d: 128,
+                mask: Mask::None,
+                softcap: 1.0,
+                slack: 0,
+            },
+            // a cache longer than the keys that are used (a preallocated arena)
+            Case {
+                b: 1,
+                h: 16,
+                hk: 8,
+                q: 1,
+                kv: 21,
+                d: 128,
+                mask: Mask::None,
+                softcap: 1.0,
+                slack: 40,
+            },
+            // prefill, with and without a past
+            Case {
+                b: 1,
+                h: 16,
+                hk: 8,
+                q: 24,
+                kv: 24,
+                d: 128,
+                mask: Mask::Causal,
+                softcap: 1.0,
+                slack: 0,
+            },
+            Case {
+                b: 1,
+                h: 4,
+                hk: 2,
+                q: 5,
+                kv: 40,
+                d: 64,
+                mask: Mask::Causal,
+                softcap: 1.0,
+                slack: 8,
+            },
+            // beam search: the rows of a step are the queries of one batch row, each with its own mask
+            Case {
+                b: 1,
+                h: 16,
+                hk: 8,
+                q: 8,
+                kv: 70,
+                d: 128,
+                mask: Mask::Rows,
+                softcap: 1.0,
+                slack: 0,
+            },
+            Case {
+                b: 2,
+                h: 4,
+                hk: 4,
+                q: 3,
+                kv: 17,
+                d: 32,
+                mask: Mask::Rows,
+                softcap: 1.0,
+                slack: 0,
+            },
+            Case {
+                b: 2,
+                h: 4,
+                hk: 2,
+                q: 6,
+                kv: 12,
+                d: 64,
+                mask: Mask::Keys,
+                softcap: 1.0,
+                slack: 0,
+            },
+            Case {
+                b: 2,
+                h: 4,
+                hk: 2,
+                q: 6,
+                kv: 12,
+                d: 64,
+                mask: Mask::Full,
+                softcap: 1.0,
+                slack: 0,
+            },
+            Case {
+                b: 1,
+                h: 8,
+                hk: 4,
+                q: 1,
+                kv: 50,
+                d: 128,
+                mask: Mask::None,
+                softcap: 20.0,
+                slack: 0,
+            },
+        ];
+        for c in &cases {
+            for dtype in [DType::F32, DType::F16] {
+                // the tiled Metal kernel does not support softcapping
+                if c.softcap != 1.0 && !device.is_cpu() && c.q > 1 {
+                    continue;
+                }
+                run(device, c, dtype, tolerance(device, dtype))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn masked_queries(device: &Device) -> Result<()> {
+        // the first query sees nothing (every key removed), the second sees one key
+        let (b, h, q, kv, d) = (1usize, 2usize, 2usize, 5usize, 32usize);
+        let qt = Tensor::from_vec(noise(b * h * q * d, 5, 1.0), (b, h, q, d), device)?;
+        let kt = Tensor::from_vec(noise(b * h * kv * d, 6, 1.0), (b, h, kv, d), device)?;
+        let vt = Tensor::from_vec(noise(b * h * kv * d, 7, 1.0), (b, h, kv, d), device)?;
+        let mut m = vec![f32::NEG_INFINITY; q * kv];
+        m[kv + 2] = 0.0;
+        let mask = Tensor::from_vec(m, (1, 1, q, kv), device)?;
+        let out = candle_nn::ops::sdpa(&qt, &kt, &vt, Some(&mask), false, 0.2, 1.0)?;
+        let out = out.flatten_all()?.to_vec1::<f32>()?;
+        for head in 0..h {
+            let first = &out[(head * q) * d..(head * q + 1) * d];
+            assert!(
+                first.iter().all(|&x| x == 0.0),
+                "head {head}: a query without keys gets zeros"
+            );
+            // the second query sees key 2 only, so its output is the value row 2
+            let want = vt
+                .narrow(1, head, 1)?
+                .narrow(2, 2, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let second = &out[(head * q + 1) * d..(head * q + 2) * d];
+            for (a, b) in second.iter().zip(&want) {
+                assert!((a - b).abs() <= 1e-5, "{a} vs {b}");
+            }
+        }
+        Ok(())
+    }
+
+    test_device!(
+        sdpa_matches_the_reference,
+        sdpa_matches_the_reference_cpu,
+        sdpa_matches_the_reference_gpu,
+        sdpa_matches_the_reference_metal
+    );
+    test_device!(
+        masked_queries,
+        masked_queries_cpu,
+        masked_queries_gpu,
+        masked_queries_metal
+    );
+
+    fn sdpa_matches_the_reference(device: &Device) -> Result<()> {
+        all_cases(device)
+    }
+}

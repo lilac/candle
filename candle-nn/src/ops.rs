@@ -1064,14 +1064,117 @@ impl candle::CustomOp3 for Sdpa {
 
     fn cpu_fwd(
         &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+        s3: &CpuStorage,
+        l3: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        candle::bail!("SDPA has no cpu impl")
+        use crate::cpu::sdpa::{sdpa as run, MaskData, MaskView, Problem};
+        use candle::backend::BackendStorage;
+        use CpuStorage as C;
+        let (b, heads, q_len, d) = l1.shape().dims4()?;
+        let (kb, kv_heads, kv_len, kd) = l2.shape().dims4()?;
+        let (vb, vkv_heads, v_len, vd) = l3.shape().dims4()?;
+        if kd != d || vd != d || kb != b || vb != b || vkv_heads != kv_heads || v_len != kv_len {
+            candle::bail!(
+                "sdpa: inconsistent shapes q {:?}, k {:?}, v {:?}",
+                l1.dims(),
+                l2.dims(),
+                l3.dims()
+            );
+        }
+        if kv_heads == 0 || heads % kv_heads != 0 {
+            candle::bail!(
+                "sdpa: {heads} query heads is not a multiple of {kv_heads} key/value heads"
+            );
+        }
+        for l in [l1, l2, l3] {
+            if d > 1 && l.stride()[3] != 1 {
+                candle::bail!("sdpa: the head dimension has to be contiguous");
+            }
+        }
+        // The additive mask, broadcast over the batch, the heads and the queries when their
+        // extent is 1.
+        let mask_sl = self.mask.as_ref().map(|m| m.storage_and_layout());
+        let mask = match &mask_sl {
+            None => None,
+            Some((storage, layout)) => {
+                let md = layout.dims();
+                let ok = md.len() == 4
+                    && (md[0] == 1 || md[0] == b)
+                    && (md[1] == 1 || md[1] == heads)
+                    && (md[2] == 1 || md[2] == q_len)
+                    && md[3] == kv_len
+                    && (md[3] == 1 || layout.stride()[3] == 1);
+                if !ok {
+                    candle::bail!(
+                        "sdpa: the mask {md:?} (strides {:?}) has to broadcast to {:?} with a contiguous last dimension",
+                        layout.stride(),
+                        [b, heads, q_len, kv_len]
+                    );
+                }
+                let candle::Storage::Cpu(cpu) = &**storage else {
+                    candle::bail!("sdpa: the mask has to be on the device of q");
+                };
+                let at = layout.start_offset();
+                let data = match cpu {
+                    C::F32(m) => MaskData::F32(&m[at..]),
+                    C::F16(m) => MaskData::F16(&m[at..]),
+                    C::BF16(m) => MaskData::BF16(&m[at..]),
+                    other => candle::bail!("sdpa: unsupported mask dtype {:?}", other.dtype()),
+                };
+                let st = layout.stride();
+                Some(MaskView {
+                    data,
+                    dims: [md[0], md[1], md[2], md[3]],
+                    strides: [st[0], st[1], st[2]],
+                })
+            }
+        };
+        let strides3 = |l: &Layout| [l.stride()[0], l.stride()[1], l.stride()[2]];
+        let out_dims = [b, heads, q_len, d];
+        let out_len: usize = out_dims.iter().product();
+        macro_rules! go {
+            ($t:ty, $q:expr, $k:expr, $v:expr, $variant:ident) => {{
+                let problem = Problem {
+                    q: &$q[l1.start_offset()..],
+                    k: &$k[l2.start_offset()..],
+                    v: &$v[l3.start_offset()..],
+                    q_strides: strides3(l1),
+                    k_strides: strides3(l2),
+                    v_strides: strides3(l3),
+                    batch: b,
+                    heads,
+                    kv_heads,
+                    q_len,
+                    kv_len,
+                    d,
+                    scale: self.scale,
+                    softcap: self.softcapping,
+                    causal: self.do_causal && mask.is_none(),
+                    mask,
+                };
+                let mut out = vec![<$t as Default>::default(); out_len];
+                if out_len > 0 {
+                    run::<$t>(&problem, &mut out);
+                }
+                C::$variant(out)
+            }};
+        }
+        let storage = match (s1, s2, s3) {
+            (C::F32(q), C::F32(k), C::F32(v)) => go!(f32, q, k, v, F32),
+            (C::F16(q), C::F16(k), C::F16(v)) => go!(half::f16, q, k, v, F16),
+            (C::BF16(q), C::BF16(k), C::BF16(v)) => go!(half::bf16, q, k, v, BF16),
+            _ => candle::bail!(
+                "sdpa: unsupported dtypes {:?} {:?} {:?}",
+                s1.dtype(),
+                s2.dtype(),
+                s3.dtype()
+            ),
+        };
+        Ok((storage, Shape::from_dims(&out_dims)))
     }
 
     #[cfg(feature = "metal")]

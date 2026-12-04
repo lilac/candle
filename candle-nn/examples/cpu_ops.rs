@@ -1,6 +1,6 @@
 //! Time of the CPU operations that surround the matrix products of a decode step, at the shapes of
-//! a 12 layer Qwen3 model with a handful of rows: RMS norms, the gated activation and the rotary
-//! embedding.
+//! a 12 layer Qwen3 model with a handful of rows: RMS norms, the gated activation, the rotary
+//! embedding and attention.
 //!
 //! ```text
 //! cargo run --release --example cpu_ops -- --dtype f16
@@ -9,7 +9,8 @@
 //!
 //! One line per measurement: p10 and p50 of the time of a call in microseconds. `--cpu-time`
 //! reports the CPU time of the calling thread instead of the wall time. The `composed` lines are
-//! the generic operations that the fused ones replace (`silu` * `mul`).
+//! the generic operations that the fused ones replace (`silu` * `mul`, `matmul` +
+//! `softmax_last_dim` + `matmul` with a dense mask).
 
 use anyhow::{bail, Result};
 use candle::{DType, Device, Tensor, D};
@@ -18,7 +19,7 @@ use std::time::Instant;
 
 #[derive(Parser)]
 struct Args {
-    /// rms_norm, silu_mul, rope_rows or all.
+    /// rms_norm, silu_mul, rope_rows, sdpa or all.
     #[arg(long, default_value = "all")]
     op: String,
     #[arg(long, default_value = "f16")]
@@ -136,6 +137,57 @@ fn main() -> Result<()> {
                 Ok(())
             })?;
             report("rope_rows q+k heads", &format!("[{rows}, 24, 1, 128]"), t);
+        }
+        if want("sdpa") {
+            for (arena, visible) in [(24usize, 16usize), (64, 20), (200, 30)] {
+                let q = randn(&[1, 16, rows, 128])?;
+                let k = randn(&[1, 8, arena, 128])?;
+                let v = randn(&[1, 8, arena, 128])?;
+                // every row sees the first `visible - 1` positions and one of its own
+                let mut m = vec![f32::NEG_INFINITY; rows * arena];
+                for r in 0..rows {
+                    for j in 0..visible - 1 {
+                        m[r * arena + j] = 0.0;
+                    }
+                    m[r * arena + visible - 1 + r.min(arena - visible)] = 0.0;
+                }
+                let mask = Tensor::from_vec(m, (1, 1, rows, arena), &dev)?.to_dtype(dtype)?;
+                let scale = 1.0 / (128f64).sqrt();
+                let t = time(&args, || {
+                    let qf = q.to_dtype(DType::F32)?.reshape((1, 8, 2 * rows, 128))?;
+                    let kf = k.to_dtype(DType::F32)?;
+                    let vf = v.to_dtype(DType::F32)?;
+                    let s = (qf.matmul(&kf.transpose(2, 3)?.contiguous()?)? * scale)?
+                        .reshape((1, 8, 2, rows, arena))?;
+                    let s = s.broadcast_add(
+                        &mask.to_dtype(DType::F32)?.reshape((1, 1, 1, rows, arena))?,
+                    )?;
+                    let p = candle_nn::ops::softmax_last_dim(&s.contiguous()?)?;
+                    let o = p.reshape((1, 8, 2 * rows, arena))?.matmul(&vf)?;
+                    std::hint::black_box(o.reshape((1, 16, rows, 128))?.to_dtype(dtype)?);
+                    Ok(())
+                })?;
+                report(
+                    "attention, composed",
+                    &format!("{rows} rows, {arena} keys"),
+                    t,
+                );
+                {
+                    let t = time(&args, || {
+                        std::hint::black_box(candle_nn::ops::sdpa(
+                            &q,
+                            &k,
+                            &v,
+                            Some(&mask),
+                            false,
+                            scale as f32,
+                            1.0,
+                        )?);
+                        Ok(())
+                    })?;
+                    report("sdpa, fused", &format!("{rows} rows, {arena} keys"), t);
+                }
+            }
         }
     }
     Ok(())

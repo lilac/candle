@@ -17,6 +17,8 @@
 pub(crate) mod act;
 pub(crate) mod norm;
 pub(crate) mod rope;
+pub(crate) mod sdpa;
+pub(crate) mod simd;
 
 use half::{bf16, f16};
 
