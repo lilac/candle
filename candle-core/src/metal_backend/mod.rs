@@ -1951,20 +1951,20 @@ impl MetalStorage {
         let lhs_contiguous = lhs_l.is_contiguous();
         let rhs_contiguous = rhs_l.is_contiguous();
 
-        let contiguous_kernel = kernel_name(op, &self.dtype, "");
-        let kernel = match (lhs_is_scalar, rhs_is_scalar, lhs_contiguous, rhs_contiguous) {
-            (true, true, _, _) => kernel_name(op, &self.dtype, "_scalar"),
-            (true, false, _, true) => kernel_name(op, &self.dtype, "_sc"),
-            (true, false, _, false) => kernel_name(op, &self.dtype, "_rss"),
-            (false, true, true, _) => kernel_name(op, &self.dtype, "_cs"),
-            (false, true, false, _) => kernel_name(op, &self.dtype, "_lss"),
-            (false, false, true, true) => contiguous_kernel.clone(),
-            (false, false, true, false) => kernel_name(op, &self.dtype, "_rstrided"),
-            (false, false, false, true) => kernel_name(op, &self.dtype, "_lstrided"),
-            (false, false, false, false) => kernel_name(op, &self.dtype, "_strided"),
+        let suffix = match (lhs_is_scalar, rhs_is_scalar, lhs_contiguous, rhs_contiguous) {
+            (true, true, _, _) => "_scalar",
+            (true, false, _, true) => "_sc",
+            (true, false, _, false) => "_rss",
+            (false, true, true, _) => "_cs",
+            (false, true, false, _) => "_lss",
+            (false, false, true, true) => "",
+            (false, false, true, false) => "_rstrided",
+            (false, false, false, true) => "_lstrided",
+            (false, false, false, false) => "_strided",
         };
+        let kernel = kernel_name(op, &self.dtype, suffix);
 
-        let buffer = if kernel == contiguous_kernel {
+        let buffer = if suffix.is_empty() {
             let buffer = device
                 .new_buffer_builder()
                 .with_size_for(el_count, dtype)
