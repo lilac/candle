@@ -11,6 +11,8 @@ pub mod utils;
 
 pub use err::MetalKernelError;
 pub use kernel::{Kernels, KernelsStats, PrewarmReport};
+pub use pipeline_spec::{merge_manifests, parse_manifest, write_manifest, PipelineSpec};
+
 pub use kernels::{
     affine::*, affine_quantized::*, call_binary_contiguous, call_binary_strided, call_mlx_gemm,
     cast::*, convolution::*, fill::*, indexing::*, quantized::*, quantized_moe::*, random::*,
@@ -21,7 +23,6 @@ use metal::{
     Library, MTLResourceOptions, Value,
 };
 use objc2_metal::{MTLCompileOptions, MTLMathFloatingPointFunctions, MTLMathMode, MTLSize};
-pub use pipeline_spec::{merge_manifests, parse_manifest, write_manifest, PipelineSpec};
 use source::Source;
 use utils::{get_block_dims, get_tile_size, linear_split, EncoderParam, EncoderProvider};
 pub use utils::{BufferOffset, Output};
