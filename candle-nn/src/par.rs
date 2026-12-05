@@ -9,9 +9,10 @@
 //!
 //! The jobs that take many milliseconds (the products of a prefill, of a long tagged text or of an
 //! audio encoder) are better run on every core: [`wide_threads`] and [`rayon_ranges`] are for them.
-//! A fork/join of rayon costs a few tens of microseconds more than a job of the pool, which is
-//! nothing next to such a job, and its work stealing hands the share of a core that the system
-//! took away, or that is slower than the others, to the other cores.
+//! A fork/join of rayon with sleeping workers costs a few hundred microseconds more than a job of
+//! the pool (the workers wake one after the other), which is small next to such a job, and its
+//! work stealing hands the share of a core that the system took away, or that is slower than the
+//! others, to the other cores.
 
 use std::ops::Range;
 use std::sync::OnceLock;
