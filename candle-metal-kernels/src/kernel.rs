@@ -1,3 +1,4 @@
+use crate::kernels::nax_supported;
 use crate::metal::FastBuildHasher;
 use crate::pipeline_cache::{self, PipelineCache, PipelineCacheStats};
 use crate::pipeline_spec::{write_manifest, PipelineSpec, MANIFEST_HEADER};
@@ -249,6 +250,10 @@ pub struct PrewarmReport {
     /// The pipelines that could not be created (a function that the library does not have, for
     /// instance, in a manifest of another version of the crate).
     pub failed: usize,
+    /// The pipelines of the sources for the neural accelerators (`affine_quantized_nax`, `gemm_nax`)
+    /// that were not created because this GPU or system cannot use them (a manifest that was
+    /// recorded on a GPU that has them lists them): not a failure, nothing would ever ask for them.
+    pub skipped: usize,
     /// Wall time of the whole call.
     pub elapsed: Duration,
 }
@@ -501,6 +506,12 @@ impl Kernels {
     }
 
     /// The library as it was compiled when the crate was built, if it was and the system accepts it.
+    ///
+    /// The libraries of the sources for the neural accelerators (Metal 4, macOS 26.2) are in a table
+    /// of their own, which is only looked at where the accelerators can be used (a GPU of generation
+    /// 17 or later on macOS 26.2 or later, not switched off, no earlier failure to build them, see
+    /// [`nax_supported`]): everywhere else this finds nothing, and a source of that kind that is
+    /// asked for (a manifest recorded on another machine, a test) is compiled as it always was.
     fn load_aot_library(
         &self,
         device: &Device,
@@ -508,6 +519,9 @@ impl Kernels {
         defines: Defines,
     ) -> Option<Library> {
         if !self.use_aot {
+            return None;
+        }
+        if crate::aot_spec::needs_metal4(source.file_stem()) && !nax_supported(device) {
             return None;
         }
         self.library_from_data(device, source, defines, crate::aot::find(source, defines)?)
@@ -816,11 +830,18 @@ impl Kernels {
         let next = AtomicUsize::new(0);
         let created = AtomicUsize::new(0);
         let failed = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
         let workers = threads.clamp(1, order.len().max(1));
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
                     while let Some(spec) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if crate::aot_spec::needs_metal4(spec.source.file_stem())
+                            && !nax_supported(device)
+                        {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let key = PipelineKey {
                             source: spec.source,
                             defines: spec.defines.as_deref().map(intern),
@@ -841,6 +862,7 @@ impl Kernels {
             requested: specs.len(),
             created: created.into_inner(),
             failed: failed.into_inner(),
+            skipped: skipped.into_inner(),
             elapsed: start.elapsed(),
         }
     }

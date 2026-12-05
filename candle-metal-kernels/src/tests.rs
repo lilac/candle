@@ -1763,6 +1763,98 @@ fn mlx_gemm_linear_layout_matches_reference() {
     eprintln!("[mlx gemm linear] worst error / allowed: {worst:.3}");
 }
 
+/// The dense kernel for the neural accelerators that was compiled ahead of time (the second table of
+/// precompiled libraries, Metal 4 and macOS 26.2) gives bit for bit the products of the one that was compiled
+/// from source, for `f16` and `bf16`, with partial tiles, batches and an offset. Without precompiled libraries
+/// of it in the build, or without accelerators here, both sides would be the same compile and there is nothing
+/// to check.
+#[test]
+fn precompiled_nax_gemm_gives_bit_identical_products() {
+    let device = device();
+    if !nax_supported(&device) || crate::kernels::injected_nax_build_failure().is_some() {
+        eprintln!("[nax gemm precompiled] skipped: no neural accelerators in use here");
+        return;
+    }
+    let half = Some("#define GEMM_T half\n");
+    let bfloat = Some("#define GEMM_T bfloat\n");
+    if !(crate::aot::is_precompiled(Source::GemmNax, half)
+        && crate::aot::is_precompiled(Source::GemmNax, bfloat))
+    {
+        eprintln!("[nax gemm precompiled] skipped: this build has no precompiled library of it");
+        return;
+    }
+    let precompiled = Kernels::with_aot(true);
+    let compiled = Kernels::with_aot(false);
+    let mut rng = rng();
+    let mut compared = 0;
+    for dtype in [GemmDType::F16, GemmDType::BF16] {
+        // (batch, m, n, k, offset of A in values)
+        for (b, m, n, k, a_offset) in [
+            (1usize, 64usize, 128usize, 64usize, 0usize),
+            (1, 100, 100, 96, 0),
+            (3, 50, 64, 32, 0),
+            (1, 129, 1000, 1024, 8),
+            (2, 8, 48, 96, 0),
+            (1, 2, 64, 32, 0),
+            (1, 300, 130, 256, 0),
+        ] {
+            let bits = |v: f32| -> u16 {
+                match dtype {
+                    GemmDType::BF16 => bf16::from_f32(v).to_bits(),
+                    _ => f16::from_f32(v).to_bits(),
+                }
+            };
+            let lhs: Vec<u16> = (0..a_offset + b * m * k)
+                .map(|_| bits(rng.random_range(-1.0..1.0)))
+                .collect();
+            let rhs: Vec<u16> = (0..b * n * k)
+                .map(|_| bits(rng.random_range(-1.0..1.0)))
+                .collect();
+            let product = |kernels: &Kernels| -> Vec<u16> {
+                let commands = commands(&device);
+                let encoder = commands.command_encoder().unwrap();
+                let lhs_buffer = new_buffer(&device, &lhs);
+                let rhs_buffer = new_buffer(&device, &rhs);
+                let output = device.new_buffer(b * m * n * 2, RESOURCE_OPTIONS).unwrap();
+                call_mlx_gemm(
+                    &device,
+                    &encoder,
+                    kernels,
+                    dtype,
+                    (b, m, n, k),
+                    &[m * k, k, 1],
+                    a_offset * 2,
+                    &lhs_buffer,
+                    &[n * k, 1, k],
+                    0,
+                    &rhs_buffer,
+                    &output,
+                )
+                .unwrap();
+                drop(encoder);
+                commands.wait_until_completed().unwrap();
+                read_to_vec(&output, b * m * n)
+            };
+            assert_eq!(
+                product(&precompiled),
+                product(&compiled),
+                "{dtype:?} b={b} m={m} n={n} k={k}"
+            );
+            compared += 1;
+        }
+    }
+    let (from_data, from_source) = (precompiled.stats(), compiled.stats());
+    eprintln!(
+        "[nax gemm precompiled] {compared} products compared, {} libraries from precompiled data, {} compiled from source",
+        from_data.aot_libraries, from_source.source_libraries
+    );
+    // the dense kernel of both dtypes came from the table, none of its libraries was compiled
+    assert_eq!(from_data.aot_libraries, 2);
+    assert_eq!(from_data.aot_rejected, 0);
+    assert_eq!(from_source.aot_libraries, 0);
+    assert!(from_source.source_libraries >= 2);
+}
+
 /// The dense product on a system whose compiler cannot build the kernel of the neural accelerators
 /// (`CANDLE_METAL_NAX_FAIL_BUILD=1` fakes that; the test runs itself in a process of its own with the variable set,
 /// since the process remembers the failure): the product still comes out, from the other kernels, and the failure is

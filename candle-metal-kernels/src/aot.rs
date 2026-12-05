@@ -10,16 +10,29 @@
 //! for what it compiles and how to change that. Whatever is not here (the feature is off, the
 //! Metal compiler was not available at build time, a specialization of the affine kernels that
 //! was not in the list) is compiled from source when it is first used.
+//!
+//! There are two tables. The first one is for Metal 3.1 and macOS 14, which every system that the
+//! crate runs on can load. The second one holds the libraries of the sources for the neural
+//! accelerators (`*_nax.metal`), which need Metal 4: they are compiled for macOS 26.2 and are looked
+//! at only where the accelerators can be used (see [`nax_supported`](crate::nax_supported)), so on
+//! every other system and GPU the table is inert.
 
 use crate::Source;
 
 include!(concat!(env!("OUT_DIR"), "/aot_libraries.rs"));
 
-/// The library of `source`, specialized by `defines`, as it was compiled when the crate was built.
+/// The library of `source`, specialized by `defines`, as it was compiled when the crate was built,
+/// in the table that fits the source (Metal 3.1, or Metal 4 for the sources of the accelerators: the
+/// caller only asks for those where the system can load them).
 pub(crate) fn find(source: Source, defines: Option<&str>) -> Option<&'static [u8]> {
     let stem = source.file_stem();
     let defines = defines.unwrap_or("");
-    LIBRARIES
+    let table = if crate::aot_spec::needs_metal4(stem) {
+        LIBRARIES_METAL4
+    } else {
+        LIBRARIES
+    };
+    table
         .iter()
         .find(|(s, d, _)| *s == stem && *d == defines)
         .map(|(_, _, data)| *data)
@@ -27,29 +40,47 @@ pub(crate) fn find(source: Source, defines: Option<&str>) -> Option<&'static [u8
 
 /// Whether this binary has the library of `source`, specialized by `defines`, compiled ahead of
 /// time. A library that it does not have is compiled when it is first used (and takes 30 ms to 3
-/// s), see [`crate::KernelsStats`].
+/// s), see [`crate::KernelsStats`]. (A library of a source for the neural accelerators is only
+/// used on a GPU and a system that have them, whatever this says.)
 pub fn is_precompiled(source: Source, defines: Option<&str>) -> bool {
     find(source, defines).is_some()
 }
 
-/// The libraries that were compiled ahead of time and are part of this binary: the name of the
-/// source file (without the extension) and the definitions that specialize it (empty for the
-/// sources that are not specialized).
+/// The libraries that were compiled ahead of time for Metal 3.1 and are part of this binary: the
+/// name of the source file (without the extension) and the definitions that specialize it (empty for
+/// the sources that are not specialized).
 pub fn precompiled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
     LIBRARIES.iter().map(|(stem, defines, _)| (*stem, *defines))
+}
+
+/// The libraries of the sources for the neural accelerators that were compiled ahead of time, for
+/// Metal 4 and macOS 26.2, and are part of this binary, as [`precompiled_libraries`] (empty when
+/// the compiler of the build could not compile them, or was told not to).
+pub fn precompiled_metal4_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
+    LIBRARIES_METAL4
+        .iter()
+        .map(|(stem, defines, _)| (*stem, *defines))
 }
 
 /// The specializations of the affine quantized kernels that were compiled ahead of time and are
 /// part of this binary (a specialization that is not here is compiled when a product of that
 /// format and those types is first computed: 0.1 to 0.5 s).
 pub fn precompiled_affine_specs() -> Vec<crate::AffineQuantSpec> {
+    specs_of(precompiled_libraries(), Source::AffineQuantized.file_stem())
+}
+
+/// The formats that the libraries of the source `stem` stand for.
+fn specs_of<'a>(
+    libraries: impl Iterator<Item = (&'a str, &'a str)>,
+    stem: &str,
+) -> Vec<crate::AffineQuantSpec> {
     let dtype = |msl: &str| match msl {
         "half" => crate::DType::F16,
         "bfloat" => crate::DType::BF16,
         _ => crate::DType::F32,
     };
-    precompiled_libraries()
-        .filter(|(stem, _)| *stem == Source::AffineQuantized.file_stem())
+    libraries
+        .filter(|(s, _)| *s == stem)
         .filter_map(|(_, defines)| crate::aot_spec::parse_affine_defines(defines))
         .map(|(bits, group_size, t, s)| crate::AffineQuantSpec {
             bits,
@@ -60,19 +91,32 @@ pub fn precompiled_affine_specs() -> Vec<crate::AffineQuantSpec> {
         .collect()
 }
 
-/// The number of libraries that were compiled ahead of time and are part of this binary, and
-/// their total size in bytes.
+/// The specializations of the affine quantized kernels for the neural accelerators that were
+/// compiled ahead of time and are part of this binary (see [`precompiled_affine_specs`]).
+pub fn precompiled_nax_affine_specs() -> Vec<crate::AffineQuantSpec> {
+    specs_of(
+        precompiled_metal4_libraries(),
+        Source::AffineQuantizedNax.file_stem(),
+    )
+}
+
+/// The number of libraries that were compiled ahead of time and are part of this binary (both
+/// tables), and their total size in bytes.
 pub fn embedded_libraries() -> (usize, usize) {
     (
-        LIBRARIES.len(),
-        LIBRARIES.iter().map(|(_, _, data)| data.len()).sum(),
+        LIBRARIES.len() + LIBRARIES_METAL4.len(),
+        LIBRARIES
+            .iter()
+            .chain(LIBRARIES_METAL4)
+            .map(|(_, _, data)| data.len())
+            .sum(),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Device, Kernels};
+    use crate::{nax_supported, Device, Kernels};
 
     /// The libraries of a binary built with the feature `aot` (and the Metal compiler) have the
     /// functions of the source they were compiled from. Without precompiled libraries (the
@@ -80,7 +124,10 @@ mod tests {
     #[test]
     fn embedded_libraries_have_the_functions_of_their_sources() {
         let (count, bytes) = embedded_libraries();
-        eprintln!("{count} libraries compiled ahead of time, {bytes} bytes");
+        eprintln!(
+            "{count} libraries compiled ahead of time ({} of them for Metal 4), {bytes} bytes",
+            LIBRARIES_METAL4.len()
+        );
         let device = Device::system_default().unwrap();
         let from_source = Kernels::with_aot(false);
         let from_data = Kernels::with_aot(true);
@@ -103,9 +150,94 @@ mod tests {
             assert!(!loaded.is_empty(), "{stem} {defines:?}");
             assert_eq!(compiled, loaded, "{stem} {defines:?}");
         }
-        assert_eq!(from_data.stats().aot_libraries, count as u64);
+        assert_eq!(from_data.stats().aot_libraries, LIBRARIES.len() as u64);
         assert_eq!(from_data.stats().source_libraries, 0);
         assert_eq!(from_source.stats().aot_libraries, 0);
+    }
+
+    /// Whether the neural accelerators can be used here and the test is not one of the runs that
+    /// fakes a build failure of their kernels (which turns them off for the rest of the process).
+    fn accelerators_in_use(device: &Device) -> bool {
+        nax_supported(device) && crate::kernels::injected_nax_build_failure().is_none()
+    }
+
+    /// The libraries of the sources for the neural accelerators (the second table, Metal 4 and
+    /// macOS 26.2) have the functions of their sources, and are the ones that are loaded where the
+    /// accelerators are used: no library of those sources is compiled from source. Without such
+    /// libraries in the build, or without accelerators here, there is nothing to check.
+    #[test]
+    fn the_metal4_libraries_have_the_functions_of_their_sources_and_are_the_ones_loaded() {
+        let device = Device::system_default().unwrap();
+        if LIBRARIES_METAL4.is_empty() {
+            eprintln!("no precompiled Metal 4 libraries in this build, nothing to check");
+            return;
+        }
+        if !accelerators_in_use(&device) {
+            eprintln!(
+                "no neural accelerators in use here, the Metal 4 libraries are not looked at"
+            );
+            return;
+        }
+        let from_source = Kernels::with_aot(false);
+        let from_data = Kernels::with_aot(true);
+        for (stem, defines, _) in LIBRARIES_METAL4 {
+            let source = *Source::ALL
+                .iter()
+                .find(|s| s.file_stem() == *stem)
+                .unwrap_or_else(|| panic!("the library {stem} is not the source of any Source"));
+            assert!(crate::aot_spec::needs_metal4(stem), "{stem}");
+            let defines = (!defines.is_empty()).then_some(*defines);
+            let mut compiled = from_source
+                .load_library_with_defines(&device, source, defines)
+                .unwrap()
+                .function_names();
+            let mut loaded = from_data
+                .load_library_with_defines(&device, source, defines)
+                .unwrap()
+                .function_names();
+            compiled.sort();
+            loaded.sort();
+            assert!(!loaded.is_empty(), "{stem} {defines:?}");
+            assert_eq!(compiled, loaded, "{stem} {defines:?}");
+        }
+        assert_eq!(
+            from_data.stats().aot_libraries,
+            LIBRARIES_METAL4.len() as u64
+        );
+        assert_eq!(from_data.stats().source_libraries, 0);
+        assert_eq!(from_data.stats().aot_rejected, 0);
+        assert_eq!(from_source.stats().aot_libraries, 0);
+    }
+
+    /// Where the accelerators cannot be used the second table is not looked at: a library of a source
+    /// for them is compiled from source (the gate is [`crate::nax_supported`], which the test cannot
+    /// switch without affecting the other tests of the process, so it looks at what the gate does
+    /// with the answer).
+    #[test]
+    fn the_metal4_libraries_are_inert_without_accelerators() {
+        let device = Device::system_default().unwrap();
+        // every Metal 4 source is behind the gate, the others are not
+        for source in Source::ALL {
+            assert_eq!(
+                crate::aot_spec::needs_metal4(source.file_stem()),
+                matches!(source, Source::AffineQuantizedNax | Source::GemmNax),
+                "{source:?}"
+            );
+        }
+        if accelerators_in_use(&device) || LIBRARIES_METAL4.is_empty() {
+            eprintln!("accelerators in use here (or no Metal 4 libraries): the inert case is not this system");
+            return;
+        }
+        // (a system without them: nothing is loaded from the table, the source is compiled, or fails
+        // to compile where the system cannot, and either way no precompiled data is rejected)
+        let kernels = Kernels::with_aot(true);
+        let _ = kernels.load_library_with_defines(
+            &device,
+            Source::GemmNax,
+            Some("#define GEMM_T half\n"),
+        );
+        assert_eq!(kernels.stats().aot_libraries, 0);
+        assert_eq!(kernels.stats().aot_rejected, 0);
     }
 
     /// The build compiles what `CANDLE_METAL_AOT_AFFINE` asks for (the default list when it is not

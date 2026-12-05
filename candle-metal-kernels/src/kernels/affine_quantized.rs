@@ -66,28 +66,36 @@
 //! version 4.0) and are never loaded on a GPU or system that cannot run them: [`nax_supported`] is true only for
 //! a GPU whose architecture name says generation 17 or later (M5 and later), on macOS 26.2 or later (the system is
 //! asked at run time, `objc2::available!`; the crate builds and runs on older systems and older GPUs), unless
-//! `CANDLE_METAL_DISABLE_NAX=1` or [`set_nax_override`] switched them off. Like every other source they are
-//! compiled from their text on the first use of a specialization (`newLibraryWithSource`, with the language
-//! version set to 4.0 for these two sources), one library per `(bits, group_size, dtype, scale_dtype)` of the
-//! affine kernels and one per activation type of the dense kernel, and a pipeline per kernel configuration and
-//! function constants (the fused work and the partial tiles are function constants). A build that compiles the
-//! sources ahead of time for `metal3.1` (the oldest language version with `bfloat`, which loads on macOS 14)
-//! cannot include these two sources: they stay compiled at run time, or are compiled offline with `xcrun metal
-//! -std=metal4.0 -mmacosx-version-min=26.2` into libraries that are created only where [`nax_supported`] says so.
-//! The deployment target matters: `affine_quantized_nax.metal` compiled with Xcode 27.2 for 26.0 (or without a
-//! target) gives wrong results (a 4-bit product comes out with errors as big as its values, no warning; measured,
-//! `gemm_nax.metal` not); 26.2, the first system on which the tensor operations of the accelerators work, gives what
-//! the run time compiler gives.
+//! `CANDLE_METAL_DISABLE_NAX=1` or [`set_nax_override`] switched them off, and not after a failure to build them
+//! (below). They are specialized like the other affine kernels, one library per `(bits, group_size, dtype,
+//! scale_dtype)` of the matrix and one per activation type of the dense kernel, and a pipeline per kernel
+//! configuration and function constants (the fused work and the partial tiles are function constants).
 //!
-//! What the first use costs (an M5 Max with macOS 26.7, a fresh process whose system shader cache is not used
-//! (`MTL_SHADER_CACHE_SIZE=0`: what the first launch after a system update sees), median of 3 runs, in a hold of the
-//! benchmark lock at a load of 10): the first product of 4 or more rows of a 4-bit matrix compiles the library of its
-//! specialization from source and creates the matrix-vector pipeline, 0.16 to 0.24 s (median 0.18 s); every further
-//! pipeline (a second configuration of the matrix-vector kernel, each tile kernel, each combination of fused work)
-//! 0.04 to 0.06 s; the first uses of a probe of 13 products (1 to 1500 rows of a 4096 x 1024 matrix, three fused
-//! ones) add up to 0.62 to 0.93 s (median 0.67 s) with the accelerators and 0.37 to 0.79 s (median 0.39 s) without
-//! them. With the compiled code in the system's cache (which a busy machine empties within minutes) a first use is
-//! 0 to 2 ms.
+//! A library is created from data that the build compiled ahead of time when the crate was built with the feature
+//! `aot` and a Metal compiler that can do it (Xcode 26 or later), or else compiled from its text on the first use
+//! (`newLibraryWithSource`, with the language version set to 4.0 for these two sources). The libraries of the
+//! build for `metal3.1` (the oldest language version with `bfloat`, which loads on macOS 14) cannot include these
+//! two sources, so they have a table of their own, compiled with `xcrun metal -std=metal4.0
+//! -mmacosx-version-min=26.2` (see `build.rs`, `CANDLE_METAL_AOT_NAX` and `CANDLE_METAL_AOT_AFFINE_NAX`), which the
+//! library looks into only where [`nax_supported`] says so: on every other GPU and system it is not looked at, and
+//! a manifest of pipelines that was recorded on a GPU with accelerators skips their pipelines there
+//! ([`crate::PrewarmReport::skipped`]). The deployment target matters: `affine_quantized_nax.metal` compiled with
+//! Xcode 27.2 for 26.0 (or without a target) gives wrong results (a 4-bit product comes out with errors as big as
+//! its values, 2.57 against a result rms of 1.18, no warning; measured, `gemm_nax.metal` not); 26.2, the first
+//! system on which the tensor operations of the accelerators work, gives what the run time compiler gives, bit for
+//! bit (tests `precompiled_nax_kernels_give_bit_identical_products` and
+//! `precompiled_nax_gemm_gives_bit_identical_products`).
+//!
+//! What the first use costs, with the library compiled from source (an M5 Max with macOS 26.7, a fresh process
+//! whose system shader cache is not used (`MTL_SHADER_CACHE_SIZE=0`: what the first launch after a system update
+//! sees), median of 3 runs, in a hold of the benchmark lock at a load of 10): the first product of 4 or more rows of a
+//! 4-bit matrix compiles the library of its specialization from source and creates the matrix-vector pipeline, 0.16 to
+//! 0.24 s (median 0.18 s); every further pipeline (a second configuration of the matrix-vector kernel, each tile
+//! kernel, each combination of fused work) 0.04 to 0.06 s; the first uses of a probe of 13 products (1 to 1500 rows of
+//! a 4096 x 1024 matrix, three fused ones) add up to 0.62 to 0.93 s (median 0.67 s) with the accelerators and 0.37 to
+//! 0.79 s (median 0.39 s) without them. With the compiled code in the system's cache (which a busy machine empties
+//! within minutes) a first use is 0 to 2 ms. With the precompiled libraries the compile of the library is gone and
+//! what remains is the GPU code of the pipeline (see the README of this crate for the numbers).
 //!
 //! If the system rejects the source or a kernel of it (`LoadLibraryError`, `FailedToCreatePipeline`,
 //! `LoadFunctionError` on the first use), the failure is remembered by the process ([`nax_supported`] is false from

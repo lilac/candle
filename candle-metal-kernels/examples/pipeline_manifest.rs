@@ -57,12 +57,14 @@ fn main() -> Result<()> {
             let report = kernels.prewarm(&device, &specs, threads);
             let stats = kernels.stats();
             println!(
-                "{} pipelines, {} created, {} failed, {} lines unreadable; {:.0} ms wall with \
+                "{} pipelines, {} created, {} failed, {} skipped (for neural accelerators that \
+                 this GPU or system does not have), {} lines unreadable; {:.0} ms wall with \
                  {threads} threads ({} libraries from source in {:.0} ms, {} from precompiled \
                  data in {:.1} ms, pipelines {:.0} ms in total)",
                 report.requested,
                 report.created,
                 report.failed,
+                report.skipped,
                 rejected.len(),
                 report.elapsed.as_secs_f64() * 1e3,
                 stats.source_libraries,

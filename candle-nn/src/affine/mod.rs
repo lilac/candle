@@ -193,7 +193,7 @@ mod generic;
 #[cfg(feature = "metal")]
 mod metal;
 mod precompiled;
-pub use precompiled::precompiled_metal_formats;
+pub use precompiled::{precompiled_metal_formats, precompiled_metal_nax_formats};
 mod qmm;
 #[cfg(target_arch = "x86_64")]
 mod qmm_avx2;

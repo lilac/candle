@@ -46,3 +46,67 @@ fn the_precompiled_metal_formats_are_the_ones_that_are_not_compiled_when_used() 
     );
     Ok(())
 }
+
+/// `precompiled_metal_nax_formats` says the truth where the neural accelerators are in use: a product of
+/// 8 rows (which runs on their kernels) of a format that is in the list compiles no library from source,
+/// one of a format that the accelerator kernels serve and the list does not have compiles its library.
+/// Nothing to check without those libraries in the build, or without the accelerators here.
+#[test]
+fn the_precompiled_nax_formats_are_the_ones_that_are_not_compiled_when_used() -> Result<()> {
+    let precompiled = candle_nn::affine::precompiled_metal_nax_formats();
+    let Some(&known) = precompiled.first() else {
+        eprintln!("SKIP: this build has no precompiled kernels for the neural accelerators");
+        return Ok(());
+    };
+    assert!(
+        precompiled
+            .iter()
+            .all(|&(bits, _, dtype, _)| matches!(bits, 2..=6 | 8) && dtype != DType::BF16),
+        "only what the accelerator kernels serve is compiled ahead of time: {precompiled:?}"
+    );
+    let device = Device::new_metal(0)?;
+    let metal = device.as_metal_device()?.clone();
+    if !candle_metal_kernels::nax_supported(metal.metal_device())
+        || std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_some()
+    {
+        eprintln!("SKIP: no neural accelerators in use here");
+        return Ok(());
+    }
+    let unknown = [
+        (5, 32, DType::F16, DType::F16),
+        (2, 128, DType::F16, DType::F16),
+        (6, 32, DType::F16, DType::F16),
+    ]
+    .into_iter()
+    .find(|f| !precompiled.contains(f))
+    .expect("a format that is not precompiled");
+    let product = |(bits, group, dtype, scale_dtype): (usize, usize, DType, DType)| -> Result<()> {
+        // (k a multiple of 128 and n of 16: the matrix-vector kernel of the accelerators takes 8 rows)
+        let k = 128.max(group);
+        let w = Tensor::randn(0f32, 1f32, (16, k), &device)?.to_dtype(scale_dtype)?;
+        let q = AffineQTensor::quantize(&w, bits, group)?;
+        let x = Tensor::randn(0f32, 1f32, (8, k), &device)?.to_dtype(dtype)?;
+        let y = q.matmul_t(&x)?;
+        assert_eq!(y.dims(), &[8, 16]);
+        y.to_device(&Device::Cpu)?;
+        Ok(())
+    };
+    let before = metal.kernel_stats();
+    product(known)?;
+    let first = metal.kernel_stats();
+    assert_eq!(
+        first.source_libraries, before.source_libraries,
+        "{known:?} is precompiled: {before:?} then {first:?}"
+    );
+    assert!(
+        first.aot_libraries > before.aot_libraries,
+        "{known:?}: {first:?}"
+    );
+    product(unknown)?;
+    let second = metal.kernel_stats();
+    assert!(
+        second.source_libraries > first.source_libraries,
+        "{unknown:?} is not precompiled: {first:?} then {second:?}"
+    );
+    Ok(())
+}

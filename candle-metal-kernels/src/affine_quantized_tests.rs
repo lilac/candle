@@ -2102,3 +2102,162 @@ fn precompiled_kernels_give_bit_identical_products() {
         compiled.stats().source_libraries
     );
 }
+
+/// The neural-accelerator kernels that were compiled ahead of time (the second table of precompiled libraries,
+/// Metal 4 and macOS 26.2) give bit for bit the products of the ones compiled from source: the matrix-vector
+/// kernel in every configuration and the tile kernel, with the fused work, for the formats that the binary
+/// holds. (A library built for macOS 26.0 loads and runs, and computes wrong results: this is the test that
+/// would show it.) Without such libraries in the build, or without accelerators here, both sides would be
+/// the same compile and there is nothing to check.
+#[test]
+fn precompiled_nax_kernels_give_bit_identical_products() {
+    let device = device();
+    if !nax_supported(&device) || injected_nax_build_failure().is_some() {
+        eprintln!("[affine nax precompiled] skipped: no neural accelerators in use here");
+        return;
+    }
+    // A few of the formats of the table: 4 and 8 bits, f16, and f32 activations (TF32).
+    let have = crate::aot::precompiled_nax_affine_specs();
+    let mut specs: Vec<AffineQuantSpec> = Vec::new();
+    for (bits, dtype) in [
+        (4, DType::F16),
+        (8, DType::F16),
+        (3, DType::F16),
+        (4, DType::F32),
+        (6, DType::F16),
+    ] {
+        if let Some(spec) = have
+            .iter()
+            .find(|s| s.bits == bits && s.dtype == dtype && s.group_size == 64)
+            .or_else(|| have.iter().find(|s| s.bits == bits && s.dtype == dtype))
+        {
+            specs.push(*spec);
+        }
+    }
+    if specs.is_empty() {
+        eprintln!("[affine nax precompiled] skipped: this build has no precompiled library of it");
+        return;
+    }
+    let precompiled = Kernels::with_aot(true);
+    let compiled = Kernels::with_aot(false);
+    let mut rng = Rng(0x0A07_4A4A);
+    let none = AffineFusion::default();
+    let mut compared = 0;
+    for spec in &specs {
+        let k = 3 * 128;
+        for n in [256usize, 112] {
+            let q = HostQ::random(&mut rng, *spec, n, k);
+            let plans = [
+                Plan::Nax { wk: 4, bn: 32 },
+                Plan::Nax { wk: 8, bn: 32 },
+                Plan::Nax { wk: 4, bn: 16 },
+                Plan::Nax { wk: 8, bn: 16 },
+                Plan::NaxTile { bm: 32 },
+                Plan::NaxTile { bm: 64 },
+            ];
+            for plan in plans {
+                let fusions: Vec<AffineFusion> = match plan {
+                    Plan::Nax { bn, .. } => {
+                        let mut f = vec![
+                            none,
+                            AffineFusion { norm: true, ..none },
+                            AffineFusion {
+                                bias: true,
+                                act: AffineAct::GeluErf,
+                                residual: true,
+                                ..none
+                            },
+                        ];
+                        if bn == 32 {
+                            f.push(AffineFusion {
+                                norm: true,
+                                act: AffineAct::GatedSilu,
+                                ..none
+                            });
+                        }
+                        f
+                    }
+                    _ => vec![
+                        none,
+                        AffineFusion { bias: true, ..none },
+                        AffineFusion {
+                            bias: true,
+                            act: AffineAct::Silu,
+                            residual: true,
+                            ..none
+                        },
+                    ],
+                };
+                for (m, fusion) in [4usize, 17, 64]
+                    .into_iter()
+                    .flat_map(|m| fusions.iter().map(move |f| (m, f)))
+                {
+                    let n_out = fusion.out_columns(n);
+                    // the kernel needs whole threadgroups of columns
+                    if let Plan::Nax { bn, .. } = plan {
+                        let columns = if fusion.act == AffineAct::GatedSilu {
+                            n % 32
+                        } else {
+                            n_out % bn
+                        };
+                        if columns != 0 {
+                            continue;
+                        }
+                    }
+                    let p = FusedProblem::random(&mut rng, *spec, m, k, n_out);
+                    let (w, s, b) = q.buffers(&device);
+                    let xb = from_f64(spec.dtype, &device, &p.x);
+                    let nwb = from_f64(spec.dtype, &device, &p.norm_weight);
+                    let biasb = from_f64(spec.dtype, &device, &p.bias);
+                    let resb = from_f64(spec.dtype, &device, &p.residual);
+                    let product = |kernels: &Kernels| -> Vec<u8> {
+                        let out_bytes = m * n_out * dtype_size(spec.dtype);
+                        let outb = zero_buffer(&device, out_bytes);
+                        let args = AffineFusionArgs {
+                            norm_weight: fusion.norm.then(|| bo(&nwb)),
+                            norm_eps: p.eps,
+                            bias: fusion.bias.then(|| bo(&biasb)),
+                            residual: fusion.residual.then(|| bo(&resb)),
+                        };
+                        run(&device, |encoder| {
+                            dispatch_matmul(
+                                &device,
+                                &encoder,
+                                kernels,
+                                *spec,
+                                plan,
+                                (m, n, k),
+                                bo(&xb),
+                                (bo(&w), bo(&s), bo(&b)),
+                                None,
+                                Some((fusion, &args)),
+                                bo(&outb),
+                                None,
+                            )
+                        });
+                        read::<u8>(&outb, out_bytes)
+                    };
+                    assert_eq!(
+                        product(&precompiled),
+                        product(&compiled),
+                        "{spec:?} {plan:?} m={m} n={n} k={k} {fusion:?}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    let (from_data, from_source) = (precompiled.stats(), compiled.stats());
+    eprintln!(
+        "[affine nax precompiled] {compared} products compared over {} formats, {} libraries from precompiled data, {} compiled from source",
+        specs.len(),
+        from_data.aot_libraries,
+        from_source.source_libraries
+    );
+    // one library per format came from the table and none of those was compiled; the other side
+    // compiled all of them
+    assert_eq!(from_data.aot_libraries, specs.len() as u64);
+    assert_eq!(from_data.aot_rejected, 0);
+    assert_eq!(from_source.aot_libraries, 0);
+    assert_eq!(from_source.source_libraries, specs.len() as u64);
+}
