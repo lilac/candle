@@ -328,7 +328,7 @@ What the layer does:
   `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0`, the setting with the highest rate) were stable and reported nothing, and
   so were the random dependency chains (47 of 50 seeds in each of four settings, the 3 others abort on the debug
   layer's own limit of threadgroup memory), apart from the large-threadgroup-memory kernels named above;
-  `chime/o2-qmm` as it was delivered does the same, so it is not a result of merging;
+  the kernels as their author delivered them, before any merge, do the same;
 * how often depends on the layer's own checks, the number of threadgroups and the timing: 7 of 120 products
   differed with the default checks and 67 with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` in 8 scans of 30 runs each (3
   with `..._STACK_OVERFLOW=0`); it needs the instrumentation of both global and threadgroup memory and the matrix
