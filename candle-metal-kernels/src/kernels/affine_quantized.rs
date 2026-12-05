@@ -73,8 +73,9 @@
 //! scale_dtype)` of the matrix and one per activation type of the dense kernel, and a pipeline per kernel
 //! configuration and function constants (the fused work and the partial tiles are function constants).
 //!
-//! A library is created from data that the build compiled ahead of time when the crate was built with the feature
-//! `aot` and a Metal compiler that can do it (Xcode 26 or later), or else compiled from its text on the first use
+//! A library is created from data that the build compiled ahead of time when the crate was built with
+//! `CANDLE_METAL_AOT` (or the feature `aot`) and a Metal compiler that can do it (Xcode 26 or later), or else
+//! compiled from its text on the first use
 //! (`newLibraryWithSource`, with the language version set to 4.0 for these two sources). The libraries of the
 //! build for `metal3.1` (the oldest language version with `bfloat`, which loads on macOS 14) cannot include these
 //! two sources, so they have a table of their own, compiled with `xcrun metal -std=metal4.0
@@ -192,16 +193,16 @@ impl AffineQuantSpec {
                 msl_type(self.dtype).expect("checked above"),
                 msl_type(self.scale_dtype).expect("checked above"),
             );
-            // The text is the key of the precompiled library of this specialisation (feature
-            // `aot`): the build script and this function share it.
+            // The text is the key of the precompiled library of this specialisation
+            // (`CANDLE_METAL_AOT`): the build script and this function share it.
             Box::leak(
                 crate::aot_spec::affine_defines(self.bits, self.group_size, t, s).into_boxed_str(),
             )
         }))
     }
 
-    /// Whether the kernels for this format and these types were compiled ahead of time (cargo
-    /// feature `aot`, see `CANDLE_METAL_AOT_AFFINE`): if not, the first product that uses them
+    /// Whether the kernels for this format and these types were compiled ahead of time
+    /// (`CANDLE_METAL_AOT`, see `CANDLE_METAL_AOT_AFFINE`): if not, the first product that uses them
     /// compiles them (0.1 to 0.5 s). `false` for a specification that is not valid.
     pub fn is_precompiled(&self) -> bool {
         self.defines()

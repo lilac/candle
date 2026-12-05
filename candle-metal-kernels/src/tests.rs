@@ -3960,7 +3960,7 @@ fn bytes_of<T>(v: &[T]) -> &[u8] {
 }
 
 /// Runs `f` with `Kernels::new()` using the libraries compiled ahead of time and with it using
-/// libraries compiled from source (see the feature `aot`) and requires the same bits. Without
+/// libraries compiled from source (see `CANDLE_METAL_AOT`) and requires the same bits. Without
 /// precompiled libraries this compares the source with itself.
 fn assert_same_bits<T>(what: &str, f: impl Fn() -> Vec<T>) {
     let precompiled = kernel::tests::with_aot(true, &f);

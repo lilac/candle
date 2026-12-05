@@ -40,6 +40,7 @@ cudnn = ["candle/cudnn"]
 mkl = ["dep:intel-mkl-src", "candle/mkl"]
 metal = ["candle/metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
 metal-debug-labels = ["metal", "candle/metal-debug-labels"]
+# an alias of `CANDLE_METAL_AOT=on` in the environment of the build, see `candle-metal-kernels`
 metal-aot = ["metal", "candle/metal-aot"]
 
 [[bench]]

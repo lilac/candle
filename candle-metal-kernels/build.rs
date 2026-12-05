@@ -1,19 +1,30 @@
-//! Ahead-of-time compilation of the Metal kernel libraries (cargo feature `aot`).
+//! Ahead-of-time compilation of the Metal kernel libraries (`CANDLE_METAL_AOT`, or the cargo
+//! feature `aot`).
 //!
-//! Without the feature this script does nothing but write an empty table, and every kernel library
-//! is compiled from source when it is first used, as it always was. With the feature it compiles
+//! Unless it is asked to, this script does nothing but write an empty table, and every kernel
+//! library is compiled from source when it is first used, as it always was. Asked to, it compiles
 //! the `.metal` sources in `src/metal_src` with Apple's offline compiler (`xcrun metal`, part of
 //! Xcode or its Metal toolchain component) into `.metallib` files, one per source and one per
 //! specialization of `affine_quantized.metal`, and embeds them in the crate. At run time a library
 //! is then created from the embedded data (about 1 ms) instead of being compiled (30 ms to 3 s
 //! each); see `src/aot.rs` and the crate documentation.
 //!
+//! It is asked by the environment of the build, so that a workspace can have the libraries without
+//! naming a cargo feature that the upstream crates do not have (a manifest that names one does not
+//! resolve against them): `CANDLE_METAL_AOT=on` (or `1`, `true`, `yes`) in the environment, in the
+//! `[env]` table of a `.cargo/config.toml` for instance, and builds of crates that do not know the
+//! variable ignore it. The cargo feature `aot` (`metal-aot` of `candle-core` and `candle-nn`) is an
+//! alias of `on` for the users who want it in their manifest.
+//!
 //! Nothing here is required for the crate to work: when the compiler is not there the build
 //! prints a warning and the libraries are compiled at run time. Environment variables:
 //!
-//! * `CANDLE_METAL_AOT`: `off` (also `0`, `false`, `no`) skips the compilation even with the
-//!   feature; `require` turns a missing compiler or a failed compilation into a build error;
-//!   anything else (or nothing) compiles when the compiler is available.
+//! * `CANDLE_METAL_AOT`: `on` (also `1`, `true`, `yes`) compiles the libraries when the compiler is
+//!   available, whatever the features are; `require` turns a missing compiler or a failed
+//!   compilation into a build error (use it for release builds); `off` (also `0`, `false`, `no`)
+//!   skips the compilation even with the feature. Not set: nothing is compiled, unless the feature
+//!   `aot` is on, which makes it `on`. A value that is none of these is reported (a warning) and
+//!   counts as not set.
 //! * `CANDLE_METAL_AOT_SOURCES`: comma separated list of the sources to compile, by file name
 //!   without extension (`unary,reduce,...`); all of them by default. A source that is left out
 //!   is compiled at run time when it is needed, and makes the binary smaller.
@@ -62,20 +73,13 @@ use std::{env, fs};
 #[path = "src/aot_spec.rs"]
 mod aot_spec;
 use aot_spec::{
-    aot_policy, gemm_nax_defines, nax_serves, needs_metal4, parse_affine_list_for, AotPolicy,
-    DEFAULT_AFFINE, METAL4_MACOS_MIN, METAL4_STD,
+    aot_policy, aot_request, gemm_nax_defines, nax_serves, needs_metal4, parse_affine_list_for,
+    AotPolicy, AotRequest, DEFAULT_AFFINE, METAL4_MACOS_MIN, METAL4_STD,
 };
 
 const DEFAULT_STD: &str = "metal3.1";
 const MACOS_MIN: &str = "14.0";
 const IOS_MIN: &str = "17.0";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Off,
-    Auto,
-    Require,
-}
 
 /// One library to compile: a source and the definitions that specialize it.
 struct Job {
@@ -167,35 +171,40 @@ fn metal4_wanted() -> bool {
     )
 }
 
-fn mode() -> Mode {
-    if env::var_os("CARGO_FEATURE_AOT").is_none() {
-        return Mode::Off;
+/// What the environment (`CANDLE_METAL_AOT`) and the cargo feature `aot` ask for, see
+/// [`aot_spec::aot_request`].
+fn mode() -> AotRequest {
+    let feature = env::var_os("CARGO_FEATURE_AOT").is_some();
+    let value = env::var("CANDLE_METAL_AOT").unwrap_or_default();
+    let (request, known) = aot_request(feature, &value);
+    if !known {
+        println!(
+            "cargo:warning=candle-metal-kernels: CANDLE_METAL_AOT={value:?} is not one of `on`, \
+             `require` and `off`; it is taken as not set, so the libraries are {}",
+            if request == AotRequest::Off {
+                "not compiled ahead of time"
+            } else {
+                "compiled ahead of time (the feature `aot` is on)"
+            }
+        );
     }
-    match env::var("CANDLE_METAL_AOT")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "off" | "0" | "false" | "no" => Mode::Off,
-        "require" | "required" => Mode::Require,
-        _ => Mode::Auto,
-    }
+    request
 }
 
 /// Compiles what there is to compile, returns the two tables.
 fn build(out_dir: &Path) -> Libraries {
     let mode = mode();
-    if mode == Mode::Off {
+    if mode == AotRequest::Off {
         return Libraries::default();
     }
     let skip = |reason: String| -> Libraries {
-        if mode == Mode::Require {
+        if mode == AotRequest::Require {
             panic!("candle-metal-kernels: CANDLE_METAL_AOT=require, but {reason}");
         }
         println!(
-            "cargo:warning=candle-metal-kernels: feature `aot` is on, but {reason}; the Metal \
-             kernels are compiled when they are first used"
+            "cargo:warning=candle-metal-kernels: the Metal libraries are to be compiled ahead of \
+             time (CANDLE_METAL_AOT or the feature `aot`), but {reason}; the Metal kernels are \
+             compiled when they are first used"
         );
         Libraries::default()
     };
@@ -248,7 +257,7 @@ fn build(out_dir: &Path) -> Libraries {
         if let Some(reason) = unsupported {
             jobs.retain(|job| !job.metal4);
             if let Some(reason) = reason {
-                if mode == Mode::Require {
+                if mode == AotRequest::Require {
                     panic!(
                         "candle-metal-kernels: CANDLE_METAL_AOT=require, but {reason}; set \
                          CANDLE_METAL_AOT_NAX=off to build without the libraries for the neural \
@@ -299,7 +308,7 @@ fn build(out_dir: &Path) -> Libraries {
     });
     let failures = failures.into_inner().expect("failures");
     if !failures.is_empty() {
-        if mode == Mode::Require {
+        if mode == AotRequest::Require {
             panic!(
                 "candle-metal-kernels: CANDLE_METAL_AOT=require, but {} libraries failed to \
                  compile:\n{}",

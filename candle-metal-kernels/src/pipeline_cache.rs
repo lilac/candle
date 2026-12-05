@@ -12,7 +12,7 @@
 //!
 //! The cache does not make the compilation of a library from source go away (a library is
 //! compiled to AIR before any pipeline exists, which is where most of the time of a cold start
-//! goes: see the feature `aot` for that).
+//! goes: see the libraries that are compiled ahead of time, `CANDLE_METAL_AOT`, for that).
 //!
 //! # Where it lives
 //!

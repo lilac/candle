@@ -2302,7 +2302,7 @@ fn nax_tile_plan_choices() {
     assert!(tile(32, 4096, 960));
 }
 
-/// The kernels that were compiled ahead of time (cargo feature `aot`) give bit for bit the
+/// The kernels that were compiled ahead of time (`CANDLE_METAL_AOT`) give bit for bit the
 /// products of the kernels compiled from source, for every kernel that the heuristics pick from
 /// one row to 128 rows, and for the selection of rows. Without precompiled libraries both sides
 /// are compiled from source and the test does not prove anything.

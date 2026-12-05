@@ -1,4 +1,5 @@
-//! Kernel libraries that were compiled ahead of time (cargo feature `aot`, see `build.rs`).
+//! Kernel libraries that were compiled ahead of time (`CANDLE_METAL_AOT` in the environment of the build, or
+//! the cargo feature `aot`, see `build.rs`).
 //!
 //! Compiling the Metal sources takes between 30 ms and 3 s per library, and every program that
 //! uses candle on a GPU pays for it again each time it is built: the system caches what it
@@ -7,9 +8,9 @@
 //! millisecond, whatever the state of the system's caches.
 //!
 //! The libraries embedded here are the ones that the build script compiled: see its documentation
-//! for what it compiles and how to change that. Whatever is not here (the feature is off, the
-//! Metal compiler was not available at build time, a specialization of the affine kernels that
-//! was not in the list) is compiled from source when it is first used.
+//! for what it compiles and how to change that. Whatever is not here (the build was not asked for
+//! them, the Metal compiler was not available at build time, a specialization of the affine kernels
+//! that was not in the list) is compiled from source when it is first used.
 //!
 //! There are two tables. The first one is for Metal 3.1 and macOS 14, which every system that the
 //! crate runs on can load. The second one holds the libraries of the sources for the neural
@@ -118,9 +119,10 @@ mod tests {
     use super::*;
     use crate::{nax_supported, Device, Kernels};
 
-    /// The libraries of a binary built with the feature `aot` (and the Metal compiler) have the
-    /// functions of the source they were compiled from. Without precompiled libraries (the
-    /// feature is off, or there was no compiler) there is nothing to check.
+    /// The libraries of a binary built with `CANDLE_METAL_AOT` (or the feature `aot`) and the Metal
+    /// compiler have the functions of the source they were compiled from. Without precompiled
+    /// libraries (the build was not asked for them, or there was no compiler) there is nothing to
+    /// check.
     #[test]
     fn embedded_libraries_have_the_functions_of_their_sources() {
         let (count, bytes) = embedded_libraries();

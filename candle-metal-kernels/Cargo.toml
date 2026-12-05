@@ -16,7 +16,9 @@ default = []
 debug-labels = []
 # Compile the Metal kernels when this crate is built (with `xcrun metal`, part of Xcode and of
 # its Metal toolchain component) instead of when they are first used. See `build.rs`; without the
-# compiler the build just goes on and the kernels are compiled at run time.
+# compiler the build just goes on and the kernels are compiled at run time. The same is asked
+# without any feature by `CANDLE_METAL_AOT=on` (or `require`) in the environment of the build: this
+# feature is an alias of that, for the manifests that want to name it.
 aot = []
 
 [dependencies]

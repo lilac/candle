@@ -23,18 +23,24 @@ directories named after the version of the compiler). It is shared by every prog
 a size limit, so a program cannot count on it: on a machine that compiles a lot an entry is gone after a
 minute (measured here), and an update that changes the compiler starts with an empty one.
 
-### Compile when the crate is built: cargo feature `aot`
+### Compile when the crate is built: `CANDLE_METAL_AOT=on`
 
 ```toml
-candle-metal-kernels = { version = "...", features = ["aot"] }
-# or candle-core / candle-nn with the feature metal-aot
+# .cargo/config.toml of the workspace that builds the program (or any environment of the build)
+[env]
+CANDLE_METAL_AOT = "on"   # "require" for release builds: a missing compiler is a build error
 ```
 
 `build.rs` compiles every source with `xcrun metal` and `metallib` (Xcode, or its Metal toolchain
 component) and embeds the `.metallib` files; at run time a library is created from that data in about
-a millisecond. Without the feature nothing changes. With it and without the compiler the build prints
-a warning and everything is compiled at run time as before, so the same manifest builds on machines
-and CI jobs without Xcode.
+a millisecond. The environment decides, not a cargo feature: no manifest has to name a feature that only
+this fork has (the upstream crates do not have one, and a manifest that names it does not resolve against
+them), and a build of a crate that does not know the variable, the upstream `candle-metal-kernels`
+for instance, ignores it. The cargo feature `aot` of this crate (`metal-aot` of `candle-core` and
+`candle-nn`) is an alias of `on` that stays for the users who want it in their manifest.
+Without the variable and without the feature nothing changes: no compiler runs and nothing is embedded.
+With them and without the compiler the build prints a warning and everything is compiled at run time as
+before, so the same manifest builds on machines and CI jobs without Xcode.
 
 The libraries are compiled for Metal 3.1 with the default floating point options, which are the
 options of the run time compiler (fast math): the kernels give bit for bit the same results (tests
@@ -44,7 +50,7 @@ system rejects is compiled from source instead, and counted in `KernelsStats::ao
 
 | Variable (build time) | Meaning |
 |---|---|
-| `CANDLE_METAL_AOT` | `off` skips the compilation even with the feature, `require` makes a missing compiler or a failed compilation a build error (use it for release builds), anything else compiles when the compiler is there |
+| `CANDLE_METAL_AOT` | `on` (also `1`, `true`, `yes`) compiles when the compiler is there, with or without the cargo feature; `require` makes a missing compiler or a failed compilation a build error (use it for release builds); `off` (`0`, `false`, `no`) skips the compilation even with the feature; not set: nothing is compiled unless the feature `aot` is on (then it is `on`); any other value is a build warning and counts as not set |
 | `CANDLE_METAL_AOT_SOURCES` | comma separated sources to compile, by file name without extension (default: all of them but the ones below: 19 files, 13.0 MB, the 16 of the common kernels and `sdpa_ragged`, `qk_norm_rope`, `qk_rope_sdpa_ragged` of the ragged decode attention); a source that is left out is compiled at run time when it is needed |
 | `CANDLE_METAL_AOT_AFFINE` | the specializations of `affine_quantized.metal` (one library of 0.27 MB each) as `bits:group[:dtype[:scale_dtype]]`, `*` for any, `none`, `all`; default `4:*:*,8:*:*` (18 libraries). Others are compiled at run time when they are used. **A program that knows the formats it computes with should list exactly those** (see below) |
 | `CANDLE_METAL_AOT_STD` | the Metal language version (default `metal3.1`) |
@@ -142,7 +148,7 @@ and set of kernels, in `candle-metal` in the user's caches directory by default.
 the first run of a new build of the program, creates its pipelines from the file (1 to 5 ms each)
 instead of having the system compile them, whatever the state of the system's shader cache. It is
 off unless asked for. It does not help with libraries compiled from source (the AIR comes first),
-which is why it complements the `aot` feature and does not replace it.
+which is why it complements the libraries that are compiled ahead of time (`CANDLE_METAL_AOT`) and does not replace them.
 
 Any number of `Kernels` (every `Device::new_metal` of candle makes one) can have the cache on the same
 directory in one process:

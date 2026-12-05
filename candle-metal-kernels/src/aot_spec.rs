@@ -2,6 +2,50 @@
 //! was compiled ahead of time is found again at run time. This file is included by both.
 #![allow(dead_code)] // (each of the two uses a part of it)
 
+/// What the build script is asked to do about the libraries that are compiled ahead of time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AotRequest {
+    /// Nothing: every library is compiled from source when it is first used, as it always was.
+    Off,
+    /// Compile them when the Metal compiler is there; without it a warning, and the run time
+    /// compiles what is used.
+    On,
+    /// Compile them, and make a missing compiler or a failed compilation a build error.
+    Require,
+}
+
+/// What `CANDLE_METAL_AOT` (`value`, empty when it is not set) and the cargo feature `aot`
+/// (`feature`) ask of the build script, and whether the value was one that is known.
+///
+/// The environment decides, the feature is an alias of `on`:
+///
+/// * `off`, `0`, `false`, `no`: [`AotRequest::Off`], with the feature as well;
+/// * `require`, `required`: [`AotRequest::Require`], with or without the feature;
+/// * `on`, `1`, `true`, `yes`, `auto`: [`AotRequest::On`], with or without the feature;
+/// * not set (or empty): [`AotRequest::On`] with the feature and [`AotRequest::Off`] without it, so
+///   that a build that asks for nothing gets nothing: no compiler is run and nothing is embedded;
+/// * anything else: the same as not set (a value that is not known never switches the compiler on
+///   by itself), and `false` as the second part of the result so that the caller can say so.
+///
+/// Case and white space around the value do not matter. The libraries do not depend on a cargo
+/// feature this way: a workspace that sets `CANDLE_METAL_AOT = "on"` in the `[env]` of its
+/// `.cargo/config.toml` gets them whichever features it names, and builds of a crate that does not
+/// know the variable (the upstream `candle-metal-kernels`) ignore it.
+pub(crate) fn aot_request(feature: bool, value: &str) -> (AotRequest, bool) {
+    let asked_for_nothing = if feature {
+        AotRequest::On
+    } else {
+        AotRequest::Off
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => (asked_for_nothing, true),
+        "off" | "0" | "false" | "no" => (AotRequest::Off, true),
+        "require" | "required" => (AotRequest::Require, true),
+        "on" | "1" | "true" | "yes" | "auto" => (AotRequest::On, true),
+        _ => (asked_for_nothing, false),
+    }
+}
+
 /// The specializations of `affine_quantized.metal` that are compiled ahead of time when
 /// `CANDLE_METAL_AOT_AFFINE` does not say otherwise.
 pub(crate) const DEFAULT_AFFINE: &str = "4:*:*,8:*:*";
@@ -157,9 +201,10 @@ pub(crate) enum AotPolicy {
     /// Compiled ahead of time with the language version and the deployment target of the build
     /// (`metal3.1`, macOS 14, iOS 17: the libraries load on every system that the crate runs on).
     Default,
-    /// Not in that table: the source is compiled when it is first used, as it is without the
-    /// feature `aot`, or ahead of time into the second table, see [`needs_metal4`] and
-    /// [`METAL4_STD`]. For the sources that cannot go through the compile of `Default`.
+    /// Not in that table: the source is compiled when it is first used, as it is without
+    /// libraries that were compiled ahead of time, or ahead of time into the second table, see
+    /// [`needs_metal4`] and [`METAL4_STD`]. For the sources that cannot go through the compile of
+    /// `Default`.
     RuntimeOnly,
 }
 
@@ -191,6 +236,54 @@ pub(crate) fn aot_policy(stem: &str) -> AotPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The environment decides, the cargo feature is an alias of `on`, and a build that asks for
+    /// nothing (no feature, no variable) gets nothing.
+    #[test]
+    fn the_build_is_asked_for_the_libraries_by_the_environment_or_the_feature() {
+        use AotRequest::{Off, On, Require};
+        // (feature, value) -> request, whether the value is known
+        let cases: &[(bool, &str, AotRequest, bool)] = &[
+            // asks for nothing: nothing without the feature, the alias with it
+            (false, "", Off, true),
+            (true, "", On, true),
+            (false, "  ", Off, true),
+            // the environment alone enables it, in every spelling
+            (false, "on", On, true),
+            (false, "ON", On, true),
+            (false, " On ", On, true),
+            (false, "1", On, true),
+            (false, "true", On, true),
+            (false, "yes", On, true),
+            (false, "auto", On, true),
+            (false, "require", Require, true),
+            (false, "REQUIRED", Require, true),
+            (false, "Require\n", Require, true),
+            // with the feature the environment still decides
+            (true, "on", On, true),
+            (true, "require", Require, true),
+            (true, "required", Require, true),
+            (true, "off", Off, true),
+            (true, "0", Off, true),
+            (true, "false", Off, true),
+            (true, "No", Off, true),
+            (false, "off", Off, true),
+            // a value that is not known does not switch the compiler on by itself
+            (false, "onn", Off, false),
+            (false, "requre", Off, false),
+            (false, "2", Off, false),
+            // ... and with the feature it is what it always was (compile when possible)
+            (true, "onn", On, false),
+            (true, "requre", On, false),
+        ];
+        for &(feature, value, request, known) in cases {
+            assert_eq!(
+                aot_request(feature, value),
+                (request, known),
+                "feature {feature}, CANDLE_METAL_AOT={value:?}"
+            );
+        }
+    }
 
     #[test]
     fn the_list_of_specializations_is_parsed() {

@@ -228,8 +228,8 @@ pub struct KernelsStats {
     /// Libraries compiled from source: from 30 ms to several seconds each.
     pub source_libraries: u64,
     pub source_library_time: Duration,
-    /// Libraries created from the data that was compiled when the crate was built (feature
-    /// `aot`): about a millisecond each.
+    /// Libraries created from the data that was compiled when the crate was built
+    /// (`CANDLE_METAL_AOT`, or the feature `aot`): about a millisecond each.
     pub aot_libraries: u64,
     pub aot_library_time: Duration,
     /// Libraries that were compiled ahead of time but that the system refused to load, and that
@@ -338,8 +338,9 @@ fn record_pipeline(file: &Path, spec: &PipelineSpec) {
 }
 
 /// `CANDLE_METAL_ENABLE_AOT` (default on): use the libraries that were compiled when the crate
-/// was built, if there are any (cargo feature `aot`). With `0` every library is compiled from
-/// source when it is first used, as it is without the feature. Libraries that were compiled ahead
+/// was built, if there are any (`CANDLE_METAL_AOT` at build time, or the cargo feature `aot`).
+/// With `0` every library is compiled from source when it is first used, as it is when the build
+/// did not make any. Libraries that were compiled ahead
 /// of time have the default floating point options, so they are not used either when
 /// `CANDLE_METAL_ENABLE_FAST_MATH=0` asks for others.
 const ENABLE_AOT_ENV: &str = "CANDLE_METAL_ENABLE_AOT";
