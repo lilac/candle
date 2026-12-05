@@ -1486,6 +1486,13 @@ fn fused_work_is_refused_where_there_is_no_kernel() {
 
 /// The dtypes of the activations and of the scales that the NAX kernels are tested with: `f16` and `bf16`
 /// with their own scales and `f32` scales, `f32` (TF32) with `f32`, `f16` and `bf16` scales.
+/// The accelerators are in use here: the GPU and the system have them, they are not switched off and their
+/// failure is not faked (`CANDLE_METAL_NAX_FAIL_BUILD=1`: the first product turns them off for the rest of
+/// the process, and the tests that assume they are on, which run at the same time, would see that happen).
+fn nax_in_use(device: &Device) -> bool {
+    nax_supported(device) && injected_nax_build_failure().is_none()
+}
+
 fn nax_dtype_pairs() -> Vec<(DType, DType)> {
     let mut pairs = Vec::new();
     for dtype in [DType::F16, DType::BF16] {
@@ -1504,7 +1511,7 @@ fn nax_dtype_pairs() -> Vec<(DType, DType)> {
 #[test]
 fn matmul_nax_kernels() {
     let device = device();
-    if !nax_supported(&device) {
+    if !nax_in_use(&device) {
         eprintln!("[affine nax] skipped: no neural accelerators here");
         return;
     }
@@ -1547,7 +1554,7 @@ fn matmul_nax_kernels() {
 #[test]
 fn matmul_nax_tile_kernels() {
     let device = device();
-    if !nax_supported(&device) {
+    if !nax_in_use(&device) {
         eprintln!("[affine nax tile] skipped: no neural accelerators here");
         return;
     }
@@ -1596,7 +1603,7 @@ fn matmul_nax_tile_kernels() {
 #[test]
 fn matmul_nax_tile_fused_work() {
     let device = device();
-    if !nax_supported(&device) {
+    if !nax_in_use(&device) {
         eprintln!("[affine nax tile] skipped: no neural accelerators here");
         return;
     }
@@ -1679,7 +1686,7 @@ fn matmul_nax_tile_fused_work() {
 #[test]
 fn matmul_nax_f32_fused_work() {
     let device = device();
-    if !nax_supported(&device) {
+    if !nax_in_use(&device) {
         eprintln!("[affine nax f32] skipped: no neural accelerators here");
         return;
     }
@@ -1748,7 +1755,7 @@ fn matmul_nax_f32_fused_work() {
 #[test]
 fn nax_f32_products_are_tf32() {
     let device = device();
-    if !nax_supported(&device) {
+    if !nax_in_use(&device) {
         eprintln!("[affine nax f32] skipped: no neural accelerators here");
         return;
     }
