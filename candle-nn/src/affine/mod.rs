@@ -137,7 +137,12 @@
 //! MLX). The environment variable `CANDLE_METAL_DISABLE_NAX=1` selects the other kernels, which do not
 //! round the weights (and the accelerator kernels also give way to them where the system cannot build
 //! them). The same GPUs also run the dense `F16` and `BF16` products of `Tensor::matmul` (the layout of a
-//! linear layer, `x @ w.t()`) on the accelerators.
+//! linear layer, `x @ w.t()`) on the accelerators. With F32 activations the accelerators multiply at the
+//! precision of TF32 (both operands cut off at 10 bits of mantissa, the products accumulated in f32, as MLX
+//! does by default, see above): those products run there only if the environment variable
+//! `CANDLE_METAL_ALLOW_TF32=1` or [`set_allow_tf32`] allows it. Their results are 0.9993 times the exact ones
+//! on average and 7.5e-4 of their size (rms) away, which is 12 to 17 times the bound above, like MLX's.
+//! Without it F32 products use the kernels that stay within the bound.
 //!
 //! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements
@@ -203,6 +208,15 @@ use std::sync::Arc;
 #[cfg(feature = "metal")]
 pub fn set_nax_override(enabled: Option<bool>) {
     candle_metal_kernels::set_nax_override(enabled);
+}
+
+/// Overrides the environment variable `CANDLE_METAL_ALLOW_TF32` for the whole process from now on: `Some(true)`
+/// lets the products of F32 activations run on the neural accelerators of the M5 (at the precision of TF32, see
+/// the module documentation), `Some(false)` keeps them on the kernels that compute at full F32 precision, `None`
+/// goes back to the environment (off unless it says otherwise).
+#[cfg(feature = "metal")]
+pub fn set_allow_tf32(allowed: Option<bool>) {
+    candle_metal_kernels::set_allow_tf32(allowed);
 }
 
 /// A weight matrix `[n, k]` stored in the MLX affine quantization format.

@@ -7,8 +7,12 @@
 //
 //   #define AFFINE_BITS  2 | 3 | 4 | 5 | 6 | 8
 //   #define AFFINE_GROUP 32 | 64 | 128
-//   #define AFFINE_T     half | bfloat   (activations and results)
+//   #define AFFINE_T     half | bfloat | float   (activations and results)
 //   #define AFFINE_S     half | bfloat | float   (scales and biases)
+//
+// With `float` the multiplies take `f32` operands, which the accelerators cut off at a mantissa of 10 bits (the
+// `relaxed_precision` of the tensor operation; the products still accumulate in `f32`): the precision of TF32. The
+// host runs `f32` products here only where it was told to (`set_allow_tf32` of the host).
 //
 // The fragments of the accelerators, the way a thread holds its part of a 16 x 16 fragment and the
 // `16 x 32 x 16` multiply of cooperative tensors follow the NAX kernels of MLX 0.32.5
@@ -59,7 +63,44 @@ static_assert(
 static_assert(
     GROUP_SIZE == 32 || GROUP_SIZE == 64 || GROUP_SIZE == 128,
     "AFFINE_GROUP must be 32, 64 or 128");
-static_assert(is_same<T, half>::value || is_same<T, bfloat>::value, "AFFINE_T must be half or bfloat");
+static_assert(
+    is_same<T, half>::value || is_same<T, bfloat>::value || is_same<T, float>::value,
+    "AFFINE_T must be half, bfloat or float");
+
+// 8 values of T from device memory: one load of 16 bytes for half and bfloat, two for float (the pointer of the
+// norm weight is only 16-byte aligned).
+METAL_FUNC vec<T, 8> nax_load8(const device T* p) {
+  if constexpr (sizeof(T) == 4) {
+    const vec<T, 4> a = *(const device vec<T, 4>*)p;
+    const vec<T, 4> b = *(const device vec<T, 4>*)(p + 4);
+    vec<T, 8> v;
+AFFINE_UNROLL
+    for (short i = 0; i < 4; i++) {
+      v[i] = a[i];
+      v[4 + i] = b[i];
+    }
+    return v;
+  } else {
+    return *(const device vec<T, 8>*)p;
+  }
+}
+
+// The same to threadgroup memory (rows of the decoded tile are 16 bytes aligned, not 32).
+METAL_FUNC void nax_store8(threadgroup T* p, vec<T, 8> v) {
+  if constexpr (sizeof(T) == 4) {
+    vec<T, 4> a;
+    vec<T, 4> b;
+AFFINE_UNROLL
+    for (short i = 0; i < 4; i++) {
+      a[i] = v[i];
+      b[i] = v[4 + i];
+    }
+    *(threadgroup vec<T, 4>*)p = a;
+    *(threadgroup vec<T, 4>*)(p + 4) = b;
+  } else {
+    *(threadgroup vec<T, 8>*)p = v;
+  }
+}
 
 ///////////////////////////////////////////////////////////////////////////////
 // Fused work around the product (see `AffineFusion` of the host)
@@ -241,15 +282,14 @@ AFFINE_UNROLL
     for (short r = 0; r < 2; r++) {
 AFFINE_UNROLL
       for (short i = 0; i < 4; i++) {
-        xs[r][i] = x_rows[r] ? *(const device vec<T, 8>*)(x + 8 * r * static_cast<int64_t>(K) + k + 8 * i)
-                             : vec<T, 8>(T(0));
+        xs[r][i] = x_rows[r] ? nax_load8(x + 8 * r * static_cast<int64_t>(K) + k + 8 * i) : vec<T, 8>(T(0));
       }
     }
     vec<T, 8> nws[4];
     if (fuse_norm) {
 AFFINE_UNROLL
       for (short i = 0; i < 4; i++) {
-        nws[i] = *(const device vec<T, 8>*)(norm_w + k + k_lane + 8 * i);
+        nws[i] = nax_load8(norm_w + k + k_lane + 8 * i);
       }
     }
     const int g = (k + k_lane) / GROUP_SIZE;
@@ -685,13 +725,12 @@ AFFINE_UNROLL
       const float bias = float(bp[kk / GROUP_SIZE]);
 AFFINE_UNROLL
       for (int c = 0; c < VPT / 8; c++) {
-        *(threadgroup vec<T, 8>*)(wd + 8 * c) =
-            nax_dequantize8(wp + (kk + 8 * c) * BITS / 8, scale, bias);
+        nax_store8(wd + 8 * c, nax_dequantize8(wp + (kk + 8 * c) * BITS / 8, scale, bias));
       }
     } else {
 AFFINE_UNROLL
       for (int c = 0; c < VPT / 8; c++) {
-        *(threadgroup vec<T, 8>*)(wd + 8 * c) = vec<T, 8>(T(0));
+        nax_store8(wd + 8 * c, vec<T, 8>(T(0)));
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

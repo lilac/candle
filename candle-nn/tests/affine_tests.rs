@@ -50,6 +50,12 @@
 //! for rounded weights (`weight_dtype = Some(dtype)` of `allowed_error`): in all the measurements
 //! (1 to 8 bits, 1 to 40 rows, F16 and BF16, random and real weights) MLX stayed below 5% of it.
 //! `matmul_matches_mlx_production_shapes` is the executable form of this.
+//!
+//! The bound is the one of kernels that compute `f32` products at full precision. The neural accelerators
+//! of the M5 multiply `f32` operands at the precision of TF32 where `CANDLE_METAL_ALLOW_TF32=1` (or
+//! `set_allow_tf32`) allows it, and then three of the Metal tests with `f32` activations are expected to
+//! miss the bound: run this suite with the variable unset (the kernels of `candle-metal-kernels` test the
+//! TF32 products against their own bound).
 
 use candle::{test_device, DType, Device, IndexOp, Result, Tensor};
 use candle_nn::affine::{Activation, AffineQTensor, Fusion};

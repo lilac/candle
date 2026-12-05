@@ -39,7 +39,11 @@
 //! * `affine_qmv_nax_*` and `affine_qmm_t_nax_*` (`affine_quantized_nax.metal`, GPUs of generation 17 and
 //!   later with Metal 4, see [`nax_supported`]): the same products on the neural accelerators, through
 //!   `mpp::tensor_ops::matmul2d` (after the NAX kernels of MLX 0.32.5). The weights are decoded to the
-//!   activation dtype (one rounding) and the products accumulate in `f32`. The matrix-vector kernel takes
+//!   activation dtype (one rounding) and the products accumulate in `f32`. With `f32` activations the
+//!   accelerators cut both operands off at 10 bits of mantissa (the precision of TF32: the results are
+//!   0.9993 times the exact ones on average and 7.5e-4 of their size away), so that these products run
+//!   there only when [`set_allow_tf32`] (or the environment variable `CANDLE_METAL_ALLOW_TF32`) says so,
+//!   where MLX's `MLX_ENABLE_TF32` is on by default. The matrix-vector kernel takes
 //!   4 rows and more (tiles of 16 rows, the weights are read again for every tile, from the caches), the
 //!   tile kernel takes over where its time is shorter ([`nax_tile_wins`]: from 48 to 64 rows for wide
 //!   matrices, about 160 for narrow ones; tiles of 32 or 64 rows by 64 columns, the decoded weights go
@@ -391,6 +395,43 @@ pub(crate) fn mark_nax_failed() {
     NAX_FAILED.store(true, Ordering::Relaxed);
 }
 
+/// What [`set_allow_tf32`] says: 0 follows the environment, 1 allows, 2 forbids.
+static TF32_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether products with `f32` activations may run on the neural accelerators, which cut `f32` operands off at the
+/// precision of TF32 (10 bits of mantissa; the products accumulate in `f32` and the results are `f32`).
+/// Off unless the environment variable `CANDLE_METAL_ALLOW_TF32` is set to a true value or [`set_allow_tf32`] says
+/// so (the kernels of the other generations compute `f32` products at full precision).
+pub fn tf32_allowed() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    match TF32_OVERRIDE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => *ENV.get_or_init(|| crate::utils::get_env_bool("CANDLE_METAL_ALLOW_TF32", false)),
+    }
+}
+
+/// Overrides `CANDLE_METAL_ALLOW_TF32` for the whole process from now on (`None` goes back to the environment):
+/// `Some(true)` lets the products with `f32` activations that the neural-accelerator kernels cover run there (see
+/// [`tf32_allowed`]; the accelerators must exist and be enabled, see [`nax_supported`]), `Some(false)` keeps them
+/// on the kernels that compute at full `f32` precision. Products that are being encoded on other threads at the
+/// time may use either.
+pub fn set_allow_tf32(allowed: Option<bool>) {
+    TF32_OVERRIDE.store(
+        match allowed {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether the NAX kernels take activations of this dtype (`f32` only where [`tf32_allowed`] says so).
+fn nax_dtype_ok(dtype: DType, tf32: bool) -> bool {
+    matches!(dtype, DType::F16 | DType::BF16) || (dtype == DType::F32 && tf32)
+}
+
 /// The fewest rows of the activations from which the NAX kernels are the choice (measured on an M5 Max against the
 /// kernels of the other generations: the NAX matrix-vector kernel is ahead even with 4 rows).
 const NAX_MIN_ROWS: usize = 4;
@@ -418,12 +459,13 @@ const NAX_TILE_MIN_ROWS: usize = 32;
 const NAX_TILE_TALL_ROWS: usize = 800;
 
 /// The plan of the NAX tile kernel for this product format and shape, if it covers it: 2 to 6 or 8 bits,
-/// `f16` or `bf16`, `k` a multiple of its step of 64 values.
+/// `f16` or `bf16` (`f32` where [`tf32_allowed`]), `k` a multiple of its step of 64 values.
 pub(crate) fn nax_tile_plan(
     spec: AffineQuantSpec,
     (m, _n, k): (usize, usize, usize),
+    tf32: bool,
 ) -> Option<Plan> {
-    let ok = matches!(spec.dtype, DType::F16 | DType::BF16)
+    let ok = nax_dtype_ok(spec.dtype, tf32)
         && matches!(spec.bits, 2..=6 | 8)
         && k.is_multiple_of(64)
         && m >= 1;
@@ -433,8 +475,8 @@ pub(crate) fn nax_tile_plan(
 }
 
 /// The NAX plan for this product format and shape, if the kernels cover it (see [`nax_config`]).
-fn nax_plan(spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> Option<Plan> {
-    let ok = matches!(spec.dtype, DType::F16 | DType::BF16)
+fn nax_plan(spec: AffineQuantSpec, (m, n, k): (usize, usize, usize), tf32: bool) -> Option<Plan> {
+    let ok = nax_dtype_ok(spec.dtype, tf32)
         && matches!(spec.bits, 2..=6 | 8)
         && k.is_multiple_of(128)
         && m >= 1;
@@ -472,14 +514,20 @@ fn nax_tile_wins(spec: AffineQuantSpec, (m, n, k): (usize, usize, usize)) -> boo
 }
 
 /// The NAX plan of a product, `None` where the other kernels run it (see [`nax_tile_wins`]).
-pub(crate) fn nax_choice(spec: AffineQuantSpec, mnk: (usize, usize, usize)) -> Option<Plan> {
+pub(crate) fn nax_choice(
+    spec: AffineQuantSpec,
+    mnk: (usize, usize, usize),
+    tf32: bool,
+) -> Option<Plan> {
     let (m, n) = (mnk.0, mnk.1);
     if m < NAX_MIN_ROWS || (n >= NAX_WIDE_ROWS && m < NAX_WIDE_MIN_ROWS) {
         return None;
     }
-    let vector = (m <= NAX_MAX_ROWS).then(|| nax_plan(spec, mnk)).flatten();
+    let vector = (m <= NAX_MAX_ROWS)
+        .then(|| nax_plan(spec, mnk, tf32))
+        .flatten();
     let tile = (m >= NAX_TILE_MIN_ROWS)
-        .then(|| nax_tile_plan(spec, mnk))
+        .then(|| nax_tile_plan(spec, mnk, tf32))
         .flatten();
     match (vector, tile) {
         (Some(vector), Some(tile)) => Some(if nax_tile_wins(spec, mnk) {
@@ -521,7 +569,7 @@ pub(crate) fn plan(
     (m, n, k): (usize, usize, usize),
 ) -> Plan {
     if let Some(plan) = nax_supported(device)
-        .then(|| nax_choice(spec, (m, n, k)))
+        .then(|| nax_choice(spec, (m, n, k), tf32_allowed()))
         .flatten()
     {
         return plan;
@@ -700,13 +748,20 @@ fn fused_plan(
     (m, n, k): (usize, usize, usize),
     fusion: &AffineFusion,
 ) -> Option<Plan> {
-    fused_plan_with(nax_supported(device), spec, (m, n, k), fusion)
+    fused_plan_with(
+        nax_supported(device),
+        tf32_allowed(),
+        spec,
+        (m, n, k),
+        fusion,
+    )
 }
 
 /// [`fused_plan`] without or with the NAX kernels (which take the fusions from 4 rows, 48 at most, and are
 /// the better choice where they exist).
 fn fused_plan_with(
     nax: bool,
+    tf32: bool,
     spec: AffineQuantSpec,
     (m, n, k): (usize, usize, usize),
     fusion: &AffineFusion,
@@ -717,12 +772,12 @@ fn fused_plan_with(
         // The tile kernel does the bias, the activation and the residual of the products that it wins (not the
         // norm and not a gated activation, which have no tile kernel).
         if !fusion.norm && !gated {
-            if let Some(plan @ Plan::NaxTile { .. }) = nax_choice(spec, (m, n, k)) {
+            if let Some(plan @ Plan::NaxTile { .. }) = nax_choice(spec, (m, n, k), tf32) {
                 return Some(plan);
             }
         }
         if (NAX_MIN_ROWS..=NAX_FUSED_MAX_ROWS).contains(&m) && !(gated && fusion.bias) {
-            if let Some(Plan::Nax { wk, bn }) = nax_plan(spec, (m, n, k)) {
+            if let Some(Plan::Nax { wk, bn }) = nax_plan(spec, (m, n, k), tf32) {
                 // Gated: 16 columns of the result (16 gate and 16 up rows) per threadgroup.
                 if (gated && n.is_multiple_of(32)) || (!gated && n_out.is_multiple_of(bn)) {
                     return Some(Plan::Nax {
@@ -816,7 +871,7 @@ pub fn call_affine_matmul_t_fused(
         kernels,
         spec,
         plan,
-        || fused_plan_with(false, spec, (m, n, k), fusion),
+        || fused_plan_with(false, false, spec, (m, n, k), fusion),
         (m, n, k),
         x,
         (w, scales, biases),
