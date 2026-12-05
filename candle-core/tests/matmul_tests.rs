@@ -249,7 +249,69 @@ fn mm_layout(device: &Device) -> Result<()> {
     Ok(())
 }
 
+// The product of half-precision activations with the weights of a linear layer (`x @ w.t()`, `w: [n, k]`), as
+// models run it; on a GPU with neural accelerators this is a different kernel from the f32 product. The result
+// is compared with the product of the same values in f32 (one rounding of the result is all that is allowed,
+// plus the error of the f32 accumulation).
+#[cfg(feature = "metal")]
+fn matmul_linear_layout_half(device: &Device) -> Result<()> {
+    let u = |dtype: DType| {
+        if dtype == DType::BF16 {
+            2f64.powi(-8)
+        } else {
+            2f64.powi(-11)
+        }
+    };
+    let dtypes = [DType::F16, DType::BF16];
+    for dtype in dtypes {
+        if dtype == DType::BF16 && !device.supports_bf16() {
+            continue;
+        }
+        // (batch, m, n, k, offset of w in values)
+        for (b, m, n, k, w_offset) in [
+            (1, 70, 96, 64, 0),
+            (1, 33, 100, 96, 0),
+            (2, 17, 40, 128, 0),
+            (1, 130, 36, 32, 0),
+            (1, 40, 64, 64, 1), // an offset that is not a multiple of 8 bytes
+            (1, 40, 64, 64, 4),
+            (1, 24, 40, 48, 0), // k is not a multiple of 32
+        ] {
+            let x = Tensor::randn(0f32, 1f32, (b, m, k), device)?.to_dtype(dtype)?;
+            let w_all = Tensor::randn(0f32, 1f32, w_offset + n * k, device)?.to_dtype(dtype)?;
+            let w = w_all.narrow(0, w_offset, n * k)?.reshape((n, k))?;
+            let got = x.broadcast_matmul(&w.t()?)?;
+            assert_eq!(got.dims(), &[b, m, n]);
+            let xf = x.to_dtype(DType::F32)?;
+            let wf = w.to_dtype(DType::F32)?;
+            let want = xf.broadcast_matmul(&wf.t()?)?;
+            let mag = xf.abs()?.broadcast_matmul(&wf.abs()?.t()?)?;
+            let got = got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let want = want.flatten_all()?.to_vec1::<f32>()?;
+            let mag = mag.flatten_all()?.to_vec1::<f32>()?;
+            for i in 0..got.len() {
+                let allowed =
+                    u(dtype) * f64::from(want[i]).abs() + 2f64.powi(-20) * f64::from(mag[i]);
+                let err = (f64::from(got[i]) - f64::from(want[i])).abs();
+                assert!(
+                    err <= allowed,
+                    "{dtype:?} b={b} m={m} n={n} k={k} offset={w_offset}: element {i}: got {} want {} (error {err:e} > {allowed:e})",
+                    got[i],
+                    want[i]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 test_device!(matmul, matmul_cpu, matmul_gpu, matmul_metal);
+// (Only on Metal: the CPU kernels of the half types accumulate in half precision.)
+#[cfg(feature = "metal")]
+#[test]
+fn matmul_linear_layout_half_metal() -> Result<()> {
+    matmul_linear_layout_half(&Device::new_metal(0)?)
+}
 test_device!(
     matmul_bf16,
     matmul_bf16_cpu,

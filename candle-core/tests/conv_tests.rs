@@ -975,6 +975,31 @@ fn conv2d_grad_noncontiguous_kernel(dev: &Device) -> Result<()> {
     Ok(())
 }
 
+// The same for conv1d: a kernel that is a slice of a larger weight (a channel slice, so it is not
+// contiguous and has an offset) gives the result of its contiguous copy.
+#[cfg(feature = "metal")]
+fn conv1d_noncontiguous_kernel(dev: &Device) -> Result<()> {
+    let input_data: Vec<f32> = (1..=24).map(|v| v as f32 * 0.1).collect();
+    let weight_data: Vec<f32> = (1..=24).map(|v| v as f32 * 0.1 - 1.0).collect();
+    let input = Tensor::from_slice(&input_data, (1, 2, 12), dev)?;
+    let weight = Tensor::from_slice(&weight_data, (3, 4, 2), dev)?;
+    let kernel = weight.narrow(1, 1, 2)?;
+    assert!(!kernel.is_contiguous());
+    let got = input.conv1d(&kernel, 0, 1, 1, 1)?;
+    let want = input.conv1d(&kernel.contiguous()?, 0, 1, 1, 1)?;
+    assert_eq!(
+        test_utils::to_vec3_round(&got, 4)?,
+        test_utils::to_vec3_round(&want, 4)?,
+    );
+    Ok(())
+}
+
+// (Metal only: the CPU conv1d has the same problem with such a kernel, which this does not fix.)
+#[cfg(feature = "metal")]
+#[test]
+fn conv1d_noncontiguous_kernel_metal() -> Result<()> {
+    conv1d_noncontiguous_kernel(&Device::new_metal(0)?)
+}
 test_device!(conv1d, conv1d_cpu, conv1d_gpu, conv1d_metal);
 test_device!(
     conv1d_small,

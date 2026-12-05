@@ -12,12 +12,16 @@
 //! the number of rows, such as `u32::MAX`, a conventional padding id) gives a row of zeros. Row
 //! numbers that live on the CPU never wait, they are validated (or mapped) and uploaded.
 
+use super::fused::{Activation, Fusion};
 use super::{lenient_indices, parse_indices, AffineQTensor, OutOfRange};
 use candle::backend::BackendStorage;
 use candle::{
-    bail, CustomOp1, CustomOp2, DType, Layout, MetalStorage, Result, Shape, Storage, Tensor,
+    bail, CustomOp1, CustomOp2, CustomOp3, DType, Layout, MetalStorage, Result, Shape, Storage,
+    Tensor,
 };
-use candle_metal_kernels::{AffineQuantSpec, BufferOffset};
+use candle_metal_kernels::{
+    AffineAct, AffineFusion, AffineFusionArgs, AffineQuantSpec, BufferOffset,
+};
 
 fn kernel_dtype(dtype: DType) -> Result<candle_metal_kernels::DType> {
     match dtype {
@@ -168,6 +172,195 @@ impl CustomOp1 for MatmulOp<'_> {
             MetalStorage::new(out, device.clone(), m * n, dtype),
             Shape::from((m, n)),
         ))
+    }
+}
+
+/// The kernel-side description of a [`Fusion`].
+fn kernel_fusion(fusion: &Fusion<'_>) -> AffineFusion {
+    AffineFusion {
+        norm: fusion.rms_norm.is_some(),
+        bias: fusion.bias.is_some(),
+        act: match fusion.act {
+            Activation::None => AffineAct::None,
+            Activation::Silu => AffineAct::Silu,
+            Activation::GeluErf => AffineAct::GeluErf,
+            Activation::GatedSilu => AffineAct::GatedSilu,
+        },
+        residual: fusion.residual.is_some(),
+    }
+}
+
+/// The operands of a fusion that live in buffers (norm weight, bias, residual), in this order.
+fn fusion_operands<'a>(fusion: &Fusion<'a>) -> Vec<&'a Tensor> {
+    [
+        fusion.rms_norm.map(|(weight, _)| weight),
+        fusion.bias,
+        fusion.residual,
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The Metal device of the activations (checked by the caller to be a Metal tensor).
+fn x_device(x: &Tensor) -> &candle_metal_kernels::metal::Device {
+    match x.device() {
+        candle::Device::Metal(device) => device.metal_device(),
+        _ => unreachable!("fused_supported checks that the activations are on Metal first"),
+    }
+}
+
+/// Whether one kernel runs `x @ W^T` with `fusion` for `m` rows: the sizes and the dtype are
+/// covered, the operands are on the device and there are at most two operand tensors (the kernel op
+/// takes the activations and two more tensors).
+pub(super) fn fused_supported(
+    q: &AffineQTensor,
+    x: &Tensor,
+    m: usize,
+    fusion: &Fusion<'_>,
+) -> bool {
+    let Ok(spec) = spec(q, x.dtype()) else {
+        return false;
+    };
+    x.device().is_metal()
+        && fusion_operands(fusion).len() <= 2
+        && candle_metal_kernels::affine_fused_matmul_supported(
+            x_device(x),
+            spec,
+            (m, q.n, q.k),
+            &kernel_fusion(fusion),
+        )
+}
+
+/// `act(norm(x) @ W^T + bias) + residual` in one kernel; the operands follow the activations.
+struct MatmulFusedOp<'a> {
+    q: &'a AffineQTensor,
+    fusion: AffineFusion,
+    eps: f32,
+}
+
+impl MatmulFusedOp<'_> {
+    fn run(
+        &self,
+        x: &MetalStorage,
+        x_layout: &Layout,
+        operands: &[(&MetalStorage, &Layout)],
+    ) -> Result<(MetalStorage, Shape)> {
+        let q = self.q;
+        let (m, k) = x_layout.shape().dims2()?;
+        let n_out = self.fusion.out_columns(q.n);
+        let dtype = x.dtype();
+        let device = x.device();
+        let out = device
+            .new_buffer_builder()
+            .with_size_for(m * n_out, dtype)
+            .with_label("affine_matmul_t_fused")
+            .build()?;
+        let mat = Matrix::new(q);
+        let (w, s, b) = mat.buffers()?;
+        let spec = spec(q, dtype)?;
+        let mut operands = operands.iter();
+        let mut next = |wanted: bool| {
+            if wanted {
+                operands.next().map(|(s, l)| buffer_offset(s, l))
+            } else {
+                None
+            }
+        };
+        let args = AffineFusionArgs {
+            norm_weight: next(self.fusion.norm),
+            norm_eps: self.eps,
+            bias: next(self.fusion.bias),
+            residual: next(self.fusion.residual),
+        };
+        let encoder = device.command_encoder()?;
+        candle_metal_kernels::call_affine_matmul_t_fused(
+            device.metal_device(),
+            &encoder,
+            device.kernels(),
+            spec,
+            (m, q.n, k),
+            buffer_offset(x, x_layout),
+            (w, s, b),
+            BufferOffset::zero_offset(&out),
+            &self.fusion,
+            &args,
+        )
+        .map_err(candle::Error::wrap)?;
+        Ok((
+            MetalStorage::new(out, device.clone(), m * n_out, dtype),
+            Shape::from((m, n_out)),
+        ))
+    }
+}
+
+impl CustomOp1 for MatmulFusedOp<'_> {
+    fn name(&self) -> &'static str {
+        "affine-matmul-t-fused"
+    }
+
+    fn cpu_fwd(&self, _: &candle::CpuStorage, _: &Layout) -> Result<(candle::CpuStorage, Shape)> {
+        bail!("affine quantization: the Metal fused matmul was called on a CPU tensor")
+    }
+
+    fn metal_fwd(&self, x: &MetalStorage, x_layout: &Layout) -> Result<(MetalStorage, Shape)> {
+        self.run(x, x_layout, &[])
+    }
+}
+
+impl CustomOp2 for MatmulFusedOp<'_> {
+    fn name(&self) -> &'static str {
+        "affine-matmul-t-fused"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &candle::CpuStorage,
+        _: &Layout,
+        _: &candle::CpuStorage,
+        _: &Layout,
+    ) -> Result<(candle::CpuStorage, Shape)> {
+        bail!("affine quantization: the Metal fused matmul was called on a CPU tensor")
+    }
+
+    fn metal_fwd(
+        &self,
+        x: &MetalStorage,
+        x_layout: &Layout,
+        a: &MetalStorage,
+        a_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        self.run(x, x_layout, &[(a, a_layout)])
+    }
+}
+
+impl CustomOp3 for MatmulFusedOp<'_> {
+    fn name(&self) -> &'static str {
+        "affine-matmul-t-fused"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &candle::CpuStorage,
+        _: &Layout,
+        _: &candle::CpuStorage,
+        _: &Layout,
+        _: &candle::CpuStorage,
+        _: &Layout,
+    ) -> Result<(candle::CpuStorage, Shape)> {
+        bail!("affine quantization: the Metal fused matmul was called on a CPU tensor")
+    }
+
+    fn metal_fwd(
+        &self,
+        x: &MetalStorage,
+        x_layout: &Layout,
+        a: &MetalStorage,
+        a_layout: &Layout,
+        b: &MetalStorage,
+        b_layout: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        self.run(x, x_layout, &[(a, a_layout), (b, b_layout)])
     }
 }
 
@@ -387,6 +580,51 @@ pub(super) fn matmul_t(q: &AffineQTensor, x: &Tensor, out_dims: Vec<usize>) -> R
     let m = x.elem_count() / q.k;
     let x = activations(x, m, q.k)?;
     x.apply_op1_no_bwd(&MatmulOp(q))?.reshape(out_dims)
+}
+
+/// [`AffineQTensor::matmul_t_fused`] on Metal for a product that [`fused_supported`] (`x` is not
+/// empty).
+pub(super) fn matmul_t_fused(
+    q: &AffineQTensor,
+    x: &Tensor,
+    m: usize,
+    fusion: &Fusion<'_>,
+) -> Result<Tensor> {
+    let n_out = fusion.out_columns(q.n);
+    let mut out_dims = x.dims().to_vec();
+    *out_dims.last_mut().expect("rank >= 1") = n_out;
+    let x = activations(x, m, q.k)?;
+    let eps = fusion.rms_norm.map_or(0.0, |(_, eps)| eps);
+    let op = MatmulFusedOp {
+        q,
+        fusion: kernel_fusion(fusion),
+        eps,
+    };
+    // The kernels read the operands with wide loads: a copy of the ones that start unaligned.
+    let aligned = |t: &Tensor| -> Result<Tensor> {
+        let t = t.contiguous()?;
+        if is_aligned(&t) {
+            Ok(t)
+        } else {
+            t.force_contiguous()
+        }
+    };
+    let mut operands = Vec::new();
+    for t in fusion_operands(fusion) {
+        let flat = if t.rank() == 1 {
+            aligned(t)?
+        } else {
+            aligned(&t.reshape((m, n_out))?)?
+        };
+        operands.push(flat);
+    }
+    let y = match operands.as_slice() {
+        [] => x.apply_op1_no_bwd(&op)?,
+        [a] => x.apply_op2_no_bwd(a, &op)?,
+        [a, b] => x.apply_op3_no_bwd(a, b, &op)?,
+        _ => bail!("affine quantization: a fused product takes at most two operand tensors"),
+    };
+    y.reshape(out_dims)
 }
 
 /// [`AffineQTensor::matmul_t_rows`] on Metal (`x` and `rows` are not empty).

@@ -121,6 +121,7 @@ primitive!(f64);
 primitive!(half::bf16);
 primitive!(half::f16);
 
+#[derive(Clone, Copy)]
 pub struct BufferOffset<'a> {
     pub buffer: &'a Buffer,
     pub offset_in_bytes: usize,

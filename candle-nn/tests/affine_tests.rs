@@ -50,9 +50,15 @@
 //! for rounded weights (`weight_dtype = Some(dtype)` of `allowed_error`): in all the measurements
 //! (1 to 8 bits, 1 to 40 rows, F16 and BF16, random and real weights) MLX stayed below 5% of it.
 //! `matmul_matches_mlx_production_shapes` is the executable form of this.
+//!
+//! The bound is the one of kernels that compute `f32` products at full precision. The neural accelerators
+//! of the M5 multiply `f32` operands at the precision of TF32 where `CANDLE_METAL_ALLOW_TF32=1` (or
+//! `set_allow_tf32`) allows it, and then three of the Metal tests with `f32` activations are expected to
+//! miss the bound: run this suite with the variable unset (the kernels of `candle-metal-kernels` test the
+//! TF32 products against their own bound).
 
 use candle::{test_device, DType, Device, IndexOp, Result, Tensor};
-use candle_nn::affine::AffineQTensor;
+use candle_nn::affine::{Activation, AffineQTensor, Fusion};
 use half::{bf16, f16};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -542,8 +548,17 @@ fn load_q(
 }
 
 /// Weight rounding error to allow for on devices that go through dense weights (the generic path
-/// of devices without a kernel, CPU and Metal kernels do not round the weights).
+/// of devices without a kernel) and on the Metal GPUs with neural accelerators, whose kernels round
+/// the dequantized weights to the activation dtype (F16 and BF16) for some sizes. The other kernels
+/// of Metal and the CPU kernels do not round the weights: run this suite with
+/// `CANDLE_METAL_DISABLE_NAX=1` to check them against the strict bound on such a GPU.
 fn weight_rounding(device: &Device, dtype: DType) -> Option<DType> {
+    #[cfg(feature = "metal")]
+    if let Device::Metal(d) = device {
+        return (matches!(dtype, DType::F16 | DType::BF16)
+            && candle_metal_kernels::nax_supported(d.metal_device()))
+        .then_some(dtype);
+    }
     (!device.is_cpu() && !device.is_metal()).then_some(dtype)
 }
 
@@ -2174,10 +2189,15 @@ fn production_shapes_agree_with_the_cpu(device: &Device) -> Result<()> {
                 let got = to_f64(&got)?;
                 let want = to_f64(&want)?;
                 let rms = (want.iter().map(|v| v * v).sum::<f64>() / want.len() as f64).sqrt();
+                // Kernels that round the dequantized weights (the NAX kernels) are further from the CPU.
+                let rounding =
+                    weight_rounding(device, dtype).map_or(0.0, |d| 8.0 * unit_roundoff(d)) * rms;
                 for mi in 0..m {
                     for (j, &r) in sample.iter().enumerate() {
                         let (a, b) = (got[mi * n + r as usize], want[mi * sample.len() + j]);
-                        let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs()) + 1e-4 * rms;
+                        let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs())
+                            + 1e-4 * rms
+                            + rounding;
                         assert!(
                             (a - b).abs() <= tol,
                             "{bits}b {n}x{k} {dtype:?} m={m} row {r}: device {a} cpu {b}"
@@ -2193,8 +2213,9 @@ fn production_shapes_agree_with_the_cpu(device: &Device) -> Result<()> {
                     for mi in 0..m {
                         for (j, &r) in sample.iter().enumerate() {
                             let (a, b) = (got[mi * n + r as usize], by_rows[mi * sample.len() + j]);
-                            let tol =
-                                2.0 * unit_roundoff(dtype) * a.abs().max(b.abs()) + 1e-4 * rms;
+                            let tol = 2.0 * unit_roundoff(dtype) * a.abs().max(b.abs())
+                                + 1e-4 * rms
+                                + rounding;
                             assert!(
                                 (a - b).abs() <= tol,
                                 "{bits}b {n}x{k} {dtype:?} rows m={m} row {r}: full {a} rows {b}"
@@ -2674,3 +2695,399 @@ test_device!(
     row_numbers_may_be_views_cuda,
     row_numbers_may_be_views_metal
 );
+
+// ---------------------------------------------------------------------------------------------
+// Fused work: norm, bias, activation, residual around the product
+// ---------------------------------------------------------------------------------------------
+
+fn erf64(x: f64) -> f64 {
+    // Series for small arguments, complementary error function approximation (relative 1.2e-7) above.
+    if x.abs() < 3.0 {
+        let (mut sum, mut term) = (x, x);
+        for n in 1..80 {
+            term *= -x * x / n as f64;
+            sum += term / (2 * n + 1) as f64;
+        }
+        2.0 / std::f64::consts::PI.sqrt() * sum
+    } else {
+        let t = 1.0 / (1.0 + 0.5 * x.abs());
+        let y = t
+            * (-x * x - 1.26551223
+                + t * (1.00002368
+                    + t * (0.37409196
+                        + t * (0.09678418
+                            + t * (-0.18628806
+                                + t * (0.27886807
+                                    + t * (-1.13520398
+                                        + t * (1.48851587
+                                            + t * (-0.82215223 + t * 0.17087277)))))))))
+                .exp();
+        (1.0 - y) * x.signum()
+    }
+}
+
+fn silu64(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+#[derive(Clone, Copy)]
+struct FusionCase {
+    norm: bool,
+    bias: bool,
+    act: Activation,
+    residual: bool,
+}
+
+const FUSION_CASES: [FusionCase; 9] = [
+    FusionCase {
+        norm: true,
+        bias: false,
+        act: Activation::None,
+        residual: false,
+    },
+    FusionCase {
+        norm: false,
+        bias: true,
+        act: Activation::None,
+        residual: false,
+    },
+    FusionCase {
+        norm: false,
+        bias: false,
+        act: Activation::None,
+        residual: true,
+    },
+    FusionCase {
+        norm: true,
+        bias: false,
+        act: Activation::None,
+        residual: true,
+    },
+    FusionCase {
+        norm: false,
+        bias: true,
+        act: Activation::GeluErf,
+        residual: false,
+    },
+    FusionCase {
+        norm: true,
+        bias: true,
+        act: Activation::Silu,
+        residual: true,
+    },
+    FusionCase {
+        norm: false,
+        bias: false,
+        act: Activation::GatedSilu,
+        residual: false,
+    },
+    FusionCase {
+        norm: true,
+        bias: false,
+        act: Activation::GatedSilu,
+        residual: false,
+    },
+    FusionCase {
+        norm: true,
+        bias: false,
+        act: Activation::GatedSilu,
+        residual: true,
+    },
+];
+
+/// `matmul_t_fused` against an f64 reference of the whole computation (on the CPU and on Metal, where
+/// the kernels run the sizes they cover and the other products fall back to separate operations),
+/// and equal to `matmul_t_composed` up to rounding.
+fn fused_matches_the_reference(device: &Device) -> Result<()> {
+    let mut rng = Rng(31);
+    let mut kernels = 0usize;
+    let mut cases = 0usize;
+    for (bits, group, dtype) in [
+        (4usize, 64usize, DType::F16),
+        (8, 64, DType::F16),
+        (4, 64, DType::BF16),
+        (3, 32, DType::F32),
+    ] {
+        // K = 64 is not a multiple of 128: no fused kernel, the operations run one after the other.
+        for (n, k) in [(192usize, 256usize), (96, 64)] {
+            let q = random_q(&mut rng, n, k, bits, group, dtype, device)?;
+            let host = HostQ::from_q(&q)?;
+            let all: Vec<usize> = (0..n).collect();
+            for (m, lead) in [
+                (1usize, vec![1]),
+                (3, vec![3]),
+                (8, vec![8]),
+                (18, vec![3, 6]),
+                (25, vec![25]),
+            ] {
+                for case in FUSION_CASES {
+                    let n_out = if case.act == Activation::GatedSilu {
+                        n / 2
+                    } else {
+                        n
+                    };
+                    let mut x_dims = lead.clone();
+                    x_dims.push(k);
+                    let mut o_dims = lead.clone();
+                    o_dims.push(n_out);
+                    let x = random_tensor(&mut rng, &x_dims, dtype, device)?;
+                    let weight =
+                        (random_tensor(&mut rng, &[k], dtype, device)? * 0.25)?.affine(1.0, 1.0)?;
+                    let bias = random_tensor(&mut rng, &[n_out], dtype, device)?;
+                    let residual = random_tensor(&mut rng, &o_dims, dtype, device)?;
+                    let eps = 1e-6f32;
+                    let mut fusion = Fusion::new().activation(case.act);
+                    if case.norm {
+                        fusion = fusion.rms_norm(&weight, eps);
+                    }
+                    if case.bias {
+                        fusion = fusion.bias(&bias);
+                    }
+                    if case.residual {
+                        fusion = fusion.residual(&residual);
+                    }
+                    let what = format!("{bits}b g{group} {dtype:?} n={n} k={k} m={m} {lead:?} norm={} bias={} act={:?} res={}", case.norm, case.bias, case.act, case.residual);
+                    kernels += usize::from(q.fused_kernel_available(&x, &fusion));
+                    cases += 1;
+                    let got = q.matmul_t_fused(&x, &fusion)?;
+                    assert_eq!(got.dims(), &o_dims[..], "{what}: shape");
+                    assert_eq!(got.dtype(), dtype, "{what}: dtype");
+                    assert_eq!(got.device().location(), device.location(), "{what}: device");
+                    let got = to_f64(&got.to_device(&Device::Cpu)?)?;
+
+                    // f64 reference.
+                    let xf = to_f64(&x.to_device(&Device::Cpu)?)?;
+                    let wf = to_f64(&weight.to_device(&Device::Cpu)?)?;
+                    let bf = to_f64(&bias.to_device(&Device::Cpu)?)?;
+                    let rf = to_f64(&residual.to_device(&Device::Cpu)?)?;
+                    let xn: Vec<f64> = (0..m)
+                        .flat_map(|mi| {
+                            let row = &xf[mi * k..(mi + 1) * k];
+                            let inv = if case.norm {
+                                1.0 / (row.iter().map(|v| v * v).sum::<f64>() / k as f64
+                                    + f64::from(eps))
+                                .sqrt()
+                            } else {
+                                1.0
+                            };
+                            (0..k)
+                                .map(|i| row[i] * if case.norm { inv * wf[i] } else { 1.0 })
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    let (prod, budget) = host.matmul(&xn, m, &all);
+                    let u = unit_roundoff(dtype);
+                    let depth = (group / 8 + k / group + 8) as f64;
+                    // Separate operations round the normalized activations to the dtype of x first.
+                    let weight_round =
+                        weight_rounding(device, dtype).map_or(0.0, |d| 2.0 * unit_roundoff(d));
+                    let acc_of = |b: f64| {
+                        (depth * 2f64.powi(-24) + if case.norm { u } else { 0.0 } + weight_round)
+                            * b
+                    };
+                    for mi in 0..m {
+                        for c in 0..n_out {
+                            let mut mag = 0f64;
+                            let mut acc = acc_of(budget[mi * n + c]);
+                            let mut v = prod[mi * n + c];
+                            if case.act == Activation::GatedSilu {
+                                let up = prod[mi * n + n_out + c];
+                                acc = 1.1 * up.abs() * acc
+                                    + silu64(v).abs() * acc_of(budget[mi * n + n_out + c]);
+                                mag += v.abs() + up.abs() + (silu64(v) * up).abs();
+                                v = silu64(v) * up;
+                            } else {
+                                mag += v.abs();
+                                if case.bias {
+                                    v += bf[c];
+                                    mag += bf[c].abs();
+                                }
+                                match case.act {
+                                    Activation::Silu => {
+                                        acc *= 1.1;
+                                        v = silu64(v);
+                                    }
+                                    Activation::GeluErf => {
+                                        acc = 1.13 * acc + 1.5e-7 * v.abs();
+                                        v = 0.5
+                                            * v
+                                            * (1.0 + erf64(v * std::f64::consts::FRAC_1_SQRT_2));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            mag += v.abs();
+                            if case.residual {
+                                v += rf[mi * n_out + c];
+                                mag += rf[mi * n_out + c].abs();
+                            }
+                            let allowed = acc + 5.0 * u * mag + 1e-6 * mag + 2f64.powi(-24);
+                            let i = mi * n_out + c;
+                            assert!(
+                                (got[i] - v).abs() <= allowed,
+                                "{what}: element {i} (row {mi} column {c}): got {:e} want {:e} (error {:e} > {:e}; product {:e} budget {:e} bias {:e} residual {:e} kernel {})",
+                                got[i],
+                                v,
+                                (got[i] - v).abs(),
+                                allowed,
+                                prod[mi * n + c],
+                                budget[mi * n + c],
+                                bf[c],
+                                rf[mi * n_out + c],
+                                q.fused_kernel_available(&x, &fusion)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if device.is_metal() {
+        assert!(kernels > 0, "no product ran as one kernel");
+    } else {
+        assert_eq!(kernels, 0, "the CPU has no fused kernels");
+    }
+    eprintln!("[affine fused] {cases} cases, {kernels} on a fused kernel");
+    Ok(())
+}
+test_device!(
+    fused_matches_the_reference,
+    fused_matches_the_reference_cpu,
+    fused_matches_the_reference_cuda,
+    fused_matches_the_reference_metal
+);
+
+/// The fused entry point rejects operands of the wrong dtype, shape or device and works without any
+/// fusion, with empty activations and with gated activations of an odd number of rows refused.
+fn fused_errors_and_edges(device: &Device) -> Result<()> {
+    let mut rng = Rng(32);
+    let q = random_q(&mut rng, 64, 128, 4, 64, DType::F16, device)?;
+    let x = random_tensor(&mut rng, &[4, 128], DType::F16, device)?;
+    // No fusion: the plain product.
+    let plain = q.matmul_t(&x)?;
+    let same = q.matmul_t_fused(&x, &Fusion::new())?;
+    assert_eq!(
+        to_bits_f32(&plain.to_device(&Device::Cpu)?)?,
+        to_bits_f32(&same.to_device(&Device::Cpu)?)?
+    );
+    // Wrong operands.
+    let wrong_dtype = Tensor::ones(128, DType::F32, device)?;
+    assert!(q
+        .matmul_t_fused(&x, &Fusion::new().rms_norm(&wrong_dtype, 1e-6))
+        .is_err());
+    let short = Tensor::ones(127, DType::F16, device)?;
+    assert!(q
+        .matmul_t_fused(&x, &Fusion::new().rms_norm(&short, 1e-6))
+        .is_err());
+    let bias = Tensor::ones(63, DType::F16, device)?;
+    assert!(q.matmul_t_fused(&x, &Fusion::new().bias(&bias)).is_err());
+    let residual = Tensor::ones((4, 63), DType::F16, device)?;
+    assert!(q
+        .matmul_t_fused(&x, &Fusion::new().residual(&residual))
+        .is_err());
+    // A gated activation halves the columns (the residual has n / 2) and takes no bias.
+    let half_residual = Tensor::ones((4, 32), DType::F16, device)?;
+    let gated = Fusion::new()
+        .activation(Activation::GatedSilu)
+        .residual(&half_residual);
+    assert_eq!(q.matmul_t_fused(&x, &gated)?.dims(), &[4, 32]);
+    let half_bias = Tensor::ones(32, DType::F16, device)?;
+    assert!(q
+        .matmul_t_fused(
+            &x,
+            &Fusion::new()
+                .activation(Activation::GatedSilu)
+                .bias(&half_bias)
+        )
+        .is_err());
+    // Empty activations.
+    let empty = Tensor::zeros((0, 128), DType::F16, device)?;
+    let weight = Tensor::ones(128, DType::F16, device)?;
+    let y = q.matmul_t_fused(
+        &empty,
+        &Fusion::new()
+            .rms_norm(&weight, 1e-6)
+            .activation(Activation::GatedSilu),
+    )?;
+    assert_eq!(y.dims(), &[0, 32]);
+    // Activations on the other device.
+    if device.is_metal() {
+        let cpu_x = x.to_device(&Device::Cpu)?;
+        assert!(q
+            .matmul_t_fused(&cpu_x, &Fusion::new().rms_norm(&weight, 1e-6))
+            .is_err());
+    }
+    Ok(())
+}
+test_device!(
+    fused_errors_and_edges,
+    fused_errors_and_edges_cpu,
+    fused_errors_and_edges_cuda,
+    fused_errors_and_edges_metal
+);
+
+/// A system whose compiler cannot build the neural-accelerator kernels (`CANDLE_METAL_NAX_FAIL_BUILD=1` fakes that;
+/// the test runs itself in a process of its own with the variable set, since the process remembers the failure): a
+/// fused product that only those kernels cover (more rows than the other fused kernels take) is done by separate
+/// operations, with the result of `matmul_t_composed`, and the products after it do not try the kernels again.
+#[cfg(feature = "metal")]
+#[test]
+fn fused_runs_the_separate_operations_when_the_accelerator_kernels_do_not_build() -> Result<()> {
+    const NAME: &str =
+        "fused_runs_the_separate_operations_when_the_accelerator_kernels_do_not_build";
+    let device = Device::new_metal(0)?;
+    let Device::Metal(metal) = &device else {
+        unreachable!("a Metal device")
+    };
+    if !candle_metal_kernels::nax_supported(metal.metal_device()) {
+        eprintln!(
+            "[affine nax fallback] skipped: no neural accelerators here (or they are disabled)"
+        );
+        return Ok(());
+    }
+    if std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env("CANDLE_METAL_NAX_FAIL_BUILD", "1")
+            .output()?;
+        assert!(
+            out.status.success(),
+            "the process with the failing build:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
+    let mut rng = Rng(41);
+    let q = random_q(&mut rng, 192, 256, 4, 64, DType::F16, &device)?;
+    let x = random_tensor(&mut rng, &[100, 256], DType::F16, &device)?;
+    let bias = random_tensor(&mut rng, &[192], DType::F16, &device)?;
+    let residual = random_tensor(&mut rng, &[100, 192], DType::F16, &device)?;
+    let fusion = Fusion::new()
+        .bias(&bias)
+        .activation(Activation::GeluErf)
+        .residual(&residual);
+    assert!(
+        q.fused_kernel_available(&x, &fusion),
+        "before: the neural-accelerator kernel fuses 100 rows"
+    );
+    let y = q.matmul_t_fused(&x, &fusion)?;
+    assert!(
+        !q.fused_kernel_available(&x, &fusion),
+        "after: the failure is remembered, there is no fused kernel for 100 rows"
+    );
+    let want = q.matmul_t_composed(&x, &fusion)?;
+    assert_eq!(
+        to_f64(&y.to_device(&Device::Cpu)?)?,
+        to_f64(&want.to_device(&Device::Cpu)?)?,
+        "the separate operations ran, on the other kernels"
+    );
+    // The plain product and a product with fewer rows (the other fused kernel) work as before.
+    let plain = q.matmul_t(&x)?;
+    assert_eq!(plain.dims(), &[100, 192]);
+    let few = random_tensor(&mut rng, &[8, 256], DType::F16, &device)?;
+    let y = q.matmul_t_fused(&few, &Fusion::new().bias(&bias))?;
+    assert_eq!(y.dims(), &[8, 192]);
+    eprintln!("[affine nax fallback] ok");
+    Ok(())
+}

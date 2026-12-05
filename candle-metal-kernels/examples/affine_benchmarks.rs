@@ -29,13 +29,25 @@
 //!
 //! `gather` copies the dequantized rows; `rows` multiplies the activations by the selected rows of
 //! the matrix, which is what `AffineQTensor::matmul_t_rows` does on a GPU.
+//!
+//! `--op fused` times the work that the product kernel can do around the product (see
+//! `AffineFusion`) against the same work as separate kernels of this crate (the RMS norm, the unary
+//! and binary kernels on contiguous buffers, so the separate version is the best case of the
+//! composition: no strided views, no extra copies):
+//!
+//! ```text
+//! cargo run --release --example affine_benchmarks -- --op fused --shapes 6144x1024,1024x3072 \
+//!     --ms 1,4,8,12,18 --fusions norm,residual,gated,gated_norm,bias_gelu
+//! ```
 
 use anyhow::{bail, Result};
 use candle_metal_kernels::metal::{CommandBuffer, Device};
 use candle_metal_kernels::{
-    affine_matmul_t_workspace_bytes, call_affine_dequantize, call_affine_gather_dequantize,
-    call_affine_matmul_t, call_affine_matmul_t_rows, AffineQuantSpec, BufferOffset, DType, Kernels,
-    RESOURCE_OPTIONS,
+    affine_fused_matmul_supported, affine_matmul_t_kernel_name, affine_matmul_t_workspace_bytes,
+    call_affine_dequantize, call_affine_gather_dequantize, call_affine_matmul_t,
+    call_affine_matmul_t_fused, call_affine_matmul_t_rows, call_binary_contiguous, call_rms_norm,
+    call_unary_contiguous, unary, AffineAct, AffineFusion, AffineFusionArgs, AffineQuantSpec,
+    BufferOffset, DType, Kernels, RESOURCE_OPTIONS,
 };
 use clap::Parser;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
@@ -69,6 +81,10 @@ struct Args {
     /// of `--ids` rows) or `rows` (the product with `--ids` selected rows of the matrix).
     #[arg(long, default_value = "matmul")]
     op: String,
+    /// Fusions timed by `--op fused`: any of `norm`, `bias`, `residual`, `norm_residual`, `gated`,
+    /// `gated_norm`, `bias_gelu`.
+    #[arg(long, default_value = "norm,residual,gated,gated_norm,bias_gelu")]
+    fusions: String,
     /// Numbers of rows looked up by `gather` and scored by `rows`.
     #[arg(long, default_value = "1,16,64,512,2000")]
     ids: String,
@@ -168,6 +184,19 @@ fn main() -> Result<()> {
                 buffer(&to_bytes(dtype, &biases))?,
             ));
         }
+        if args.op == "fused" {
+            run_fused_op(
+                &args,
+                &device,
+                &queue,
+                &kernels,
+                spec,
+                (n, k),
+                &weights,
+                &mut rng,
+            )?;
+            continue;
+        }
         if args.op != "matmul" {
             run_other_op(
                 &args,
@@ -244,18 +273,22 @@ fn main() -> Result<()> {
                 }
             }
             let median = quantile(&mut gpu, 0.5);
+            let mut line = serde_json_line(
+                n,
+                k,
+                m,
+                &args,
+                median,
+                quantile(&mut gpu, 0.1),
+                quantile(&mut wall, 0.5),
+                set_bytes,
+            );
+            // The kernel that ran, and the arithmetic throughput (what matters with many rows).
+            line.pop();
             println!(
-                "{}",
-                serde_json_line(
-                    n,
-                    k,
-                    m,
-                    &args,
-                    median,
-                    quantile(&mut gpu, 0.1),
-                    quantile(&mut wall, 0.5),
-                    set_bytes
-                )
+                "{line},\"kernel\":\"{}\",\"tflops\":{:.2}}}",
+                affine_matmul_t_kernel_name(&device, spec, (m, n, k)),
+                2.0 * (m * n * k) as f64 / (median * 1e-6) / 1e12
             );
         }
     }
@@ -437,6 +470,273 @@ fn run_other_op(
                 args.chain,
                 moved / (median * 1e-6) / 1e9
             );
+        }
+    }
+    Ok(())
+}
+
+/// Times `--op fused`: for every fusion and number of rows a chain of products with the work fused
+/// into the kernel and the same chain with the work as separate kernels.
+#[allow(clippy::too_many_arguments)]
+fn run_fused_op(
+    args: &Args,
+    device: &Device,
+    queue: &candle_metal_kernels::metal::CommandQueue,
+    kernels: &Kernels,
+    spec: AffineQuantSpec,
+    (n, k): (usize, usize),
+    weights: &[Weights],
+    rng: &mut Rng,
+) -> Result<()> {
+    let esize = match spec.dtype {
+        DType::F32 => 4,
+        _ => 2,
+    };
+    let suffix = match spec.dtype {
+        DType::F16 => "f16",
+        DType::BF16 => "bf16",
+        _ => "f32",
+    };
+    let max_m = args
+        .ms
+        .split(',')
+        .map(|m| m.parse::<usize>().unwrap())
+        .max()
+        .unwrap();
+    let cols = k.max(n);
+    let mut host = |values: usize| {
+        let data: Vec<f32> = (0..values).map(|_| rng.unif() * 2.0 - 1.0).collect();
+        to_bytes(spec.dtype, &data)
+    };
+    let new_buf = |bytes: &[u8]| {
+        device.new_buffer_with_data(bytes.as_ptr() as *const _, bytes.len(), RESOURCE_OPTIONS)
+    };
+    let acts = [new_buf(&host(max_m * cols))?, new_buf(&host(max_m * cols))?];
+    let normed = device.new_buffer(max_m * cols * esize, RESOURCE_OPTIONS)?;
+    let wide = device.new_buffer(max_m * cols * esize, RESOURCE_OPTIONS)?;
+    let narrow = device.new_buffer(max_m * cols * esize, RESOURCE_OPTIONS)?;
+    let wide2 = device.new_buffer(max_m * cols * esize, RESOURCE_OPTIONS)?;
+    let norm_weight = new_buf(&to_bytes(spec.dtype, &vec![1.0f32; k]))?;
+    let bias = new_buf(&host(n))?;
+    let residual = new_buf(&host(max_m * cols))?;
+    let at = BufferOffset::zero_offset;
+    for name in args.fusions.split(',') {
+        let none = AffineFusion::default();
+        let fusion = match name {
+            "norm" => AffineFusion { norm: true, ..none },
+            "bias" => AffineFusion { bias: true, ..none },
+            "residual" => AffineFusion {
+                residual: true,
+                ..none
+            },
+            "norm_residual" => AffineFusion {
+                norm: true,
+                residual: true,
+                ..none
+            },
+            "gated" => AffineFusion {
+                act: AffineAct::GatedSilu,
+                ..none
+            },
+            "gated_norm" => AffineFusion {
+                norm: true,
+                act: AffineAct::GatedSilu,
+                ..none
+            },
+            "bias_gelu" => AffineFusion {
+                bias: true,
+                act: AffineAct::GeluErf,
+                ..none
+            },
+            other => bail!("unknown fusion {other}"),
+        };
+        for m in args.ms.split(',') {
+            let m: usize = m.parse()?;
+            if !affine_fused_matmul_supported(device, spec, (m, n, k), &fusion) {
+                continue;
+            }
+            let n_out = fusion.out_columns(n);
+            let workspace_bytes = affine_matmul_t_workspace_bytes(device, spec, (m, n, k));
+            let workspace = if workspace_bytes > 0 {
+                Some(device.new_buffer(workspace_bytes, RESOURCE_OPTIONS)?)
+            } else {
+                None
+            };
+            // `variant` 0: fused kernel, 1: separate kernels, one command buffer of each after the other.
+            let mut gpus: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+            let warm_until = Instant::now() + Duration::from_millis(args.warmup_ms);
+            let mut rep = 0usize;
+            while gpus[0].len() < args.reps {
+                let measuring = rep >= 20 && Instant::now() >= warm_until;
+                rep += 1;
+                for (variant, samples) in gpus.iter_mut().enumerate() {
+                    let cb = CommandBuffer::new(queue.commandBuffer().expect("command buffer"));
+                    let encoder = cb.compute_command_encoder_no_fence();
+                    for i in 0..args.chain {
+                        let (w, s, b) = &weights[i % weights.len()];
+                        let (x, y) = (&acts[i % 2], &acts[(i + 1) % 2]);
+                        if variant == 0 {
+                            let fargs = AffineFusionArgs {
+                                norm_weight: fusion.norm.then(|| at(&norm_weight)),
+                                norm_eps: 1e-6,
+                                bias: fusion.bias.then(|| at(&bias)),
+                                residual: fusion.residual.then(|| at(&residual)),
+                            };
+                            call_affine_matmul_t_fused(
+                                device,
+                                &encoder,
+                                kernels,
+                                spec,
+                                (m, n, k),
+                                at(x),
+                                (at(w), at(s), at(b)),
+                                at(y),
+                                &fusion,
+                                &fargs,
+                            )?;
+                            continue;
+                        }
+                        // The same work as separate kernels (contiguous buffers: the best case).
+                        let input = if fusion.norm {
+                            call_rms_norm(
+                                device,
+                                &encoder,
+                                kernels,
+                                match spec.dtype {
+                                    DType::F16 => "rmsnorm_f16",
+                                    DType::BF16 => "rmsnorm_bf16",
+                                    _ => "rmsnorm_f32",
+                                },
+                                m * k,
+                                k,
+                                1e-6,
+                                x,
+                                0,
+                                &norm_weight,
+                                0,
+                                &normed,
+                            )?;
+                            &normed
+                        } else {
+                            x
+                        };
+                        // The work that follows the product, one kernel each: the bias, the
+                        // activation (the gated one is two) and the residual; the last one writes
+                        // the output of the product.
+                        #[derive(Clone, Copy)]
+                        enum Post {
+                            AddBias,
+                            Silu,
+                            Mul,
+                            Gelu,
+                            AddResidual,
+                        }
+                        let mut post = Vec::new();
+                        if fusion.bias {
+                            post.push(Post::AddBias);
+                        }
+                        match fusion.act {
+                            AffineAct::GatedSilu => {
+                                post.push(Post::Silu);
+                                post.push(Post::Mul);
+                            }
+                            AffineAct::GeluErf => post.push(Post::Gelu),
+                            AffineAct::Silu => post.push(Post::Silu),
+                            AffineAct::None => {}
+                        }
+                        if fusion.residual {
+                            post.push(Post::AddResidual);
+                        }
+                        call_affine_matmul_t(
+                            device,
+                            &encoder,
+                            kernels,
+                            spec,
+                            (m, n, k),
+                            at(input),
+                            at(w),
+                            at(s),
+                            at(b),
+                            at(if post.is_empty() { y } else { &wide }),
+                            workspace.as_ref(),
+                        )?;
+                        let count = m * n_out;
+                        let activation = |op: Post| match (op, spec.dtype) {
+                            (Post::Gelu, DType::F16) => unary::contiguous::gelu_erf::HALF,
+                            (Post::Gelu, DType::BF16) => unary::contiguous::gelu_erf::BFLOAT,
+                            (Post::Gelu, _) => unary::contiguous::gelu_erf::FLOAT,
+                            (_, DType::F16) => unary::contiguous::silu::HALF,
+                            (_, DType::BF16) => unary::contiguous::silu::BFLOAT,
+                            (_, _) => unary::contiguous::silu::FLOAT,
+                        };
+                        let mut current: &candle_metal_kernels::metal::Buffer = &wide;
+                        let mut spare = [&narrow, &wide2];
+                        for (index, op) in post.iter().enumerate() {
+                            let output = if index + 1 == post.len() { y } else { spare[0] };
+                            match op {
+                                Post::AddBias | Post::AddResidual => call_binary_contiguous(
+                                    device,
+                                    &encoder,
+                                    kernels,
+                                    format!("badd_{suffix}"),
+                                    esize,
+                                    count,
+                                    at(current),
+                                    at(&residual),
+                                    output,
+                                )?,
+                                Post::Mul => call_binary_contiguous(
+                                    device,
+                                    &encoder,
+                                    kernels,
+                                    format!("bmul_{suffix}"),
+                                    esize,
+                                    count,
+                                    at(current),
+                                    at(&wide),
+                                    output,
+                                )?,
+                                Post::Silu | Post::Gelu => call_unary_contiguous(
+                                    device,
+                                    &encoder,
+                                    kernels,
+                                    activation(*op),
+                                    esize,
+                                    count,
+                                    at(current),
+                                    output,
+                                )?,
+                            }
+                            current = output;
+                            spare.swap(0, 1);
+                        }
+                    }
+                    encoder.end_encoding();
+                    cb.commit();
+                    cb.wait_until_completed();
+                    if let Some(e) = cb.error() {
+                        bail!("command buffer failed: {e}");
+                    }
+                    if measuring {
+                        samples.push(
+                            (cb.as_ref().GPUEndTime() - cb.as_ref().GPUStartTime()) * 1e6
+                                / args.chain as f64,
+                        );
+                    }
+                }
+            }
+            for (variant, gpu) in gpus.iter_mut().enumerate() {
+                println!(
+                    "{{\"op\":\"fused\",\"fusion\":\"{name}\",\"how\":\"{}\",\"n\":{n},\"k\":{k},\"m\":{m},\"bits\":{},\"group\":{},\"dtype\":\"{}\",\"chain\":{},\"gpu_us\":{:.2},\"gpu_p10_us\":{:.2}}}",
+                    if variant == 0 { "fused" } else { "separate" },
+                    args.bits,
+                    args.group,
+                    args.dtype,
+                    args.chain,
+                    quantile(gpu, 0.5),
+                    quantile(gpu, 0.1)
+                );
+            }
         }
     }
     Ok(())

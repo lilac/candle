@@ -1636,6 +1636,224 @@ fn mlx_gemm() {
     }
 }
 
+/// The dense `f16` and `bf16` product in the layout of a linear layer (`B` as `[n, k]`) against an f64
+/// reference, with partial tiles, batches (also a broadcast `B`), offsets and both dtypes: on the GPUs with
+/// neural accelerators this runs their kernel (`CANDLE_METAL_DISABLE_NAX=1` runs the others). The reference is
+/// computed for a sample of the results (all of them for the small products).
+#[test]
+fn mlx_gemm_linear_layout_matches_reference() {
+    let device = device();
+    eprintln!(
+        "[mlx gemm linear] neural accelerators: {}",
+        nax_supported(&device)
+    );
+    let mut rng = rng();
+    let mut worst = 0f64;
+    // (batch, m, n, k, B broadcast over the batch, offset of A in values)
+    let cases: [(usize, usize, usize, usize, bool, usize); 18] = [
+        (1, 64, 128, 64, false, 0),
+        (1, 100, 100, 96, false, 0),
+        (1, 33, 480, 4320, false, 0),
+        (1, 257, 130, 32, false, 0),
+        (2, 70, 96, 128, false, 0),
+        (3, 50, 64, 32, false, 0),
+        (3, 40, 64, 64, true, 0),
+        (1, 17, 36, 32, false, 0),
+        (1, 1000, 480, 4320, false, 0),
+        (1, 129, 1000, 1024, false, 8),
+        (4, 31, 4100, 64, true, 0),
+        (1, 4097, 64, 32, false, 0),
+        (1, 16, 16, 32, false, 4),
+        (2, 33, 17, 64, false, 0),
+        (1, 2, 64, 32, false, 0),
+        (1, 5, 100, 64, false, 0),
+        (2, 8, 48, 96, false, 0),
+        (1, 15, 32, 32, false, 4),
+    ];
+    for dtype in [GemmDType::F16, GemmDType::BF16] {
+        let (round, unit): (fn(f32) -> f64, f64) = match dtype {
+            GemmDType::BF16 => (|v| f64::from(bf16::from_f32(v).to_f32()), 2f64.powi(-8)),
+            _ => (|v| f64::from(f16::from_f32(v).to_f32()), 2f64.powi(-11)),
+        };
+        for (b, m, n, k, broadcast, a_offset) in cases {
+            let a_len = a_offset + b * m * k;
+            let b_batches = if broadcast { 1 } else { b };
+            let a_vals: Vec<f64> = (0..a_len)
+                .map(|_| round(rng.random_range(-1.0..1.0)))
+                .collect();
+            let b_vals: Vec<f64> = (0..b_batches * n * k)
+                .map(|_| round(rng.random_range(-1.0..1.0)))
+                .collect();
+            let (got, offset_bytes) = {
+                let to_bytes = |v: &[f64]| -> Vec<u8> {
+                    match dtype {
+                        GemmDType::BF16 => v
+                            .iter()
+                            .flat_map(|x| bf16::from_f64(*x).to_le_bytes())
+                            .collect(),
+                        _ => v
+                            .iter()
+                            .flat_map(|x| f16::from_f64(*x).to_le_bytes())
+                            .collect(),
+                    }
+                };
+                let lhs_bytes = to_bytes(&a_vals);
+                let rhs_bytes = to_bytes(&b_vals);
+                let commands = commands(&device);
+                let kernels = Kernels::new();
+                let encoder = commands.command_encoder().unwrap();
+                let lhs = new_buffer(&device, &lhs_bytes);
+                let rhs = new_buffer(&device, &rhs_bytes);
+                let output = device.new_buffer(b * m * n * 2, RESOURCE_OPTIONS).unwrap();
+                call_mlx_gemm(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    (b, m, n, k),
+                    &[m * k, k, 1],
+                    a_offset * 2,
+                    &lhs,
+                    &[if broadcast { 0 } else { n * k }, 1, k],
+                    0,
+                    &rhs,
+                    &output,
+                )
+                .unwrap();
+                drop(encoder);
+                commands.wait_until_completed().unwrap();
+                let raw: Vec<u16> = read_to_vec(&output, b * m * n);
+                let got: Vec<f64> = raw
+                    .iter()
+                    .map(|bits| match dtype {
+                        GemmDType::BF16 => f64::from(bf16::from_bits(*bits).to_f32()),
+                        _ => f64::from(f16::from_bits(*bits).to_f32()),
+                    })
+                    .collect();
+                (got, a_offset * 2)
+            };
+            assert_eq!(offset_bytes, a_offset * 2);
+            // The elements that are checked.
+            let total = b * m * n;
+            let stride = if total <= 20_000 { 1 } else { total / 997 + 1 };
+            let mut index = 0usize;
+            while index < total {
+                let (bi, rem) = (index / (m * n), index % (m * n));
+                let (mi, ni) = (rem / n, rem % n);
+                let a_row = &a_vals[a_offset + (bi * m + mi) * k..][..k];
+                let b_row = &b_vals[(if broadcast { 0 } else { bi }) * n * k + ni * k..][..k];
+                let (mut want, mut mag) = (0f64, 0f64);
+                for (x, y) in a_row.iter().zip(b_row) {
+                    want += x * y;
+                    mag += (x * y).abs();
+                }
+                // f32 accumulation (in any order) and one rounding of the result.
+                let allowed = k as f64 * 2f64.powi(-24) * mag + unit * want.abs() + 2f64.powi(-24);
+                let err = (got[index] - want).abs();
+                worst = worst.max(err / allowed);
+                assert!(
+                    err <= allowed,
+                    "{dtype:?} b={b} m={m} n={n} k={k} element ({bi}, {mi}, {ni}): got {} want {want} (error {err:e} > {allowed:e})",
+                    got[index]
+                );
+                index += stride;
+            }
+        }
+    }
+    eprintln!("[mlx gemm linear] worst error / allowed: {worst:.3}");
+}
+
+/// The dense product on a system whose compiler cannot build the kernel of the neural accelerators
+/// (`CANDLE_METAL_NAX_FAIL_BUILD=1` fakes that; the test runs itself in a process of its own with the variable set,
+/// since the process remembers the failure): the product still comes out, from the other kernels, and the failure is
+/// remembered.
+#[test]
+fn mlx_gemm_nax_falls_back_when_its_kernel_does_not_build() {
+    let device = device();
+    if !nax_supported(&device) {
+        eprintln!(
+            "[mlx gemm nax fallback] skipped: no neural accelerators here (or they are disabled)"
+        );
+        return;
+    }
+    if std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::mlx_gemm_nax_falls_back_when_its_kernel_does_not_build",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CANDLE_METAL_NAX_FAIL_BUILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "the process with the failing build:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let (b, m, n, k) = (1usize, 64usize, 96usize, 64usize);
+    let mut rng = rng();
+    let round = |v: f32| f64::from(f16::from_f32(v).to_f32());
+    let a_vals: Vec<f64> = (0..m * k)
+        .map(|_| round(rng.random_range(-1.0..1.0)))
+        .collect();
+    let b_vals: Vec<f64> = (0..n * k)
+        .map(|_| round(rng.random_range(-1.0..1.0)))
+        .collect();
+    let to_bytes = |v: &[f64]| -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| f16::from_f64(*x).to_le_bytes())
+            .collect()
+    };
+    let commands = commands(&device);
+    let kernels = Kernels::new();
+    let encoder = commands.command_encoder().unwrap();
+    let lhs = new_buffer(&device, &to_bytes(&a_vals));
+    let rhs = new_buffer(&device, &to_bytes(&b_vals));
+    let output = device.new_buffer(b * m * n * 2, RESOURCE_OPTIONS).unwrap();
+    call_mlx_gemm(
+        &device,
+        &encoder,
+        &kernels,
+        GemmDType::F16,
+        (b, m, n, k),
+        &[m * k, k, 1],
+        0,
+        &lhs,
+        &[n * k, 1, k],
+        0,
+        &rhs,
+        &output,
+    )
+    .unwrap();
+    drop(encoder);
+    commands.wait_until_completed().unwrap();
+    assert!(!nax_supported(&device), "the failure is remembered");
+    let raw: Vec<u16> = read_to_vec(&output, b * m * n);
+    for mi in 0..m {
+        for ni in 0..n {
+            let (mut want, mut mag) = (0f64, 0f64);
+            for ki in 0..k {
+                let t = a_vals[mi * k + ki] * b_vals[ni * k + ki];
+                want += t;
+                mag += t.abs();
+            }
+            let got = f64::from(f16::from_bits(raw[mi * n + ni]).to_f32());
+            let allowed =
+                k as f64 * 2f64.powi(-24) * mag + 2f64.powi(-11) * want.abs() + 2f64.powi(-24);
+            assert!(
+                (got - want).abs() <= allowed,
+                "element ({mi}, {ni}): got {got} want {want}"
+            );
+        }
+    }
+    eprintln!("[mlx gemm nax fallback] ok");
+}
+
 fn run_random<T: Clone>(name: &'static str, seed: u64, length: usize, a: f32, b: f32) -> Vec<T> {
     let device = device();
     let kernels = Kernels::new();

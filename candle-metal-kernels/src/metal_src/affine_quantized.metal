@@ -949,6 +949,50 @@ METAL_FUNC void frag_mma(
   D = reinterpret_cast<thread vec<float, 2>&>(D_mat.thread_elements());
 }
 
+// Work that the simdgroup-matrix matrix-vector kernel (`affine_qmv_mma`) can do around the product, chosen
+// by function constants (the host sets all four for this kernel):
+//
+// * `fuse_norm`: the activations are normalized first, `x / sqrt(mean(x^2) + eps) * norm_w` (RMS norm over
+//   K, `norm_w` has K values of the activation type, `norm_eps` is a float). The product is computed
+//   with `x * norm_w`, the sum of squares of every vector is accumulated on the way and the sum
+//   over K is scaled by `rsqrt(sum / K + eps)` at the end, so that the activations are read once.
+// * `fuse_bias`: `bias_v[column]` is added to every result row.
+// * `fuse_act`: 1 = the rows of the matrix are the gate rows `[0, N / 2)` followed by the up rows
+//   `[N / 2, N)` of a gated activation and the result has N / 2 columns, `silu(gate) * up`; 2 = the
+//   exact (erf) GELU, 3 = SiLU of every result.
+// * `fuse_res`: `res[row, column]` (same layout as the result) is added last.
+//
+// All of it is evaluated in float on the f32 sums; the result is rounded once.
+constant bool fuse_norm [[function_constant(1)]];
+constant ushort fuse_act [[function_constant(2)]];
+constant bool fuse_bias [[function_constant(3)]];
+constant bool fuse_res [[function_constant(4)]];
+
+#define AFFINE_FUSION_ARGS                                                  \
+  const device T* norm_w [[buffer(12), function_constant(fuse_norm)]],      \
+  const constant float& norm_eps [[buffer(13), function_constant(fuse_norm)]], \
+  const device T* bias_v [[buffer(14), function_constant(fuse_bias)]],      \
+  const device T* res [[buffer(15), function_constant(fuse_res)]]
+
+// The Abramowitz-Stegun 7.1.26 approximation of erf (absolute error below 1.5e-7), like the unary
+// kernels of this crate.
+METAL_FUNC float affine_erf(float x) {
+  const float a1 = 0.254829592f;
+  const float a2 = -0.284496736f;
+  const float a3 = 1.421413741f;
+  const float a4 = -1.453152027f;
+  const float a5 = 1.061405429f;
+  const float p = 0.3275911f;
+  const float ax = fabs(x);
+  const float t = 1.0f / (1.0f + p * ax);
+  const float y = 1.0f - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * exp(-ax * ax);
+  return x < 0 ? -y : y;
+}
+
+METAL_FUNC float affine_silu(float x) {
+  return x / (1.0f + exp(-x));
+}
+
 // Matrix-vector products with a few vectors (M <= 8 * TM) on simdgroup matrices, after
 // `affine_qmv_mma` of MLX 0.32.5 (mlx/backend/metal/kernels/quantized.h).
 //
@@ -967,7 +1011,11 @@ METAL_FUNC void frag_mma(
 // ahead for the very large ones (a vocabulary).
 // Requirements: 2 <= BITS <= 8, K a multiple of 128, N a multiple of BN (8 or 16), the activations
 // and the packed weights aligned to 16 bytes (32 for float activations) and the scales to 2 bytes.
-// grid = (N / BN), threadgroup = (32, WK).
+// grid = (N / BN), threadgroup = (32, WK); with the gated activation (`fuse_act` 1, BN = 16 so that
+// every lane has a gate tile and an up tile): grid = (N / 16).
+//
+// The lanes hold the fragments in this layout (`frag_coord`): lane bits 3 and 0 give the column
+// `fn` of a fragment (vector number) and bits 4, 2 and 1 its row `fm` (matrix row / value of K).
 template <int WK, int BN, int TM>
 [[kernel]] void affine_qmv_mma(
     const device uint32_t* w [[buffer(0)]],
@@ -979,6 +1027,7 @@ template <int WK, int BN, int TM>
     const constant int& N [[buffer(6)]],
     const constant int& M [[buffer(7)]],
     AFFINE_ROWS_ARGS,
+    AFFINE_FUSION_ARGS,
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -1000,7 +1049,9 @@ template <int WK, int BN, int TM>
   const int row_bytes = K / 8 * BITS;
   const int row_scales = K / GROUP_SIZE;
 
-  const int y_col = tid.x * BN;
+  // Gated activation: the tiles of a lane are a gate row and the up row N / 2 rows further.
+  const bool gated = fuse_act == 1;
+  const int y_col = gated ? tid.x * 8 : tid.x * BN;
   // For every tile of 8 columns the thread reads the row of the matrix that is its output column.
   SelectedRow src[TN];
   const device uint8_t* wl[TN];
@@ -1008,7 +1059,8 @@ template <int WK, int BN, int TM>
   const device S* biases_t[TN];
 AFFINE_UNROLL
   for (short t = 0; t < TN; t++) {
-    src[t] = select_row(y_col + 8 * t + fm, rows, n_src);
+    const int tile_row = gated ? y_col + t * (N / 2) : y_col + 8 * t;
+    src[t] = select_row(tile_row + fm, rows, n_src);
     wl[t] = (const device uint8_t*)w + src[t].index * static_cast<int64_t>(row_bytes) +
         2 * fn * BITS;
     const int64_t s_off =
@@ -1020,11 +1072,14 @@ AFFINE_UNROLL
 
   bool x_rows[TM][2];
   frag_t C[TN][TM];
+  // Sums of squares of the values of K that the thread holds (RMS norm), per vector.
+  float sq[TM][2];
 AFFINE_UNROLL
   for (short mt = 0; mt < TM; mt++) {
 AFFINE_UNROLL
     for (short j = 0; j < 2; j++) {
       x_rows[mt][j] = 8 * mt + fn + j < M;
+      sq[mt][j] = 0;
     }
 AFFINE_UNROLL
     for (short t = 0; t < TN; t++) {
@@ -1043,6 +1098,14 @@ AFFINE_UNROLL
         for (short h = 0; h < 2; h++) {
           xs[mt][j][h] = x_rows[mt][j] ? *(const device vec<T, 8>*)(xr + 8 * h) : vec<T, 8>(T(0));
         }
+      }
+    }
+    // The norm weights of the 16 values of K of the thread.
+    vec<T, 8> nws[2];
+    if (fuse_norm) {
+AFFINE_UNROLL
+      for (short h = 0; h < 2; h++) {
+        nws[h] = *(const device vec<T, 8>*)(norm_w + k + 16 * fm + 8 * h);
       }
     }
     uint ws[TN][words];
@@ -1085,8 +1148,16 @@ AFFINE_UNROLL
         const short f = 4 * g + i;
 AFFINE_UNROLL
         for (short mt = 0; mt < TM; mt++) {
-          b[i][mt] =
-              frag_t(float(xs[mt][0][f / 8][f % 8]), float(xs[mt][1][f / 8][f % 8]));
+          float x0 = float(xs[mt][0][f / 8][f % 8]);
+          float x1 = float(xs[mt][1][f / 8][f % 8]);
+          if (fuse_norm) {
+            sq[mt][0] = fma(x0, x0, sq[mt][0]);
+            sq[mt][1] = fma(x1, x1, sq[mt][1]);
+            const float nw = float(nws[f / 8][f % 8]);
+            x0 *= nw;
+            x1 *= nw;
+          }
+          b[i][mt] = frag_t(x0, x1);
         }
       }
 AFFINE_UNROLL
@@ -1138,11 +1209,26 @@ AFFINE_UNROLL
     }
   }
 
+  // Sum the squares over the lanes that hold other values of K of the same vector (lane bits 1, 2
+  // and 4 give `fm`).
+  if (fuse_norm) {
+AFFINE_UNROLL
+    for (short mt = 0; mt < TM; mt++) {
+AFFINE_UNROLL
+      for (short j = 0; j < 2; j++) {
+        sq[mt][j] += simd_shuffle_xor(sq[mt][j], ushort(2));
+        sq[mt][j] += simd_shuffle_xor(sq[mt][j], ushort(4));
+        sq[mt][j] += simd_shuffle_xor(sq[mt][j], ushort(16));
+      }
+    }
+  }
+
   // Add up the partial results of the simdgroups.
   constexpr int tile_elems = TN * TM * 2;
-  threadgroup float Ps[(WK - 1) * tile_elems * 32];
+  constexpr int part_elems = tile_elems + TM * 2;
+  threadgroup float Ps[(WK - 1) * part_elems * 32];
   if (simd_gid > 0) {
-    threadgroup float* p = Ps + (simd_gid - 1) * tile_elems * 32 + simd_lid;
+    threadgroup float* p = Ps + (simd_gid - 1) * part_elems * 32 + simd_lid;
 AFFINE_UNROLL
     for (short t = 0; t < TN; t++) {
 AFFINE_UNROLL
@@ -1153,11 +1239,20 @@ AFFINE_UNROLL
         }
       }
     }
+    if (fuse_norm) {
+AFFINE_UNROLL
+      for (short mt = 0; mt < TM; mt++) {
+AFFINE_UNROLL
+        for (short j = 0; j < 2; j++) {
+          p[(tile_elems + mt * 2 + j) * 32] = sq[mt][j];
+        }
+      }
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (simd_gid == 0) {
     for (int s = 0; s < WK - 1; s++) {
-      const threadgroup float* p = Ps + s * tile_elems * 32 + simd_lid;
+      const threadgroup float* p = Ps + s * part_elems * 32 + simd_lid;
 AFFINE_UNROLL
       for (short t = 0; t < TN; t++) {
 AFFINE_UNROLL
@@ -1168,16 +1263,54 @@ AFFINE_UNROLL
           }
         }
       }
+      if (fuse_norm) {
+AFFINE_UNROLL
+        for (short mt = 0; mt < TM; mt++) {
+AFFINE_UNROLL
+          for (short j = 0; j < 2; j++) {
+            sq[mt][j] += p[(tile_elems + mt * 2 + j) * 32];
+          }
+        }
+      }
     }
+    // The first simdgroup applies the work that follows the product and writes the results.
+    const int n_out = gated ? N / 2 : N;
 AFFINE_UNROLL
     for (short mt = 0; mt < TM; mt++) {
 AFFINE_UNROLL
       for (short j = 0; j < 2; j++) {
         if (x_rows[mt][j]) {
-          device T* yr = y + (8 * mt + fn + j) * static_cast<int64_t>(N) + y_col + fm;
+          const int64_t out_row = (8 * mt + fn + j) * static_cast<int64_t>(n_out);
+          float inv_rms = 1.0f;
+          if (fuse_norm) {
+            inv_rms = rsqrt(sq[mt][j] / float(K) + norm_eps);
+          }
+          if (gated) {
+            const int col = y_col + fm;
+            const float gate = C[0][mt][j] * inv_rms;
+            float out = affine_silu(gate) * (C[1][mt][j] * inv_rms);
+            if (fuse_res) {
+              out += float(res[out_row + col]);
+            }
+            y[out_row + col] = static_cast<T>(src[0].valid && src[1].valid ? out : 0.0f);
+          } else {
 AFFINE_UNROLL
-          for (short t = 0; t < TN; t++) {
-            yr[8 * t] = static_cast<T>(src[t].valid ? C[t][mt][j] : 0.0f);
+            for (short t = 0; t < TN; t++) {
+              const int col = y_col + 8 * t + fm;
+              float out = C[t][mt][j] * inv_rms;
+              if (fuse_bias) {
+                out += float(bias_v[col]);
+              }
+              if (fuse_act == 2) {
+                out = 0.5f * out * (1.0f + affine_erf(out * 0.70710678118654752f));
+              } else if (fuse_act == 3) {
+                out = affine_silu(out);
+              }
+              if (fuse_res) {
+                out += float(res[out_row + col]);
+              }
+              y[out_row + col] = static_cast<T>(src[t].valid ? out : 0.0f);
+            }
           }
         }
       }
@@ -1210,6 +1343,7 @@ instantiate_qmv_mma_tms(8)
 instantiate_qmv_mma(16, 1)
 instantiate_qmv_mma_bn(8, 16, 1)
 instantiate_qmv_mma_bn(8, 16, 2)
+instantiate_qmv_mma_bn(8, 16, 3)
 #ifdef AFFINE_EXPLORE_INSTANCES
 instantiate_qmv_mma_tms(4)
 instantiate_qmv_mma(16, 2)

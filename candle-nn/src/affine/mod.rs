@@ -45,7 +45,8 @@
 //!   call (the SIMD and portable kernels differ in the last bits). The Metal kernels are chosen by
 //!   the number of rows of the call, the shape and the GPU, and add up in different orders: there
 //!   the last bits of a row can depend on the number of rows (and columns) of the call, within the
-//!   bound above. The results are not those of MLX bit for bit, and not always within the same
+//!   bound above (plus `2 * u_w * B` for the products that run on the neural accelerators, see
+//!   below). The results are not those of MLX bit for bit, and not always within the same
 //!   distance of MLX's, see below.
 //!
 //! # Comparing with MLX
@@ -65,7 +66,8 @@
 //! * MLX up to 0.32.2 sums `x` in the activation dtype in its single-row kernel for 2 to 6 bits (0.32.5
 //!   still does for 1 bit): one row is then up to 85 times beyond the bound (2 to 14 times for F16).
 //! * An MLX result row can depend on the number of rows of the call; the result of `matmul_t` does
-//!   not on the CPU, and on Metal only in the last bits (within the bound above).
+//!   not on the CPU, and on Metal only within the bound above (the last bits, and on the GPUs with
+//!   neural accelerators the rounding of the weights, which the kernels for 4 or more rows apply).
 //!
 //! Compare with MLX using `allowed_ours + allowed_mlx`, where `allowed_mlx` is the bound above plus
 //! `2 * u_w * B` for F16 and BF16 (all the measurements, 1 to 8 bits, 1 to 40 rows, random and real
@@ -125,6 +127,25 @@
 //! [Row numbers](#row-numbers) for the cost of that when they live on the GPU and for the calls
 //! that skip it.
 //!
+//! On the GPUs with neural accelerators (Apple generation 17, M5, with macOS 26.2 or later) the products
+//! of 4 or more rows of F16 activations with matrices of 2 to 6 or 8 bits run on Metal 4 tensor
+//! operations (`candle_metal_kernels`, `affine_quantized_nax.metal`): a matrix-vector kernel (`k` a multiple
+//! of 128, up to a few hundred rows, which it takes in tiles of 16) and a tile kernel for more rows (`k` a
+//! multiple of 64). The weights are decoded to the activation dtype (one rounding, like `mx.dequantize` of
+//! that dtype) and the products are accumulated in f32 by the accelerators, so those results have the
+//! weight rounding term `2 * u_w * B` in the bound of [`AffineQTensor::matmul_t`] (as the matrix kernels of
+//! MLX). The environment variable `CANDLE_METAL_DISABLE_NAX=1` selects the other kernels, which do not
+//! round the weights (and the accelerator kernels also give way to them where the system cannot build
+//! them: a fused product that only they cover then runs as separate operations, and
+//! `CANDLE_METAL_NAX_FAIL_BUILD=1` fakes such a system for tests). BF16 activations stay on the other kernels, which keep
+//! the decoded weights in f32 (the accelerators would round them to 8 bits of mantissa). The same GPUs also run the dense
+//! `F16` and `BF16` products of `Tensor::matmul` (the layout of a linear layer, `x @ w.t()`) on the accelerators. With F32 activations the accelerators multiply at the
+//! precision of TF32 (both operands cut off at 10 bits of mantissa, the products accumulated in f32, as MLX
+//! does by default, see above): those products run there only if the environment variable
+//! `CANDLE_METAL_ALLOW_TF32=1` or `set_allow_tf32` allows it. Their results are 0.9993 times the exact ones
+//! on average and 7.5e-4 of their size (rms) away, which is 12 to 17 times the bound above, like MLX's.
+//! Without it F32 products use the kernels that stay within the bound.
+//!
 //! Other devices (CUDA) currently use a correct but unoptimized generic path: the weights
 //! are dequantized once on the CPU, uploaded and cached per activation dtype (`n * k` extra elements
 //! of device memory per dtype), and ordinary dense matmuls run on the device; embedding lookups and
@@ -162,6 +183,7 @@
 mod cpu;
 mod dequant;
 mod format;
+mod fused;
 mod generic;
 #[cfg(feature = "metal")]
 mod metal;
@@ -177,10 +199,29 @@ mod quantize;
 use candle::{bail, DType, Device, Result, Tensor};
 use cpu::{cpu_slice, CpuQ, FloatSlice};
 use format::{check_float_dtype, check_params, dispatch_float, FloatElem};
+pub use fused::{Activation, Fusion};
 use half::{bf16, f16};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Overrides the environment variable `CANDLE_METAL_DISABLE_NAX` for the whole process from now on:
+/// `Some(false)` turns the kernels for the neural accelerators of the M5 off, `Some(true)` turns them on (where
+/// there are accelerators), `None` goes back to the environment. For benchmarks and tests that compare the
+/// kernels in one process, one product after the other (see the module documentation).
+#[cfg(feature = "metal")]
+pub fn set_nax_override(enabled: Option<bool>) {
+    candle_metal_kernels::set_nax_override(enabled);
+}
+
+/// Overrides the environment variable `CANDLE_METAL_ALLOW_TF32` for the whole process from now on: `Some(true)`
+/// lets the products of F32 activations run on the neural accelerators of the M5 (at the precision of TF32, see
+/// the module documentation), `Some(false)` keeps them on the kernels that compute at full F32 precision, `None`
+/// goes back to the environment (off unless it says otherwise).
+#[cfg(feature = "metal")]
+pub fn set_allow_tf32(allowed: Option<bool>) {
+    candle_metal_kernels::set_allow_tf32(allowed);
+}
 
 /// A weight matrix `[n, k]` stored in the MLX affine quantization format.
 ///

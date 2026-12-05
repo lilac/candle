@@ -1,10 +1,12 @@
 pub const AFFINE: &str = include_str!("metal_src/affine.metal");
 pub const AFFINE_QUANTIZED: &str = include_str!("metal_src/affine_quantized.metal");
+pub const AFFINE_QUANTIZED_NAX: &str = include_str!("metal_src/affine_quantized_nax.metal");
 pub const BINARY: &str = include_str!("metal_src/binary.metal");
 pub const CAST: &str = include_str!("metal_src/cast.metal");
 pub const CONV: &str = include_str!("metal_src/conv.metal");
 pub const FILL: &str = include_str!("metal_src/fill.metal");
 pub const INDEXING: &str = include_str!("metal_src/indexing.metal");
+pub const GEMM_NAX: &str = include_str!("metal_src/gemm_nax.metal");
 pub const GEMV: &str = include_str!("metal_src/gemv.metal");
 pub const MLX_GEMM: &str = include_str!("metal_src/mlx_gemm.metal");
 pub const MLX_SORT: &str = include_str!("metal_src/mlx_sort.metal");
@@ -23,11 +25,15 @@ pub const QK_ROPE_SDPA_RAGGED: &str = include_str!("metal_src/qk_rope_sdpa_ragge
 pub enum Source {
     Affine,
     AffineQuantized,
+    /// Needs Metal 4 and a GPU with neural accelerators (see `affine_quantized_nax.metal`).
+    AffineQuantizedNax,
     Binary,
     Cast,
     Conv,
     Fill,
     Gemm,
+    /// Needs Metal 4 and a GPU with neural accelerators (see `gemm_nax.metal`).
+    GemmNax,
     Gemv,
     Indexing,
     MlxSort,
@@ -45,14 +51,16 @@ pub enum Source {
 
 impl Source {
     /// Every source, in the order of the enum.
-    pub const ALL: [Source; 20] = [
+    pub const ALL: [Source; 22] = [
         Source::Affine,
         Source::AffineQuantized,
+        Source::AffineQuantizedNax,
         Source::Binary,
         Source::Cast,
         Source::Conv,
         Source::Fill,
         Source::Gemm,
+        Source::GemmNax,
         Source::Gemv,
         Source::Indexing,
         Source::MlxSort,
@@ -73,11 +81,13 @@ impl Source {
         match self {
             Source::Affine => "Affine",
             Source::AffineQuantized => "AffineQuantized",
+            Source::AffineQuantizedNax => "AffineQuantizedNax",
             Source::Binary => "Binary",
             Source::Cast => "Cast",
             Source::Conv => "Conv",
             Source::Fill => "Fill",
             Source::Gemm => "Gemm",
+            Source::GemmNax => "GemmNax",
             Source::Gemv => "Gemv",
             Source::Indexing => "Indexing",
             Source::MlxSort => "MlxSort",
@@ -105,11 +115,13 @@ impl Source {
         match self {
             Source::Affine => "affine",
             Source::AffineQuantized => "affine_quantized",
+            Source::AffineQuantizedNax => "affine_quantized_nax",
             Source::Binary => "binary",
             Source::Cast => "cast",
             Source::Conv => "conv",
             Source::Fill => "fill",
             Source::Gemm => "mlx_gemm",
+            Source::GemmNax => "gemm_nax",
             Source::Gemv => "gemv",
             Source::Indexing => "indexing",
             Source::MlxSort => "mlx_sort",
