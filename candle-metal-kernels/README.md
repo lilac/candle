@@ -77,6 +77,8 @@ warning; 26.2 gives bit for bit what the run time compiler gives, which the test
   as before; with `CANDLE_METAL_AOT=require` it is a build error that names `CANDLE_METAL_AOT_NAX=off`, the way to
   build on a machine with an older Xcode (and without these libraries).
 * Name `affine_quantized_nax` and `gemm_nax` in `CANDLE_METAL_AOT_SOURCES` when that variable restricts the sources.
+  `candle_nn::affine::precompiled_metal_nax_formats()` (and `aot::precompiled_nax_affine_specs()` with the types of
+  the kernels) lists the formats of the second table, as `precompiled_metal_formats()` does for the first.
 * What it buys (M5 Max, macOS 26.7, a process of its own for every figure whose system shader cache is off,
   `MTL_SHADER_CACHE_SIZE=0`, run from a fresh copy of the binary; medians of 4 launches, which agree within 3 %;
   under `with-bench-lock` at a load of 55 at the start of the hold, on AC power, the GPU quiet probe passed before 14
