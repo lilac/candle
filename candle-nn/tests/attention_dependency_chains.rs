@@ -340,6 +340,24 @@ impl Program {
                 _ => kinds[rng.below(kinds.len())],
             };
         }
+        // `CANDLE_CHAINS_PROJECTION=<kind>` makes every step of every program one kind of projection (to
+        // find out which one a failure comes from), with the names of `Projection`.
+        if let Ok(kind) = std::env::var("CANDLE_CHAINS_PROJECTION") {
+            let kind = [
+                Projection::Dense,
+                Projection::DenseLinear,
+                Projection::Quantized,
+                Projection::FusedResidual,
+                Projection::FusedBiasResidual,
+                Projection::FusedBlock,
+            ]
+            .into_iter()
+            .find(|k| format!("{k:?}") == kind.trim())
+            .unwrap_or_else(|| panic!("CANDLE_CHAINS_PROJECTION={kind} is not a projection"));
+            for step in &mut p.steps {
+                step.projection = kind;
+            }
+        }
         p
     }
 }
