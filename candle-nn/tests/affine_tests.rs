@@ -53,9 +53,11 @@
 //!
 //! The bound is the one of kernels that compute `f32` products at full precision. The neural accelerators
 //! of the M5 multiply `f32` operands at the precision of TF32 where `CANDLE_METAL_ALLOW_TF32=1` (or
-//! `set_allow_tf32`) allows it, and then three of the Metal tests with `f32` activations are expected to
-//! miss the bound: run this suite with the variable unset (the kernels of `candle-metal-kernels` test the
-//! TF32 products against their own bound).
+//! `set_allow_tf32`) allows it, and then four of the Metal tests with `f32` activations are expected to
+//! miss the bound (`matmul_shapes_dtypes_batches`, `production_shapes_agree_with_the_cpu`,
+//! `fused_matches_the_reference` and `fused_norm_of_activations_beyond_the_range_of_the_dtype`): run this
+//! suite with the variable unset (the kernels of `candle-metal-kernels` test the TF32 products against their
+//! own bound).
 
 use candle::{test_device, DType, Device, IndexOp, Result, Tensor};
 use candle_nn::affine::{Activation, AffineQTensor, Fusion};
@@ -2837,10 +2839,40 @@ const FUSION_CASES: [FusionCase; 9] = [
     },
 ];
 
+/// `x` with one value of size `size` in every row (at a column that depends on the row, the sign alternating).
+fn with_outliers(x: &Tensor, size: f32) -> Result<Tensor> {
+    let dims = x.dims().to_vec();
+    let k = *dims.last().expect("rank >= 1");
+    let mut v = x
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    for (row, values) in v.chunks_mut(k).enumerate() {
+        values[(17 + 131 * row) % k] = if row % 2 == 0 { size } else { -size };
+    }
+    Tensor::from_vec(v, dims, &Device::Cpu)?
+        .to_dtype(x.dtype())?
+        .to_device(x.device())
+}
+
 /// `matmul_t_fused` against an f64 reference of the whole computation (on the CPU and on Metal, where
 /// the kernels run the sizes they cover and the other products fall back to separate operations),
 /// and equal to `matmul_t_composed` up to rounding.
 fn fused_matches_the_reference(device: &Device) -> Result<()> {
+    fused_reference_check(device, false)
+}
+
+/// The same for activations that are far from the scale of the norm weight: every row has a value of 30000 (a model's
+/// residual stream has a few values 3 to 4 orders of magnitude above the rest) and the norm weight is about 4, so that
+/// `x * weight` is 120000, beyond the 65504 of `f16`, where the normalized value times the weight is 128 at most. A
+/// product that rounds `x * weight` to the dtype first, as a fused kernel could do, gives infinities for `f16`; the
+/// separate operations and every fused kernel must give the finite result of the reference.
+fn fused_norm_of_activations_beyond_the_range_of_the_dtype(device: &Device) -> Result<()> {
+    fused_reference_check(device, true)
+}
+
+fn fused_reference_check(device: &Device, extreme: bool) -> Result<()> {
     let mut rng = Rng(31);
     let mut kernels = 0usize;
     let mut cases = 0usize;
@@ -2852,16 +2884,35 @@ fn fused_matches_the_reference(device: &Device) -> Result<()> {
     ] {
         // K = 64 is not a multiple of 128: no fused kernel, the operations run one after the other.
         for (n, k) in [(192usize, 256usize), (96, 64)] {
-            let q = random_q(&mut rng, n, k, bits, group, dtype, device)?;
+            // (the extreme activations get small weights: the product of two big values of a gated activation must
+            // fit the dtype)
+            let q = if extreme {
+                random_words_q(&mut rng, n, k, bits, group, dtype, device)?
+            } else {
+                random_q(&mut rng, n, k, bits, group, dtype, device)?
+            };
             let host = HostQ::from_q(&q)?;
             let all: Vec<usize> = (0..n).collect();
-            for (m, lead) in [
-                (1usize, vec![1]),
-                (3, vec![3]),
-                (8, vec![8]),
-                (18, vec![3, 6]),
-                (25, vec![25]),
-            ] {
+            let row_counts: Vec<(usize, Vec<usize>)> = if extreme {
+                // (up to 128 rows the neural-accelerator kernel fuses the norm, up to 48 the simdgroup-matrix kernel)
+                vec![
+                    (1, vec![1]),
+                    (4, vec![4]),
+                    (8, vec![8]),
+                    (18, vec![3, 6]),
+                    (48, vec![48]),
+                    (100, vec![100]),
+                ]
+            } else {
+                vec![
+                    (1, vec![1]),
+                    (3, vec![3]),
+                    (8, vec![8]),
+                    (18, vec![3, 6]),
+                    (25, vec![25]),
+                ]
+            };
+            for (m, lead) in row_counts {
                 for case in FUSION_CASES {
                     let n_out = if case.act == Activation::GatedSilu {
                         n / 2
@@ -2873,8 +2924,15 @@ fn fused_matches_the_reference(device: &Device) -> Result<()> {
                     let mut o_dims = lead.clone();
                     o_dims.push(n_out);
                     let x = random_tensor(&mut rng, &x_dims, dtype, device)?;
-                    let weight =
+                    let mut weight =
                         (random_tensor(&mut rng, &[k], dtype, device)? * 0.25)?.affine(1.0, 1.0)?;
+                    // (only where the norm is: a product of such activations that is not normalized has no f16 result)
+                    let x = if extreme && case.norm {
+                        weight = (weight * 4.0)?;
+                        with_outliers(&x, 30000.0)?
+                    } else {
+                        x
+                    };
                     let bias = random_tensor(&mut rng, &[n_out], dtype, device)?;
                     let residual = random_tensor(&mut rng, &o_dims, dtype, device)?;
                     let eps = 1e-6f32;
@@ -2989,7 +3047,10 @@ fn fused_matches_the_reference(device: &Device) -> Result<()> {
     } else {
         assert_eq!(kernels, 0, "the CPU has no fused kernels");
     }
-    eprintln!("[affine fused] {cases} cases, {kernels} on a fused kernel");
+    eprintln!(
+        "[affine fused{}] {cases} cases, {kernels} on a fused kernel",
+        if extreme { ", large activations" } else { "" }
+    );
     Ok(())
 }
 test_device!(
@@ -2997,6 +3058,12 @@ test_device!(
     fused_matches_the_reference_cpu,
     fused_matches_the_reference_cuda,
     fused_matches_the_reference_metal
+);
+test_device!(
+    fused_norm_of_activations_beyond_the_range_of_the_dtype,
+    fused_norm_of_activations_beyond_the_range_of_the_dtype_cpu,
+    fused_norm_of_activations_beyond_the_range_of_the_dtype_cuda,
+    fused_norm_of_activations_beyond_the_range_of_the_dtype_metal
 );
 
 /// The fused entry point rejects operands of the wrong dtype, shape or device and works without any
