@@ -46,9 +46,9 @@
 //!   between encoders does;
 //! * `CANDLE_METAL_POISON=nan`, `MTL_DEBUG_LAYER=1` and `MTL_SHADER_VALIDATION=1` as for any
 //!   other test (with `CANDLE_METAL_DISABLE_NAX=1` under the validation layers: the kernels of the
-//!   accelerators are not stable under `MTL_SHADER_VALIDATION=1`, a problem that the layer itself reports
-//!   in them and that the kernels do not have without it, see
-//!   `nax_vector_kernel_under_shader_validation` in the kernels crate).
+//!   accelerators give wrong results under `MTL_SHADER_VALIDATION=1`, a problem that the layer itself reports
+//!   in them and that the kernels do not have without it: no access of theirs is outside of its buffer, see
+//!   `candle-metal-kernels/NAX_BOUNDS.md`).
 //!
 //! Dropping a barrier, binding the cache or an output of one of the kernels as an input, or
 //! dropping the wait between encoders makes these tests fail: one of each was tried when they
@@ -615,16 +615,21 @@ fn run(p: &Program, qw: &Weights, device: &Device, serialize: bool) -> Result<Ou
                 wq().matmul_t_fused(&flat, &Fusion::new().residual(&res))?
             }
             Projection::FusedBiasResidual => {
-                let bias = qw.bias.as_ref().expect("a bias");
-                wq().matmul_t_fused(&flat, &Fusion::new().bias(bias).residual(&x))?
+                // The bias is the result of a dispatch right before the product that reads it (a bias that
+                // is a constant of the model is written long before and no barrier would ever be missing:
+                // a binding that the encoder is not told about would go unseen).
+                let bias = (qw.bias.as_ref().expect("a bias") * 1.0f64)?;
+                wq().matmul_t_fused(&flat, &Fusion::new().bias(&bias).residual(&x))?
             }
             Projection::FusedBlock => {
                 let next = wq().matmul_t(&flat)?;
                 sync(&next)?;
                 let y = (&next + &x)?;
                 sync(&y)?;
+                // (like the bias above, the weight of the norm is produced right before the product)
+                let fresh_ones = (&ones * 1.0f64)?;
                 let norm_and_gate = Fusion::new()
-                    .rms_norm(&ones, EPS)
+                    .rms_norm(&fresh_ones, EPS)
                     .activation(Activation::GatedSilu);
                 let h = quantized(&qw.gate_up).matmul_t_fused(&y, &norm_and_gate)?;
                 sync(&h)?;
