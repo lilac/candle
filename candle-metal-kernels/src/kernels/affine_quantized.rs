@@ -233,7 +233,16 @@ fn gpu_generation(device: &Device) -> (u32, char) {
     if let Some(&(_, generation)) = known.iter().find(|(known_id, _)| *known_id == id) {
         return generation;
     }
-    let name = device.architecture_name();
+    let generation = parse_architecture(&device.architecture_name());
+    known.push((id, generation));
+    generation
+}
+
+/// `(generation, size letter)` of the architecture name that Metal reports (`applegpu_g17s`: generation 17,
+/// 's' for a Max chip). A name that does not have this form (a virtual GPU, a GPU of another maker, a
+/// device that does not say) is taken for an old generation, so that nothing that needs a newer one runs
+/// on it.
+fn parse_architecture(name: &str) -> (u32, char) {
     let gen = name
         .strip_prefix("applegpu_g")
         .map(|rest| {
@@ -242,12 +251,10 @@ fn gpu_generation(device: &Device) -> (u32, char) {
                 .collect::<String>()
         })
         .and_then(|g| g.parse::<u32>().ok());
-    let generation = match (gen, name.chars().last()) {
+    match (gen, name.chars().last()) {
         (Some(gen), Some(size)) => (gen, size),
         _ => (13, 'g'),
-    };
-    known.push((id, generation));
-    generation
+    }
 }
 
 /// Number of activation rows from which the matrix-matrix kernel beats the matrix-vector
@@ -420,14 +427,34 @@ static NAX_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// in the process.
 pub fn nax_supported(device: &Device) -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
-    // The cheap and certain answers first: the system version is asked before the device is, so that
-    // a system that is too old for the accelerators never sends `architecture` to its GPU, and a
-    // platform that `available!` does not list (iOS, tvOS, ...) is a plain no.
-    nax_not_disabled(NAX_OVERRIDE.load(Ordering::Relaxed), || {
-        *DISABLED.get_or_init(|| crate::utils::get_env_bool("CANDLE_METAL_DISABLE_NAX", false))
-    }) && !NAX_FAILED.load(Ordering::Relaxed)
-        && objc2::available!(macos = 26.2)
-        && gpu_generation(device).0 >= 17
+    nax_decision(
+        NAX_OVERRIDE.load(Ordering::Relaxed),
+        || *DISABLED.get_or_init(|| crate::utils::get_env_bool("CANDLE_METAL_DISABLE_NAX", false)),
+        NAX_FAILED.load(Ordering::Relaxed),
+        || objc2::available!(macos = 26.2),
+        || gpu_generation(device).0,
+    )
+}
+
+/// The first generation with neural accelerators (the M5 family).
+const NAX_FIRST_GENERATION: u32 = 17;
+
+/// What [`nax_supported`] decides, from the answers to its questions, asked in this order and only as far
+/// as needed: the switches, the memory of an earlier failure, the system (macOS 26.2 or later; a platform
+/// that `available!` does not list, iOS and the others, is a plain no), then the generation of the GPU (17 or
+/// later; an unknown name counts as an old one, see [`parse_architecture`]). The cheap and certain answers come
+/// first, so that a system that is too old never sends `architecture` to its GPU.
+fn nax_decision(
+    override_state: u8,
+    env_disabled: impl FnOnce() -> bool,
+    failed: bool,
+    system_ok: impl FnOnce() -> bool,
+    generation: impl FnOnce() -> u32,
+) -> bool {
+    nax_not_disabled(override_state, env_disabled)
+        && !failed
+        && system_ok()
+        && generation() >= NAX_FIRST_GENERATION
 }
 
 /// Whether the accelerators are allowed: the override (1 on, 2 off), else the environment.
@@ -1953,6 +1980,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The names of the architecture that Metal reports, and what becomes of them.
+    #[test]
+    fn architecture_names_give_the_generation_and_unknown_names_an_old_one() {
+        for (name, want) in [
+            ("applegpu_g13g", (13, 'g')),
+            ("applegpu_g14d", (14, 'd')),
+            ("applegpu_g15p", (15, 'p')),
+            ("applegpu_g16s", (16, 's')),
+            ("applegpu_g17s", (17, 's')),
+            ("applegpu_g17g", (17, 'g')),
+            // a generation that does not exist yet
+            ("applegpu_g18d", (18, 'd')),
+            ("applegpu_g100g", (100, 'g')),
+            // names that are not Apple's: an old generation, nothing that needs a new one
+            ("", (13, 'g')),
+            ("unknown", (13, 'g')),
+            ("applegpu_g", (13, 'g')),
+            ("applegpu_gx17", (13, 'g')),
+            ("paravirtual", (13, 'g')),
+            ("AMD Radeon Pro 5500M", (13, 'g')),
+            ("applegpu_g99999999999999999999g", (13, 'g')),
+        ] {
+            assert_eq!(parse_architecture(name), want, "{name:?}");
+        }
+    }
+
+    /// The decision of [`nax_supported`] for the machines this one cannot be: an M4 with macOS 26.2, an M5 with
+    /// macOS 26.1 (and one that is too old to know the question), a GPU of a later generation, a virtual GPU,
+    /// and the switches and the memory of a failure.
+    #[test]
+    fn the_accelerators_need_a_generation_17_gpu_and_macos_26_2() {
+        use std::cell::Cell;
+        let decide = |override_state, env_disabled, failed, system_ok: bool, name: &str| {
+            // (the GPU is asked at most once, and not at all when the system or a switch already says no)
+            let asked = Cell::new(0);
+            let answer = nax_decision(
+                override_state,
+                || env_disabled,
+                failed,
+                || system_ok,
+                || {
+                    asked.set(asked.get() + 1);
+                    parse_architecture(name).0
+                },
+            );
+            (answer, asked.get())
+        };
+        // an M5 Max on macOS 26.7 (this machine)
+        assert_eq!(decide(0, false, false, true, "applegpu_g17s"), (true, 1));
+        // an M4 on macOS 26.2, an M3, an M1
+        assert_eq!(decide(0, false, false, true, "applegpu_g16g"), (false, 1));
+        assert_eq!(decide(0, false, false, true, "applegpu_g15s"), (false, 1));
+        assert_eq!(decide(0, false, false, true, "applegpu_g13d"), (false, 1));
+        // an M5 on macOS 26.1 or 15: no, and the GPU is not asked
+        assert_eq!(decide(0, false, false, false, "applegpu_g17g"), (false, 0));
+        // a GPU of a later generation is taken for one that has the accelerators
+        assert_eq!(decide(0, false, false, true, "applegpu_g18g"), (true, 1));
+        // a virtual GPU or one that does not say is an old one
+        assert_eq!(decide(0, false, false, true, "paravirtual"), (false, 1));
+        assert_eq!(decide(0, false, false, true, ""), (false, 1));
+        // the switches and the memory of a failure end the question before the system is asked
+        assert_eq!(decide(0, true, false, true, "applegpu_g17s"), (false, 0));
+        assert_eq!(decide(2, false, false, true, "applegpu_g17s"), (false, 0));
+        assert_eq!(decide(0, false, true, true, "applegpu_g17s"), (false, 0));
+        // the override that turns them on does not make a GPU that has none, or a system that cannot, have them
+        assert_eq!(decide(1, true, false, true, "applegpu_g17s"), (true, 1));
+        assert_eq!(decide(1, false, false, true, "applegpu_g16g"), (false, 1));
+        assert_eq!(decide(1, false, false, false, "applegpu_g17s"), (false, 0));
+        assert_eq!(decide(1, false, true, true, "applegpu_g17s"), (false, 0));
     }
 
     #[test]
