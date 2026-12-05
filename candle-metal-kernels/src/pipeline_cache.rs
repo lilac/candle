@@ -7,8 +7,8 @@
 //! pipelines a program created in a *binary archive* (`MTLBinaryArchive`) in a file, so that the
 //! next run of the program, or the next build of it, finds the pipelines there: looking one up
 //! takes 1 to 5 ms, against 5 to 50 ms for a pipeline that is compiled (measured on the 34
-//! pipelines of the Pinyin model's beam step: 73 ms against 400 ms with the system's cache
-//! switched off).
+//! pipelines of the decode step of a 12 layer transformer: 73 ms against 400 ms with the system's
+//! cache switched off).
 //!
 //! The cache does not make the compilation of a library from source go away (a library is
 //! compiled to AIR before any pipeline exists, which is where most of the time of a cold start
@@ -22,19 +22,44 @@
 //! the machine is never read, files that were not used for a while are deleted (the 4 most
 //! recently used are kept), and a file that cannot be read is replaced.
 //!
-//! The archive is written (to a temporary file that replaces the old one) on a background
+//! # When it is written
+//!
+//! The archive is written (to a temporary file that replaces the old one) by one background
 //! thread, a short while after the last pipeline was added, when the [`crate::Kernels`] that owns
 //! the cache is dropped and when the process exits normally (`exit`, or the end of `main`).
 //! Writing needs the libraries that the pipelines came from to be alive (Metal reads them while it
 //! serializes), which is why the last write is made by [`PipelineCache::close`], before the
 //! libraries go, and nothing is written after it.
+//!
+//! Metal loses pipelines from an archive object that it serializes again and again (see
+//! `write_locked`), so the cache serializes an archive object once: it replaces it by one that it
+//! loads from the file it has just written, which has the same pipelines.
+//!
+//! # Several caches in one process
+//!
+//! Every [`crate::Kernels`] has a cache of its own, and a program can have any number of them: one
+//! per `Device::new_metal` of candle, for instance, all with the same file when they are on the
+//! same GPU. Metal cannot take that. Writing two archives at the same time in one process fails
+//! (`Failed to generate machO`, the files that the other writer is working on are gone) and, from
+//! four writers on, crashes the process in `objc_retain` inside
+//! `-[_MTLBinaryArchive airntSerializeToURL:options:error:]`, whether the files are the same or
+//! not (measured: eight threads that each create a `Kernels` with a cache and write it: 8 runs of
+//! 8 crashed; with temporary files of different names and no other change, 2 runs of 8 crashed and
+//! other writes failed; with the lock below, none did).
+//!
+//! So everything that adds to an archive, loads one or writes one is done while holding one lock
+//! for the whole process (the *gate*, which the functions that call Metal take as an argument, so
+//! that a call without it does not compile), one background thread writes the archives of all the
+//! caches, and enabling the cache again for a file that a [`crate::Kernels`] has open keeps the
+//! cache that is open. Looking a pipeline up is not covered by the gate: it only reads, like any
+//! other creation of a pipeline.
 
 use crate::metal::{ComputePipeline, Device, Function};
 use crate::MetalKernelError;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{
-    NSArray, NSProcessInfo, NSSearchPathDirectory, NSSearchPathDomainMask,
+    NSArray, NSError, NSProcessInfo, NSSearchPathDirectory, NSSearchPathDomainMask,
     NSSearchPathForDirectoriesInDomains, NSURL,
 };
 use objc2_metal::{
@@ -42,8 +67,8 @@ use objc2_metal::{
     MTLPipelineOption,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The environment variable that turns the cache on for every [`crate::Kernels`] that does not
@@ -57,29 +82,111 @@ const KEEP_FILES: usize = 4;
 const QUIET_BEFORE_WRITE: Duration = Duration::from_millis(300);
 /// ...but never later than this after the first one that is not in the file yet.
 const LONGEST_WAIT_BEFORE_WRITE: Duration = Duration::from_secs(3);
-
-/// The caches that exist, to write what they have not written yet when the process exits (a
-/// short-lived program ends before the writer thread's pause is over).
+/// The temporary files that a write leaves behind when the process dies are deleted after this.
+const STALE_TEMPORARY_FILE: Duration = Duration::from_secs(600);
+/// The caches that exist: the writer thread looks at them, and the exit hook writes what they have
+/// not written yet (a short-lived program ends before the writer's pause is over).
 static LIVE: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
 static EXIT_HOOK: Once = Once::new();
+/// Whether the writer thread of the process exists.
+static WRITER_STARTED: Mutex<bool> = Mutex::new(false);
+/// Wakes the writer thread when something was added to a cache.
+static WAKE: Wake = Wake {
+    lock: Mutex::new(()),
+    signal: Condvar::new(),
+};
+/// The lock for the whole process that every call to the archive functions of Metal takes, see the
+/// module documentation.
+static ARCHIVE_GATE: Mutex<()> = Mutex::new(());
+/// Numbers the temporary files, so that no two writes of a process use the same one.
+static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
+/// How many writer threads were started (one per process).
+static WRITER_THREADS: AtomicU64 = AtomicU64::new(0);
 
 extern "C" {
     fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
 }
 
 extern "C" fn write_at_exit() {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let live = lock(&LIVE).clone();
     for cache in live.iter().filter_map(Weak::upgrade) {
         let _ = cache.write_if_needed();
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Wake {
+    lock: Mutex<()>,
+    signal: Condvar,
+}
+
+impl Wake {
+    /// Wakes the writer thread. The lock is taken (and released) first so that the signal cannot
+    /// fall between the writer's look at the caches and its wait: it holds the lock for both.
+    fn notify(&self) {
+        drop(lock(&self.lock));
+        self.signal.notify_all();
+    }
+}
+
+/// What the holder of the lock for the archive functions of Metal can do with them.
+struct Gate(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+fn gate() -> Gate {
+    Gate(lock(&ARCHIVE_GATE))
+}
+
+/// A binary archive. The calls into the archive API of Metal are here, and each takes the gate:
+/// that is the one place where the rule of the module documentation is kept.
 struct Archive(Retained<ProtocolObject<dyn MTLBinaryArchive>>);
 
-// SAFETY: a Metal binary archive may be used from any thread; the cache lets several threads look
-// pipelines up at once but only one add to it or write it (`RwLock`).
+// SAFETY: Metal does not say that a binary archive can be used from several threads at a time, so
+// none is, except to look pipelines up (`PipelineCache::pipeline`, which only reads, holds the
+// `RwLock` of its cache in shared mode): everything that creates, changes or serializes an
+// archive is done with the gate of the process, and an archive that exists is also behind the
+// `RwLock` of its cache (exclusive to change it, shared to serialize it).
 unsafe impl Send for Archive {}
 unsafe impl Sync for Archive {}
+
+impl Archive {
+    /// An empty archive.
+    fn new(_gate: &Gate, device: &Device) -> Result<Self, Retained<NSError>> {
+        let _call = probe::enter();
+        let descriptor = MTLBinaryArchiveDescriptor::new();
+        device
+            .as_ref()
+            .newBinaryArchiveWithDescriptor_error(&descriptor)
+            .map(Self)
+    }
+
+    /// The archive in `file`, or the error of the system when it cannot be used.
+    fn load(_gate: &Gate, device: &Device, file: &Path) -> Result<Self, Retained<NSError>> {
+        let _call = probe::enter();
+        let descriptor = MTLBinaryArchiveDescriptor::new();
+        if let Some(url) = NSURL::from_file_path(file) {
+            descriptor.setUrl(Some(&url));
+        }
+        device
+            .as_ref()
+            .newBinaryArchiveWithDescriptor_error(&descriptor)
+            .map(Self)
+    }
+
+    fn add(&self, _gate: &Gate, descriptor: &MTLComputePipelineDescriptor) -> bool {
+        let _call = probe::enter();
+        self.0
+            .addComputePipelineFunctionsWithDescriptor_error(descriptor)
+            .is_ok()
+    }
+
+    fn serialize(&self, _gate: &Gate, url: &NSURL) -> Result<(), Retained<NSError>> {
+        let _call = probe::enter();
+        self.0.serializeToURL_error(url)
+    }
+}
 
 /// Counters of a [`PipelineCache`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -104,12 +211,15 @@ struct Pending {
 
 struct Inner {
     path: PathBuf,
+    device: Device,
     archive: RwLock<Archive>,
+    /// Changed only while the archive is: by the holder of its exclusive lock (`add`).
     pending: Mutex<Pending>,
-    /// Held while the archive is written (two writes at the same time would write the same
-    /// temporary file); `true` once the cache is closed.
+    /// Held while the archive is written (two writes of one cache at the same time would be a
+    /// waste, and the last one must not be followed by another); `true` once the cache is closed.
     writing: Mutex<bool>,
-    wake: Condvar,
+    /// The same, readable without waiting for a write that is going on.
+    closed: AtomicBool,
     hits: AtomicU64,
     misses: AtomicU64,
     added: AtomicU64,
@@ -174,7 +284,25 @@ fn sanitize(text: &str) -> String {
         .collect()
 }
 
+fn error(what: &str, e: &dyn std::fmt::Display) -> MetalKernelError {
+    MetalKernelError::LoadLibraryError(format!("pipeline cache: {what}: {e}"))
+}
+
 impl PipelineCache {
+    /// The file that the cache of `device` in `directory` lives in, for the set of kernels
+    /// `kernels`: archives of another set are other files.
+    pub fn file_path(device: &Device, directory: &Path, kernels: &str) -> PathBuf {
+        let os = NSProcessInfo::processInfo()
+            .operatingSystemVersionString()
+            .to_string();
+        directory.join(format!(
+            "pipelines-{}-{}-{}.metalar",
+            sanitize(&device.architecture_name()),
+            sanitize(&os),
+            sanitize(kernels)
+        ))
+    }
+
     /// The cache of `device` in `directory`, which is created if it does not exist. `kernels` says
     /// which set of kernels the pipelines belong to: archives of another set are other files.
     pub fn open(
@@ -182,48 +310,33 @@ impl PipelineCache {
         directory: &Path,
         kernels: &str,
     ) -> Result<Self, MetalKernelError> {
-        let error = |what: &str, e: &dyn std::fmt::Display| {
-            MetalKernelError::LoadLibraryError(format!("pipeline cache: {what}: {e}"))
-        };
         std::fs::create_dir_all(directory)
             .map_err(|e| error(&directory.display().to_string(), &e))?;
-        let os = NSProcessInfo::processInfo()
-            .operatingSystemVersionString()
-            .to_string();
-        let name = format!(
-            "pipelines-{}-{}-{}.metalar",
-            sanitize(&device.architecture_name()),
-            sanitize(&os),
-            sanitize(kernels)
-        );
-        let path = directory.join(name);
+        let path = Self::file_path(device, directory, kernels);
         prune(directory, &path);
         let archive = open_archive(device, &path)?;
         let inner = Arc::new(Inner {
             path,
-            archive: RwLock::new(Archive(archive)),
+            device: device.clone(),
+            archive: RwLock::new(archive),
             pending: Mutex::new(Pending::default()),
             writing: Mutex::new(false),
-            wake: Condvar::new(),
+            closed: AtomicBool::new(false),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             added: AtomicU64::new(0),
             writes: AtomicU64::new(0),
         });
-        let weak = Arc::downgrade(&inner);
+        start_writer()?;
         {
-            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = lock(&LIVE);
             live.retain(|cache| cache.strong_count() > 0);
-            live.push(weak.clone());
+            live.push(Arc::downgrade(&inner));
         }
         // SAFETY: `atexit` is given a function with the C ABI that does not unwind.
         EXIT_HOOK.call_once(|| unsafe {
             atexit(write_at_exit);
         });
-        std::thread::Builder::new()
-            .name("candle-metal-pipeline-cache".to_string())
-            .spawn(move || writer(weak))
-            .map_err(|e| error("cannot start the writer thread", &e))?;
         Ok(Self { inner })
     }
 
@@ -277,20 +390,23 @@ impl PipelineCache {
         let inner = &self.inner;
         let descriptor = descriptor(function, None);
         let added = {
+            // (the gate first, then the lock of the archive: the order of every other thread)
+            let gate = gate();
             let archive = inner.archive.write().unwrap_or_else(|e| e.into_inner());
-            archive
-                .0
-                .addComputePipelineFunctionsWithDescriptor_error(&descriptor)
-                .is_ok()
+            let added = archive.add(&gate, &descriptor);
+            if added {
+                // counted while the archive is locked, so that a write sees the two agree
+                let now = Instant::now();
+                let mut pending = lock(&inner.pending);
+                pending.unwritten += 1;
+                pending.first_unwritten.get_or_insert(now);
+                pending.last_added = Some(now);
+            }
+            added
         };
         if added {
             inner.added.fetch_add(1, Ordering::Relaxed);
-            let now = Instant::now();
-            let mut pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.unwritten += 1;
-            pending.first_unwritten.get_or_insert(now);
-            pending.last_added = Some(now);
-            inner.wake.notify_one();
+            WAKE.notify();
         }
     }
 
@@ -308,9 +424,24 @@ impl PipelineCache {
 }
 
 impl Inner {
+    /// When the archive is to be written, if there is something to write and the cache is not
+    /// closed.
+    fn due(&self) -> Option<Instant> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let pending = lock(&self.pending);
+        if pending.unwritten == 0 {
+            return None;
+        }
+        let quiet_until = pending.last_added? + QUIET_BEFORE_WRITE;
+        let latest = pending.first_unwritten? + LONGEST_WAIT_BEFORE_WRITE;
+        Some(quiet_until.min(latest))
+    }
+
     fn write_if_needed(&self) -> Result<bool, MetalKernelError> {
         // (what is added while a write is going on is written by the next one)
-        let closed = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = lock(&self.writing);
         if *closed {
             return Ok(false);
         }
@@ -318,90 +449,160 @@ impl Inner {
     }
 
     /// Writes the archive if there is anything to write. The caller holds `writing`.
+    ///
+    /// Metal drops pipelines from an archive object that it serializes again and again: measured
+    /// with 126 pipelines of one library, written after every 3 that were added (42 writes), an
+    /// object that is serialized every time keeps 73 to 89 of them, one that is replaced by a
+    /// loaded copy of the file every 4 writes keeps 121 or 122, every 2 writes 126, and every
+    /// write 126 (also with a write after every pipeline, 126 writes: 126 and 126 of 126). So the
+    /// archive object is replaced after every write, by one loaded from the file that was
+    /// written (loaded from the temporary file, not from the final one, which another cache or
+    /// another process may have replaced since). It is done while the archive is locked, so that
+    /// nothing that is added is lost with the object that goes.
     fn write_locked(&self) -> Result<bool, MetalKernelError> {
-        let unwritten = {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            let unwritten = pending.unwritten;
-            *pending = Pending::default();
-            unwritten
-        };
-        if unwritten == 0 {
+        // (a cache that has nothing to write does not take the gate)
+        if lock(&self.pending).unwritten == 0 {
             return Ok(false);
         }
-        let error = |what: &str, e: &dyn std::fmt::Display| {
-            MetalKernelError::LoadLibraryError(format!("pipeline cache: {what}: {e}"))
-        };
-        let tmp = self
-            .path
-            .with_extension(format!("tmp{}", std::process::id()));
+        let tmp = self.path.with_extension(format!(
+            "tmp{}-{}",
+            std::process::id(),
+            TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed)
+        ));
         let url = NSURL::from_file_path(&tmp).ok_or_else(|| error("bad path", &tmp.display()))?;
-        {
-            // Readers (the lookups) go on, nothing is added while the archive is written.
-            let archive = self.archive.read().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = archive.0.serializeToURL_error(&url) {
-                // keep the count: the next attempt writes it
-                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                pending.unwritten += unwritten;
+        if let Some(directory) = self.path.parent() {
+            // (somebody may have emptied the caches directory since the cache was opened)
+            let _ = std::fs::create_dir_all(directory);
+        }
+        let (serialized, unwritten) = {
+            let gate = gate();
+            let mut archive = self.archive.write().unwrap_or_else(|e| e.into_inner());
+            // Counted under the lock of the archive, which nothing changes while it is held: the
+            // count is exactly what the file will have that the last one did not. A count that
+            // runs ahead of the archive (a pipeline that is in this write and was counted for
+            // the next) makes the next write one of an archive that has nothing new in it, and
+            // Metal does not write that (see `nothing_to_write`).
+            let unwritten = {
+                let mut pending = lock(&self.pending);
+                let unwritten = pending.unwritten;
+                *pending = Pending::default();
+                unwritten
+            };
+            if unwritten == 0 {
+                return Ok(false);
+            }
+            let serialized = archive.serialize(&gate, &url);
+            if serialized.is_ok() && tmp.exists() {
+                if let Ok(fresh) = Archive::load(&gate, &self.device, &tmp) {
+                    *archive = fresh;
+                }
+            }
+            (serialized, unwritten)
+        };
+        // Nothing is lost when this fails: the next attempt writes what was counted now.
+        let give_back = || lock(&self.pending).unwritten += unwritten;
+        match serialized {
+            Ok(()) => {}
+            Err(e) if nothing_to_write(&e) => {
                 let _ = std::fs::remove_file(&tmp);
+                return Ok(false);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                give_back();
                 return Err(error("cannot write the archive", &e));
             }
         }
-        std::fs::rename(&tmp, &self.path).map_err(|e| {
+        if !tmp.exists() {
+            return Ok(false);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
             let _ = std::fs::remove_file(&tmp);
-            error("cannot replace the archive file", &e)
-        })?;
+            give_back();
+            return Err(error("cannot replace the archive file", &e));
+        }
         self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
     /// The last write; none follows it.
     fn close(&self) -> Result<bool, MetalKernelError> {
-        let mut closed = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut closed = lock(&self.writing);
         if *closed {
             return Ok(false);
         }
         let written = self.write_locked();
         *closed = true;
+        self.closed.store(true, Ordering::Release);
         written
     }
 }
 
-/// The thread that writes the archive: it sleeps until something was added, waits for the
-/// additions to stop (a program that creates its kernels in a burst gets one write), writes, and
-/// ends when the cache is gone.
-fn writer(weak: Weak<Inner>) {
+/// Starts the thread that writes the archives of every cache of the process, if it is not there.
+fn start_writer() -> Result<(), MetalKernelError> {
+    let mut started = lock(&WRITER_STARTED);
+    if !*started {
+        std::thread::Builder::new()
+            .name("candle-metal-pipeline-cache".to_string())
+            .spawn(writer)
+            .map_err(|e| error("cannot start the writer thread", &e))?;
+        WRITER_THREADS.fetch_add(1, Ordering::Relaxed);
+        *started = true;
+    }
+    Ok(())
+}
+
+/// The thread that writes the archives: it sleeps until something was added to a cache, waits for
+/// the additions to stop (a program that creates its kernels in a burst gets one write), writes
+/// the caches that are due one after the other, and sleeps again, for as long as nothing is
+/// pending (a program that has everything it needs does not wake up).
+fn writer() {
+    let mut waiting = lock(&WAKE.lock);
     loop {
-        let Some(inner) = weak.upgrade() else { return };
-        let wait = {
-            let pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            match (
-                pending.unwritten,
-                pending.first_unwritten,
-                pending.last_added,
-            ) {
-                (0, ..) | (_, None, _) | (_, _, None) => Duration::from_millis(500),
-                (_, Some(first), Some(last)) => {
-                    let quiet_until = last + QUIET_BEFORE_WRITE;
-                    let latest = first + LONGEST_WAIT_BEFORE_WRITE;
-                    let due = quiet_until.min(latest);
-                    due.saturating_duration_since(Instant::now())
+        let now = Instant::now();
+        let mut due_now = Vec::new();
+        let mut next: Option<Instant> = None;
+        {
+            let mut live = lock(&LIVE);
+            live.retain(|cache| cache.strong_count() > 0);
+            for cache in live.iter().filter_map(Weak::upgrade) {
+                match cache.due() {
+                    None => {}
+                    Some(due) if due <= now => due_now.push(cache),
+                    Some(due) => next = Some(next.map_or(due, |n| n.min(due))),
                 }
             }
-        };
-        if wait.is_zero() {
-            if let Err(e) = inner.write_if_needed() {
-                eprintln!("candle-metal: {e}");
+        }
+        if !due_now.is_empty() {
+            // (not holding the lock that a thread takes to wake this one while writing)
+            drop(waiting);
+            for cache in due_now {
+                if let Err(e) = cache.write_if_needed() {
+                    eprintln!("candle-metal: {e}");
+                }
             }
+            waiting = lock(&WAKE.lock);
             continue;
         }
-        let pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // Wake up for new work, or after `wait` to look again; never hold the cache alive while
-        // sleeping for long.
-        let _ = inner
-            .wake
-            .wait_timeout(pending, wait.min(Duration::from_millis(500)));
-        drop(inner);
+        waiting = match next {
+            None => WAKE.signal.wait(waiting).unwrap_or_else(|e| e.into_inner()),
+            Some(due) => {
+                WAKE.signal
+                    .wait_timeout(waiting, due.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+        };
     }
+}
+
+/// Whether the error of a write says that the archive has nothing in it that Metal did not write
+/// before. An archive that is written again without a change is not written: Metal moves the file
+/// of the last write to the new place instead, and when that file is gone (this cache moved it to
+/// its place) the error is `NSCocoaErrorDomain` 4, "the file does not exist", naming the new file.
+fn nothing_to_write(e: &NSError) -> bool {
+    const NS_FILE_NO_SUCH_FILE_ERROR: isize = 4;
+    e.code() == NS_FILE_NO_SUCH_FILE_ERROR && e.domain().to_string() == "NSCocoaErrorDomain"
 }
 
 fn descriptor(
@@ -420,66 +621,113 @@ fn descriptor(
 
 /// The archive in `path`, or an empty one when there is no file or the file cannot be used (it
 /// is deleted then).
-fn open_archive(
-    device: &Device,
-    path: &Path,
-) -> Result<Retained<ProtocolObject<dyn MTLBinaryArchive>>, MetalKernelError> {
-    let descriptor = MTLBinaryArchiveDescriptor::new();
+fn open_archive(device: &Device, path: &Path) -> Result<Archive, MetalKernelError> {
+    let gate = gate();
     if path.exists() {
-        if let Some(url) = NSURL::from_file_path(path) {
-            descriptor.setUrl(Some(&url));
-            match device
-                .as_ref()
-                .newBinaryArchiveWithDescriptor_error(&descriptor)
-            {
-                Ok(archive) => {
-                    // used now: the file is not the one to delete first
-                    if let Ok(file) = std::fs::File::options().write(true).open(path) {
-                        let _ = file.set_modified(SystemTime::now());
-                    }
-                    return Ok(archive);
+        match Archive::load(&gate, device, path) {
+            Ok(archive) => {
+                // used now: the file is not the one to delete first
+                if let Ok(file) = std::fs::File::options().write(true).open(path) {
+                    let _ = file.set_modified(SystemTime::now());
                 }
-                Err(e) => {
-                    eprintln!(
-                        "candle-metal: ignoring the pipeline cache {}: {e}",
-                        path.display()
-                    );
-                    let _ = std::fs::remove_file(path);
-                }
+                return Ok(archive);
+            }
+            Err(e) => {
+                eprintln!(
+                    "candle-metal: ignoring the pipeline cache {}: {e}",
+                    path.display()
+                );
+                let _ = std::fs::remove_file(path);
             }
         }
     }
-    let descriptor = MTLBinaryArchiveDescriptor::new();
-    device
-        .as_ref()
-        .newBinaryArchiveWithDescriptor_error(&descriptor)
-        .map_err(|e| {
-            MetalKernelError::LoadLibraryError(format!(
-                "pipeline cache: cannot create an archive: {e}"
-            ))
+    Archive::new(&gate, device).map_err(|e| error("cannot create an archive", &e))
+}
+
+/// What a write that was interrupted leaves in the directory: the temporary file of the cache and
+/// the library that Metal makes next to it (`<uuid>.metallib`).
+fn is_leftover(name: &str) -> bool {
+    if name.starts_with("pipelines-") && name.contains(".tmp") {
+        return true;
+    }
+    let Some(stem) = name.strip_suffix(".metallib") else {
+        return false;
+    };
+    stem.len() == 36
+        && stem.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
         })
 }
 
 /// Deletes the archives in `directory` that were used least recently, keeping [`KEEP_FILES`] and
-/// `current`.
+/// `current`, and the leftovers of writes that were interrupted long ago.
 fn prune(directory: &Path, current: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p != current
-                && p.extension().is_some_and(|e| e == "metalar")
-                && p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("pipelines-"))
-        })
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
-        .collect();
+    let now = SystemTime::now();
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if is_leftover(&name) {
+            if now.duration_since(modified).unwrap_or_default() > STALE_TEMPORARY_FILE {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if path != current
+            && path.extension().is_some_and(|e| e == "metalar")
+            && name.starts_with("pipelines-")
+        {
+            files.push((modified, path));
+        }
+    }
     files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     for (_, path) in files.into_iter().skip(KEEP_FILES) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Counts the calls into the archive API of Metal that are going on at the same time, so that
+/// the tests can see that the gate does its job.
+#[cfg(test)]
+mod probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct Call;
+
+    pub(super) fn enter() -> Call {
+        let now = ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+        MOST.fetch_max(now, Ordering::SeqCst);
+        Call
+    }
+
+    impl Drop for Call {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The most calls that were ever going on at the same time in this process.
+    pub(super) fn most_at_once() -> usize {
+        MOST.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(not(test))]
+mod probe {
+    pub(super) struct Call;
+
+    pub(super) fn enter() -> Call {
+        Call
     }
 }
 
@@ -489,6 +737,7 @@ mod tests {
     use crate::{ConstantValues, Kernels, Source, Value};
     use std::cell::RefCell;
     use std::ffi::OsString;
+    use std::sync::Barrier;
 
     thread_local! {
         /// Replaces the value of `CANDLE_METAL_PIPELINE_CACHE` for the kernels created on this
@@ -568,6 +817,21 @@ mod tests {
         .collect()
     }
 
+    /// Names of kernels of the unary source (126 of them, every one exists).
+    fn unary_names() -> Vec<String> {
+        const OPS: [&str; 21] = [
+            "gelu_erf", "sqrt", "sqr", "neg", "recip", "copy", "silu", "gelu", "relu", "cos",
+            "sin", "exp", "log", "abs", "ceil", "floor", "round", "erf", "sign", "sigmoid", "tanh",
+        ];
+        OPS.iter()
+            .flat_map(|op| {
+                ["f32", "f16", "bf16"]
+                    .iter()
+                    .flat_map(move |t| [format!("{op}_{t}"), format!("{op}_{t}_strided")])
+            })
+            .collect()
+    }
+
     #[test]
     fn a_second_kernels_finds_the_pipelines_of_the_first_in_the_file() {
         let dir = TempDir::new("reuse");
@@ -641,6 +905,29 @@ mod tests {
         off.load_pipeline(&device, Source::Unary, "cos_f32")
             .unwrap();
         assert_eq!(off.pipeline_cache_path(), None);
+        ENV_OVERRIDE.with(|v| *v.borrow_mut() = None);
+    }
+
+    /// Asking again for the cache that the environment turned on keeps it (and what it counted).
+    #[test]
+    fn the_directory_of_the_environment_asked_for_again_is_the_cache_that_is_open() {
+        let dir = TempDir::new("env-again");
+        let device = device();
+        ENV_OVERRIDE.with(|v| *v.borrow_mut() = Some(dir.0.clone().into_os_string()));
+        let kernels = Kernels::new();
+        kernels
+            .load_pipeline(&device, Source::Unary, "cos_f32")
+            .unwrap();
+        let path = kernels.pipeline_cache_path().unwrap();
+        let before = kernels.pipeline_cache_stats().unwrap();
+        assert_eq!(before.misses, 1);
+        assert_eq!(
+            kernels
+                .enable_pipeline_cache(&device, Some(&dir.0))
+                .unwrap(),
+            path
+        );
+        assert_eq!(kernels.pipeline_cache_stats().unwrap(), before);
         ENV_OVERRIDE.with(|v| *v.borrow_mut() = None);
     }
 
@@ -837,5 +1124,288 @@ mod tests {
             let dir = directory_from_value(OsStr::new(on)).unwrap();
             assert!(dir.ends_with("candle-metal"), "{on:?}: {dir:?}");
         }
+    }
+
+    // ---- several caches in one process ----
+
+    const THREADS: usize = 8;
+
+    /// Eight `Kernels` with a cache each, on eight threads that start together, create pipelines and
+    /// write them as fast as they can, then are dropped together (which writes them again): with the
+    /// same file for all of them, and with a directory each. Metal fails or crashes the process
+    /// when two archives are written at the same time (see the module documentation); that never
+    /// happens here, and the file holds the pipelines they have in common in the end.
+    #[test]
+    fn many_caches_written_at_the_same_time_in_one_process() {
+        let device = device();
+        let names = unary_names();
+        for same_directory in [true, false] {
+            let dirs: Vec<TempDir> = (0..THREADS)
+                .map(|i| TempDir::new(&format!("many-{same_directory}-{i}")))
+                .collect();
+            let start = Barrier::new(THREADS);
+            let end = Barrier::new(THREADS);
+            let errors = Mutex::new(Vec::<String>::new());
+            std::thread::scope(|scope| {
+                for t in 0..THREADS {
+                    let (device, names, dirs) = (&device, &names, &dirs);
+                    let (start, end, errors) = (&start, &end, &errors);
+                    scope.spawn(move || {
+                        let dir = if same_directory { &dirs[0] } else { &dirs[t] };
+                        let kernels = Kernels::new();
+                        kernels.enable_pipeline_cache(device, Some(&dir.0)).unwrap();
+                        start.wait();
+                        for round in 0..4 {
+                            // a few pipelines that every thread creates and a few of its own
+                            for name in ["cos_f32", "sin_f32", "exp_f32"] {
+                                kernels.load_pipeline(device, Source::Unary, name).unwrap();
+                            }
+                            for i in 0..3 {
+                                let name = names[(t * 11 + round * 5 + i) % names.len()].clone();
+                                kernels.load_pipeline(device, Source::Unary, name).unwrap();
+                            }
+                            if let Err(e) = kernels.flush_pipeline_cache() {
+                                errors.lock().unwrap().push(e.to_string());
+                            }
+                        }
+                        end.wait();
+                        // (all of them are dropped, and so closed, at about the same time)
+                        drop(kernels);
+                    });
+                }
+            });
+            let errors = errors.into_inner().unwrap();
+            assert!(errors.is_empty(), "same file {same_directory}: {errors:?}");
+            for dir in &dirs[..if same_directory { 1 } else { THREADS }] {
+                let kernels = Kernels::new();
+                kernels
+                    .enable_pipeline_cache(&device, Some(&dir.0))
+                    .unwrap();
+                for name in ["cos_f32", "sin_f32", "exp_f32"] {
+                    kernels.load_pipeline(&device, Source::Unary, name).unwrap();
+                }
+                let stats = kernels.pipeline_cache_stats().unwrap();
+                assert_eq!((stats.hits, stats.misses), (3, 0), "{}", dir.0.display());
+            }
+        }
+        assert_eq!(
+            probe::most_at_once(),
+            1,
+            "two calls into the archive API of Metal were going on at the same time"
+        );
+        assert_eq!(WRITER_THREADS.load(Ordering::Relaxed), 1);
+    }
+
+    /// Creating pipelines (which adds to an archive) while other caches are written.
+    #[test]
+    fn adding_to_one_cache_while_others_are_written() {
+        let device = device();
+        let names = unary_names();
+        let dirs: Vec<TempDir> = (0..4)
+            .map(|i| TempDir::new(&format!("mixed-{i}")))
+            .collect();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for dir in &dirs {
+                let (device, names, stop) = (&device, &names, &stop);
+                workers.push(scope.spawn(move || {
+                    let kernels = Kernels::new();
+                    kernels.enable_pipeline_cache(device, Some(&dir.0)).unwrap();
+                    // one thread writes as fast as it can, another one creates pipelines
+                    std::thread::scope(|inner| {
+                        inner.spawn(|| {
+                            while !stop.load(Ordering::SeqCst) {
+                                kernels.flush_pipeline_cache().unwrap();
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        });
+                        for name in names.iter().take(40) {
+                            kernels
+                                .load_pipeline(device, Source::Unary, name.clone())
+                                .unwrap();
+                        }
+                        // (the writing thread of this cache ends with the others)
+                    });
+                }));
+            }
+            // every worker ends by itself once the flushing thread stops
+            std::thread::sleep(Duration::from_secs(1));
+            stop.store(true, Ordering::SeqCst);
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        assert_eq!(probe::most_at_once(), 1);
+    }
+
+    /// Enabling the cache again for the file that is open keeps it: what it counted, what it has
+    /// not written yet and the thread that writes it.
+    #[test]
+    fn enabling_the_cache_again_keeps_the_one_that_is_open() {
+        let dir = TempDir::new("again");
+        let device = device();
+        let kernels = Kernels::new();
+        let path = kernels
+            .enable_pipeline_cache(&device, Some(&dir.0))
+            .unwrap();
+        for name in ["cos_f32", "sin_f32"] {
+            kernels.load_pipeline(&device, Source::Unary, name).unwrap();
+        }
+        let before = kernels.pipeline_cache_stats().unwrap();
+        assert_eq!((before.misses, before.added), (2, 2));
+        for _ in 0..50 {
+            assert_eq!(
+                kernels
+                    .enable_pipeline_cache(&device, Some(&dir.0))
+                    .unwrap(),
+                path
+            );
+        }
+        // the same cache: its counters go on instead of starting again
+        assert_eq!(kernels.pipeline_cache_stats().unwrap(), before);
+        assert_eq!(WRITER_THREADS.load(Ordering::Relaxed), 1);
+        kernels
+            .load_pipeline(&device, Source::Unary, "exp_f32")
+            .unwrap();
+        // what was created before the later calls is written, with what came after them
+        kernels.flush_pipeline_cache().unwrap();
+        let later = Kernels::new();
+        later.enable_pipeline_cache(&device, Some(&dir.0)).unwrap();
+        for name in ["cos_f32", "sin_f32", "exp_f32"] {
+            later.load_pipeline(&device, Source::Unary, name).unwrap();
+        }
+        let stats = later.pipeline_cache_stats().unwrap();
+        assert_eq!((stats.hits, stats.misses), (3, 0));
+    }
+
+    /// Enabling the cache for another directory writes the cache that is replaced first.
+    #[test]
+    fn enabling_another_directory_writes_the_cache_that_it_replaces() {
+        let (first, second) = (TempDir::new("switch-a"), TempDir::new("switch-b"));
+        let device = device();
+        let kernels = Kernels::new();
+        let path_a = kernels
+            .enable_pipeline_cache(&device, Some(&first.0))
+            .unwrap();
+        create_pipelines(&kernels, &device);
+        let path_b = kernels
+            .enable_pipeline_cache(&device, Some(&second.0))
+            .unwrap();
+        assert_ne!(path_a, path_b);
+        assert!(
+            path_a.exists(),
+            "the cache that was replaced was not written"
+        );
+        assert_eq!(kernels.pipeline_cache_path().unwrap(), path_b);
+        // what is created now goes to the new cache, which starts from nothing
+        kernels
+            .load_pipeline(&device, Source::Unary, "sin_f32")
+            .unwrap();
+        let stats = kernels.pipeline_cache_stats().unwrap();
+        assert_eq!((stats.hits, stats.misses, stats.added), (0, 1, 1));
+        kernels.flush_pipeline_cache().unwrap();
+        assert!(path_b.exists());
+        let later = Kernels::new();
+        later
+            .enable_pipeline_cache(&device, Some(&first.0))
+            .unwrap();
+        create_pipelines(&later, &device);
+        assert_eq!(later.pipeline_cache_stats().unwrap().hits, 5);
+    }
+
+    /// An archive that is written after every few pipelines, many times, keeps all of them: Metal
+    /// drops pipelines from an archive object that is serialized again and again.
+    #[test]
+    fn an_archive_that_is_written_many_times_loses_no_pipeline() {
+        let dir = TempDir::new("rewrites");
+        let device = device();
+        let names = unary_names();
+        let kernels = Kernels::new();
+        kernels
+            .enable_pipeline_cache(&device, Some(&dir.0))
+            .unwrap();
+        let mut writes = 0;
+        for burst in names.chunks(3) {
+            for name in burst {
+                kernels
+                    .load_pipeline(&device, Source::Unary, name.clone())
+                    .unwrap();
+            }
+            writes += usize::from(kernels.flush_pipeline_cache().unwrap());
+        }
+        assert!(writes >= 30, "{writes} writes");
+        drop(kernels);
+        let later = Kernels::new();
+        later.enable_pipeline_cache(&device, Some(&dir.0)).unwrap();
+        for name in &names {
+            later
+                .load_pipeline(&device, Source::Unary, name.clone())
+                .unwrap();
+        }
+        let stats = later.pipeline_cache_stats().unwrap();
+        assert_eq!(
+            (stats.hits, stats.misses),
+            (names.len() as u64, 0),
+            "{} of {} pipelines were lost after {writes} writes",
+            stats.misses,
+            names.len()
+        );
+    }
+
+    /// A write that finds nothing to write (Metal makes no file for an archive that has nothing
+    /// new in it) is not an error.
+    #[test]
+    fn a_write_with_nothing_new_in_the_archive_is_not_an_error() {
+        let dir = TempDir::new("nothing-new");
+        let device = device();
+        let library = Kernels::new().load_library(&device, Source::Unary).unwrap();
+        let function = library.get_function("cos_f32", None).unwrap();
+        let cache = PipelineCache::open(&device, &dir.0, "test").unwrap();
+        cache.pipeline(&device, &function).unwrap();
+        assert!(cache.flush().unwrap());
+        // the count and the archive disagree, as they can when an add races a write
+        lock(&cache.inner.pending).unwritten = 1;
+        assert!(!cache.flush().unwrap());
+        assert_eq!(cache.stats().writes, 1);
+        assert!(std::fs::read_dir(&dir.0).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp")));
+        cache.close().unwrap();
+    }
+
+    /// What an interrupted write left behind is removed when it is old, and nothing else is.
+    #[test]
+    fn leftovers_of_interrupted_writes_are_deleted_when_they_are_old() {
+        let dir = TempDir::new("leftovers");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(3600);
+        let uuid = "3F2504E0-4F89-11D3-9A0C-0305E82C3301";
+        let files = [
+            ("pipelines-gpu-os-id.tmp123-4", old, false),
+            ("pipelines-gpu-os-id.tmp123-5", now, true),
+            (&format!("{uuid}.metallib"), old, false),
+            ("4F89-11D3.metallib", old, true),
+            ("quantized.metallib", old, true),
+            ("other.txt", old, true),
+        ];
+        for (name, modified, _) in &files {
+            let path = dir.0.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(*modified).unwrap();
+        }
+        let kernels = Kernels::new();
+        kernels
+            .enable_pipeline_cache(&device(), Some(&dir.0))
+            .unwrap();
+        for (name, _, kept) in &files {
+            assert_eq!(dir.0.join(name).exists(), *kept, "{name}");
+        }
+        assert!(is_leftover(&format!("{uuid}.metallib")));
+        assert!(!is_leftover("pipelines-gpu-os-id.metalar"));
     }
 }

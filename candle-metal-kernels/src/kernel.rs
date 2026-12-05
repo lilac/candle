@@ -268,6 +268,8 @@ pub struct Kernels {
     created: Mutex<Vec<PipelineKey>>,
     /// The file that keeps the compiled pipelines between runs, if there is one.
     pipeline_cache: RwLock<Option<PipelineCache>>,
+    /// Held while the pipeline cache is chosen, so that two choices do not overlap.
+    pipeline_cache_setup: Mutex<()>,
     /// `CANDLE_METAL_PIPELINE_CACHE` is looked at once, when the first pipeline is created.
     pipeline_cache_env: Once,
 }
@@ -313,6 +315,7 @@ impl Kernels {
             use_aot,
             created: Mutex::new(Vec::new()),
             pipeline_cache: RwLock::new(None),
+            pipeline_cache_setup: Mutex::new(()),
             pipeline_cache_env: Once::new(),
         }
     }
@@ -522,25 +525,35 @@ impl Kernels {
 
     /// Keeps the compiled pipelines in a file in `directory` (by default `candle-metal` in the
     /// user's caches directory), so that the next run of the program finds them there instead
-    /// of having the system compile them again; see [`PipelineCache`] for what it does and
+    /// of having the system compile them; see [`PipelineCache`] for what it does and
     /// does not do. Call it before the first pipeline is created, the ones that exist are not
     /// added. `CANDLE_METAL_PIPELINE_CACHE` (`1` or a directory) does this when nothing else
     /// did. Returns the file.
+    ///
+    /// Calling it again for the file that is open (the same directory, so the same file) does
+    /// nothing: the cache that is open goes on with what it counted and what it has not written
+    /// yet, so it is safe to call whenever a part of a program wants the cache to be on. Another
+    /// directory replaces the cache after the replaced one has been written.
     pub fn enable_pipeline_cache(
         &self,
         device: &Device,
         directory: Option<&Path>,
     ) -> Result<PathBuf, MetalKernelError> {
-        let path = self.open_pipeline_cache(device, directory)?;
-        // an explicit choice wins over the environment (which is not looked at after this)
+        let path = self.open_pipeline_cache(device, directory, false)?;
+        // An explicit choice wins over the environment, which is not looked at after this (it is
+        // done outside of the setup lock: the environment's turn may be running on another thread
+        // and takes that lock).
         self.pipeline_cache_env.call_once(|| ());
         Ok(path)
     }
 
+    /// Makes the file in `directory` the one of the pipeline cache, unless it is already (and
+    /// not even then if `keep_existing` and there is a cache, whatever its file).
     fn open_pipeline_cache(
         &self,
         device: &Device,
         directory: Option<&Path>,
+        keep_existing: bool,
     ) -> Result<PathBuf, MetalKernelError> {
         let directory = match directory {
             Some(d) => d.to_path_buf(),
@@ -550,9 +563,22 @@ impl Kernels {
                 )
             })?,
         };
+        let wanted = PipelineCache::file_path(device, &directory, crate::aot::KERNELS_ID);
+        let _setup = self.pipeline_cache_setup.lock()?;
+        if let Some(open) = self.pipeline_cache.read()?.as_ref() {
+            if keep_existing || open.path() == wanted {
+                return Ok(open.path().to_path_buf());
+            }
+        }
         let cache = PipelineCache::open(device, &directory, crate::aot::KERNELS_ID)?;
         let path = cache.path().to_path_buf();
-        *self.pipeline_cache.write()? = Some(cache);
+        let replaced = self.pipeline_cache.write()?.replace(cache);
+        if let Some(replaced) = replaced {
+            // what it has not written yet is written now, and never after this
+            if let Err(e) = replaced.close() {
+                eprintln!("candle-metal: {e}");
+            }
+        }
         Ok(path)
     }
 
@@ -560,7 +586,8 @@ impl Kernels {
     fn pipeline_cache(&self, device: &Device) -> Option<PipelineCache> {
         self.pipeline_cache_env.call_once(|| {
             if let Some(directory) = pipeline_cache::directory_from_env() {
-                if let Err(e) = self.open_pipeline_cache(device, Some(&directory)) {
+                // (a cache that was chosen explicitly is not replaced by the environment's)
+                if let Err(e) = self.open_pipeline_cache(device, Some(&directory), true) {
                     eprintln!("candle-metal: no pipeline cache: {e}");
                 }
             }
