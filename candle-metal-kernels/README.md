@@ -46,16 +46,50 @@ system rejects is compiled from source instead, and counted in `KernelsStats::ao
 |---|---|
 | `CANDLE_METAL_AOT` | `off` skips the compilation even with the feature, `require` makes a missing compiler or a failed compilation a build error (use it for release builds), anything else compiles when the compiler is there |
 | `CANDLE_METAL_AOT_SOURCES` | comma separated sources to compile, by file name without extension (default: all of them but the ones below: 19 files, 13.0 MB, the 16 of the common kernels and `sdpa_ragged`, `qk_norm_rope`, `qk_rope_sdpa_ragged` of the ragged decode attention); a source that is left out is compiled at run time when it is needed |
-| `CANDLE_METAL_AOT_AFFINE` | the specializations of `affine_quantized.metal` (one library of 0.2 MB each) as `bits:group[:dtype[:scale_dtype]]`, `*` for any, `none`, `all`; default `4:*:*,8:*:*` (18 libraries). Others are compiled at run time when they are used. **A program that knows the formats it computes with should list exactly those** (see below) |
+| `CANDLE_METAL_AOT_AFFINE` | the specializations of `affine_quantized.metal` (one library of 0.27 MB each) as `bits:group[:dtype[:scale_dtype]]`, `*` for any, `none`, `all`; default `4:*:*,8:*:*` (18 libraries). Others are compiled at run time when they are used. **A program that knows the formats it computes with should list exactly those** (see below) |
 | `CANDLE_METAL_AOT_STD` | the Metal language version (default `metal3.1`) |
+| `CANDLE_METAL_AOT_NAX` | `off` leaves out the second table (below), silently, also with `CANDLE_METAL_AOT=require` |
+| `CANDLE_METAL_AOT_AFFINE_NAX` | the specializations of `affine_quantized_nax.metal` for the second table, in the format of `CANDLE_METAL_AOT_AFFINE`, which is the default; whatever the list says only what the kernels serve is compiled (2 to 6 and 8 bits, `f16` activations, `f32` for the TF32 opt in; not `bf16`) |
 
-Sources for the neural accelerators of the newest GPUs (`*_nax.metal`: Metal 4 tensor operations, macOS
-26) are never compiled ahead of time, whatever these variables say: they do not compile with the
-language version and deployment target (macOS 14, iOS 17) that keep the other libraries loadable on
-older systems. They are compiled when they are first used, on the systems that can run them. To
-compile them ahead of time too, give them a policy of their own in `src/aot_spec.rs`
-(`aot_policy`), compile them with `-std=metal4.0 -mmacosx-version-min=26.0` into a second table, and
-look them up only when the system and the GPU have what they need.
+#### The sources for the neural accelerators: a second table
+
+The sources for the neural accelerators of the newest GPUs (`affine_quantized_nax.metal`,
+`gemm_nax.metal`: Metal 4 tensor operations, macOS 26.2) cannot be in the table above: they do not
+compile with the language version and deployment target (macOS 14, iOS 17) that keep its libraries
+loadable on older systems, and a library for macOS 26 does not load on an older one. They have a
+table of their own, compiled with `-std=metal4.0 -mmacosx-version-min=26.2`: 12 libraries of the quantized
+product (4 and 8 bits, every group size, `f16` and `f32` activations; 0.1 MB each) and 2 of the dense product
+(`half`, `bfloat`; 0.03 MB each), 1.3 MB with the default settings. (**Not 26.0**: a library for 26.0
+loads and runs and computes wrong results, an error as large as the values of the result, without a
+warning; 26.2 gives bit for bit what the run time compiler gives, which the tests
+`precompiled_nax_kernels_give_bit_identical_products` and `precompiled_nax_gemm_gives_bit_identical_products` check.)
+
+* **It is looked into only where the accelerators are used**: a GPU of generation 17 or later (M5)
+  on macOS 26.2 or later, not switched off (`CANDLE_METAL_DISABLE_NAX=1`) and without an earlier failure to
+  build their kernels. Everywhere else (an M4, macOS 26.1, a virtual GPU, iOS) the table is never looked at
+  (the decision is tested with the inputs of those machines; this crate was tried on an M5 with macOS 26.7 only),
+  the sources are compiled as they always were if something asks for them, and
+  `Kernels::prewarm` skips the pipelines of those sources in a manifest that was recorded on a GPU that has
+  them (`PrewarmReport::skipped`): a manifest can be shared by all the machines of a product.
+* **It is built when the Metal compiler of the build machine can**: a probe compiles a few lines that include the
+  header of the tensor operations with the options of the table (Xcode 26 or later), and macOS
+  targets only. A compiler that cannot is one warning that says why, and the sources compile when they are first used
+  as before; with `CANDLE_METAL_AOT=require` it is a build error that names `CANDLE_METAL_AOT_NAX=off`, the way to
+  build on a machine with an older Xcode (and without these libraries).
+* Name `affine_quantized_nax` and `gemm_nax` in `CANDLE_METAL_AOT_SOURCES` when that variable restricts the sources.
+* What it buys (M5 Max, macOS 26.7, a process of its own for every figure whose system shader cache is off,
+  `MTL_SHADER_CACHE_SIZE=0`, run from a fresh copy of the binary; medians of 4 launches, which agree within 3 %;
+  under `with-bench-lock` at a load of 55 at the start of the hold, on AC power, the GPU quiet probe passed before 14
+  of the 24 launches): the first product of 4 rows of a 4-bit matrix, which creates the library of its format and
+  the pipeline of the matrix-vector kernel, takes 166 ms with the library compiled from source and 36 ms with the
+  precompiled one: the libraries then cost about a millisecond each (`Kernels::stats()` of the probe: 4 libraries from
+  precompiled data in 3.7 ms, none compiled from source) and what is left is the system compiling the GPU code of the
+  pipeline. The
+  file of GPU code (`CANDLE_METAL_PIPELINE_CACHE`, second launch) takes that away too: 5.8 ms. The first uses of the
+  12 products of a probe (4 to 1500 rows of a 4096 x 1024 matrix, three of them with fused work) add up to 407 ms
+  from source, 269 ms with the precompiled libraries and 40 ms with the file of GPU code as well (from source with the
+  file: 170 ms). Every library that the program needs and that is not in the table is a 130 ms compile at the first
+  product of its format.
 
 **Say which formats a program uses.** The first product of a format that was not compiled ahead of
 time makes the process compile its kernels (0.1 to 0.5 s each). `candle_nn::affine::precompiled_metal_formats()`
@@ -232,7 +266,9 @@ same".
   with `CANDLE_METAL_ENABLE_AOT=0` or `CANDLE_METAL_ENABLE_FAST_MATH=0`;
 * the specializations of the affine kernels, and the sources, that the build was told not to
   compile (see `candle_nn::affine::precompiled_metal_formats()` for what a binary has);
-* the sources for the neural accelerators (`*_nax.metal`: Metal 4, macOS 26), which are never compiled
-  by the build, see above;
+* the sources for the neural accelerators (`*_nax.metal`: Metal 4, macOS 26.2) when the build had no
+  Metal compiler that can compile them (before Xcode 26) or `CANDLE_METAL_AOT_NAX=off`, a format of
+  the quantized product that `CANDLE_METAL_AOT_AFFINE_NAX` does not list, and `bf16` activations (which the host
+  does not send to those kernels), see above;
 * the GPU code of a pipeline that is neither in the system's shader cache nor in the file of the
   pipeline cache, when it is first created (use `prewarm` to take it off the critical path).
