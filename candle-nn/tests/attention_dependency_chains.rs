@@ -45,7 +45,10 @@
 //!   is that of the fence that chains the encoders, a binding cannot matter, a missing wait
 //!   between encoders does;
 //! * `CANDLE_METAL_POISON=nan`, `MTL_DEBUG_LAYER=1` and `MTL_SHADER_VALIDATION=1` as for any
-//!   other test.
+//!   other test (with `CANDLE_METAL_DISABLE_NAX=1` under the validation layers: the kernels of the
+//!   accelerators are not stable under `MTL_SHADER_VALIDATION=1`, a problem that the layer itself reports
+//!   in them and that the kernels do not have without it, see
+//!   `nax_vector_kernel_under_shader_validation` in the kernels crate).
 //!
 //! Dropping a barrier, binding the cache or an output of one of the kernels as an input, or
 //! dropping the wait between encoders makes these tests fail: one of each was tried when they
@@ -348,10 +351,7 @@ impl Program {
             };
         }
         // `CANDLE_CHAINS_BITS=4,8` limits the bits per weight of the programs to those (the draw above
-        // stays what it was, a value that is not in the list is replaced by one that is). The matrix-vector kernel of
-        // the accelerators with the norm prologue is not stable under `MTL_SHADER_VALIDATION=1` for 2, 3, 5 and 6
-        // bits (see the notes of `nax_norm_prologue_other_formats_under_shader_validation` in the kernels crate),
-        // which the runs under the validation layers leave out this way.
+        // stays what it was, a value that is not in the list is replaced by one that is), to look at one format.
         if let Ok(list) = std::env::var("CANDLE_CHAINS_BITS") {
             let allowed: Vec<usize> = list
                 .split(',')

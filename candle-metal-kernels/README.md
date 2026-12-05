@@ -274,3 +274,28 @@ same".
   does not send to those kernels), see above;
 * the GPU code of a pipeline that is neither in the system's shader cache nor in the file of the
   pipeline cache, when it is first created (use `prewarm` to take it off the critical path).
+
+## The Metal validation layers and the neural-accelerator kernels
+
+With `MTL_SHADER_VALIDATION=1` the kernels for the neural accelerators (`*_nax.metal`, the M5 and later) are not
+stable: the matrix-vector kernel of the quantized product gives results that differ from one run to the next, the
+layer itself reports "Invalid device store" and "Invalid device load" in it (`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`),
+and regions of the result stay zero. What was found out:
+
+* it does not happen without the layer (48000 dispatches of 120 products, and every other test), nor with
+  `MTL_DEBUG_LAYER=1` alone, nor with the accelerators switched off (`CANDLE_METAL_DISABLE_NAX=1`) under the layer
+  (three scans of the same 120 products, 30 runs each, with the layer's most aggressive setting, nothing reported);
+* the branch `chime/o2-qmm` as it was delivered does the same, so it is not a result of merging;
+* how often depends on the layer's own checks and on the timing: 8 scans of 120 products (30 runs of each) found
+  7 products that differed with the default checks, 67 with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` and 3 with
+  `MTL_SHADER_VALIDATION_STACK_OVERFLOW=0`;
+* the source is the same in the run that goes wrong and in the ones that do not, so the suspect is the code that
+  the layer adds around the matrix multiply of the accelerator, not the kernel; the cause is not known.
+
+Run the validation layers with `CANDLE_METAL_DISABLE_NAX=1` (the suites of this repository that are run under them
+do), and do not take a run of the accelerator kernels under `MTL_SHADER_VALIDATION=1` as evidence for or against them.
+The ignored test `nax_vector_kernel_under_shader_validation` reproduces it:
+`MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 cargo test --lib -- --ignored
+nax_vector_kernel_under_shader_validation` (it fails in every run on an M5, and passes without the layer).
+(`MTL_DEBUG_LAYER=1` also aborts on the kernels with more than 16 KB of threadgroup memory, because it counts it twice:
+`affine_qmv_mma_wk8_tm5`, `tm6` and the f32 tile kernel of the accelerators; an artifact of the tool.)
