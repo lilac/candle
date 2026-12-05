@@ -1563,7 +1563,18 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
                     let n_out = fusion.out_columns(n);
                     let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
                     let mut plans: Vec<Option<Plan>> = Vec::new();
-                    if affine_fused_matmul_supported(&device, spec, (m, n, k), &fusion) {
+                    // (Metal's debug layer counts the static threadgroup memory twice and aborts the process on the
+                    // kernels with more than 16 KB of it, `affine_qmv_mma_wk8_tm5` and `tm6` that the host chooses
+                    // for 33 to 48 rows: they are left out under it, as are the forced ones above 32 rows)
+                    let aborted_by_the_layer = crate::utils::get_env_bool("MTL_DEBUG_LAYER", false)
+                        && {
+                            let name =
+                                affine_fused_matmul_kernel_name(&device, spec, (m, n, k), &fusion);
+                            name.ends_with("_tm5") || name.ends_with("_tm6")
+                        };
+                    if affine_fused_matmul_supported(&device, spec, (m, n, k), &fusion)
+                        && !aborted_by_the_layer
+                    {
                         plans.push(None);
                     }
                     if m <= if gated { 24 } else { 32 } {
@@ -1580,8 +1591,13 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
                             }
                             plans.push(Some(Plan::Nax { wk, bn }));
                         }
-                        // (no tile kernel for the norm and the gated activation; k is a multiple of 64)
-                        if !fusion.norm && !gated {
+                        // (no tile kernel for the norm and the gated activation; k is a multiple of 64; the
+                        // `f32` tile kernel has 34 KB of threadgroup memory for the debug layer)
+                        if !fusion.norm
+                            && !gated
+                            && !(dtype == DType::F32
+                                && crate::utils::get_env_bool("MTL_DEBUG_LAYER", false))
+                        {
                             for bm in [32usize, 64] {
                                 plans.push(Some(Plan::NaxTile { bm }));
                             }
