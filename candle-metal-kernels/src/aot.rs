@@ -156,23 +156,27 @@ mod tests {
     #[test]
     fn precompiled_libraries_are_used_when_enabled_and_there_are_any() {
         let device = Device::system_default().unwrap();
+        // (the sources that need a newer Metal than the other ones are never compiled ahead of time,
+        // and only some systems can compile them at all: they are not part of this)
+        let sources: Vec<Source> = Source::ALL
+            .into_iter()
+            .filter(|s| {
+                *s != Source::AffineQuantized
+                    && crate::aot_spec::aot_policy(s.file_stem())
+                        == crate::aot_spec::AotPolicy::Default
+            })
+            .collect();
         for use_aot in [false, true] {
             let kernels = Kernels::with_aot(use_aot);
-            for source in Source::ALL {
-                if source == Source::AffineQuantized {
-                    continue;
-                }
-                kernels.load_library(&device, source).unwrap();
+            for source in &sources {
+                kernels.load_library(&device, *source).unwrap();
             }
             let stats = kernels.stats();
-            let embedded = Source::ALL
-                .iter()
-                .filter(|s| **s != Source::AffineQuantized && find(**s, None).is_some())
-                .count() as u64;
+            let embedded = sources.iter().filter(|s| find(**s, None).is_some()).count() as u64;
             assert_eq!(stats.aot_libraries, if use_aot { embedded } else { 0 });
             assert_eq!(
                 stats.source_libraries,
-                Source::ALL.len() as u64 - 1 - stats.aot_libraries
+                sources.len() as u64 - stats.aot_libraries
             );
             assert_eq!(stats.aot_rejected, 0);
         }
