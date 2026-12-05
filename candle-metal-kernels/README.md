@@ -91,7 +91,9 @@ warning; 26.2 gives bit for bit what the run time compiler gives, which the test
   12 products of a probe (4 to 1500 rows of a 4096 x 1024 matrix, three of them with fused work) add up to 407 ms
   from source, 269 ms with the precompiled libraries and 40 ms with the file of GPU code as well (from source with the
   file: 170 ms). Every library that the program needs and that is not in the table is a 130 ms compile at the first
-  product of its format.
+  product of its format. (Measured before the final form of the norm of the matrix-vector kernel was merged: the
+  products of the probe do not use a norm except in the three with fused work, and a library from precompiled data
+  costs about a millisecond whatever is in it; the first-use figures were not repeated with the final kernel.)
 
 **Say which formats a program uses.** The first product of a format that was not compiled ahead of
 time makes the process compile its kernels (0.1 to 0.5 s each). `candle_nn::affine::precompiled_metal_formats()`
