@@ -1222,8 +1222,9 @@ pub(crate) mod tests {
     }
 
     /// Counts the allocations that a thread makes while it is counting, see
-    /// [`a_lookup_of_a_pipeline_that_exists_allocates_nothing`].
-    mod counting {
+    /// [`a_lookup_of_a_pipeline_that_exists_allocates_nothing`] (and the tests of the dispatch
+    /// functions, which count what a whole call allocates).
+    pub(crate) mod counting {
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::cell::Cell;
 

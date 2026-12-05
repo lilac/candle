@@ -2261,3 +2261,204 @@ fn precompiled_nax_kernels_give_bit_identical_products() {
     assert_eq!(from_source.aot_libraries, 0);
     assert_eq!(from_source.source_libraries, specs.len() as u64);
 }
+
+/// What the encoding thread allocates for one call of a dispatch function, averaged over `calls` calls after
+/// `warmup` calls that create the pipelines and grow the tables of the encoder.
+fn allocations_per_call(
+    device: &Device,
+    calls: usize,
+    warmup: usize,
+    mut dispatch: impl FnMut(&crate::metal::CommandsGuard<'_>) -> Result<(), MetalKernelError>,
+) -> f64 {
+    let mut allocated = 0;
+    run(device, |encoder| {
+        for _ in 0..warmup {
+            dispatch(encoder)?;
+        }
+        let (result, count) = crate::kernel::tests::counting::allocations(|| {
+            for _ in 0..calls {
+                dispatch(encoder)?;
+            }
+            Ok(())
+        });
+        allocated = count;
+        result
+    });
+    allocated as f64 / calls as f64
+}
+
+/// The dispatch functions of the products allocate nothing once their pipelines exist: every product of a model
+/// step goes through them, and the pipeline of each one is looked up (by name and function constants) for every
+/// dispatch. Covers the kernels of every generation, the fused work, the selection of rows and the kernels of
+/// the neural accelerators (where there are some: both products; the dense one is in `tests.rs`).
+///
+/// A debug build cannot tell: the Objective-C bindings check the encoding of the arguments of every message
+/// they send there, which allocates (`cargo test --release -- --ignored dispatching_`). The part that is
+/// Rust's own, the function constants that the lookup borrows, is checked in every build by
+/// `the_function_constants_of_the_kernels_are_built_once_and_say_what_they_should`.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the Objective-C bindings allocate in debug builds: run with --release"
+)]
+fn dispatching_the_products_allocates_nothing() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0xA110C);
+    let none = AffineFusion::default();
+    let mut report = Vec::new();
+    for (bits, group_size, dtype) in [(4usize, 64usize, DType::F16), (8, 64, DType::F16)] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        let (n, k) = (1536usize, 1024usize);
+        let q = HostQ::random(&mut rng, spec, n, k);
+        let (w, s, b) = q.buffers(&device);
+        let selection = random_selection(&mut rng, n, 40);
+        let ids = new_buffer(&device, &selection);
+        for m in [1usize, 2, 5, 8, 12, 17, 33, 64, 512] {
+            let x: Vec<f64> = (0..m * k).map(|_| round_to(dtype, rng.normal())).collect();
+            let xb = from_f64(dtype, &device, &x);
+            let outb = zero_buffer(&device, m * n * dtype_size(dtype));
+            let ws = workspace(&device, spec, (m, n, k));
+            // the product the host chooses (the NAX kernels where they are used)
+            let name = affine_matmul_t_kernel_name(&device, spec, (m, n, k));
+            let per_call = allocations_per_call(&device, 100, 8, |encoder| {
+                call_affine_matmul_t(
+                    &device,
+                    encoder,
+                    &kernels,
+                    spec,
+                    (m, n, k),
+                    bo(&xb),
+                    bo(&w),
+                    bo(&s),
+                    bo(&b),
+                    bo(&outb),
+                    ws.as_ref(),
+                )
+            });
+            report.push(format!("{bits} bits m={m} {name}: {per_call}"));
+            assert_eq!(per_call, 0.0, "{bits} bits m={m} {name}");
+            // a selection of rows
+            let out_rows = zero_buffer(&device, m * selection.len() * dtype_size(dtype));
+            let ws_rows = workspace(&device, spec, (m, selection.len(), k));
+            let per_call = allocations_per_call(&device, 100, 8, |encoder| {
+                call_affine_matmul_t_rows(
+                    &device,
+                    encoder,
+                    &kernels,
+                    spec,
+                    (m, selection.len(), k),
+                    n,
+                    bo(&xb),
+                    (bo(&w), bo(&s), bo(&b)),
+                    bo(&ids),
+                    bo(&out_rows),
+                    ws_rows.as_ref(),
+                )
+            });
+            assert_eq!(per_call, 0.0, "{bits} bits m={m} rows");
+            // every kind of fused work that the host has a kernel for
+            for fusion in fusions() {
+                if !affine_fused_matmul_supported(&device, spec, (m, n, k), &fusion) {
+                    continue;
+                }
+                let n_out = fusion.out_columns(n);
+                let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+                let nwb = from_f64(dtype, &device, &p.norm_weight);
+                let biasb = from_f64(dtype, &device, &p.bias);
+                let resb = from_f64(dtype, &device, &p.residual);
+                let fused_out = zero_buffer(&device, m * n_out * dtype_size(dtype));
+                let args = AffineFusionArgs {
+                    norm_weight: fusion.norm.then(|| bo(&nwb)),
+                    norm_eps: p.eps,
+                    bias: fusion.bias.then(|| bo(&biasb)),
+                    residual: fusion.residual.then(|| bo(&resb)),
+                };
+                let name = affine_fused_matmul_kernel_name(&device, spec, (m, n, k), &fusion);
+                let per_call = allocations_per_call(&device, 100, 8, |encoder| {
+                    call_affine_matmul_t_fused(
+                        &device,
+                        encoder,
+                        &kernels,
+                        spec,
+                        (m, n, k),
+                        bo(&xb),
+                        (bo(&w), bo(&s), bo(&b)),
+                        bo(&fused_out),
+                        &fusion,
+                        &args,
+                    )
+                });
+                assert_eq!(per_call, 0.0, "{bits} bits m={m} {name} {fusion:?}");
+            }
+        }
+    }
+    // The kernels for the neural accelerators, named by their plan so that the test covers every one of them
+    // where they are in use (the products above reach the ones that the host chooses).
+    if nax_supported(&device) && injected_nax_build_failure().is_none() {
+        let spec = AffineQuantSpec {
+            bits: 4,
+            group_size: 64,
+            dtype: DType::F16,
+            scale_dtype: DType::F16,
+        };
+        let (n, k) = (256usize, 384usize);
+        let q = HostQ::random(&mut rng, spec, n, k);
+        let (w, s, b) = q.buffers(&device);
+        for plan in [
+            Plan::Nax { wk: 4, bn: 32 },
+            Plan::Nax { wk: 8, bn: 16 },
+            Plan::NaxTile { bm: 32 },
+            Plan::NaxTile { bm: 64 },
+        ] {
+            for fusion in [
+                none,
+                AffineFusion {
+                    bias: true,
+                    act: AffineAct::GeluErf,
+                    residual: true,
+                    ..none
+                },
+            ] {
+                let m = 40;
+                let p = FusedProblem::random(&mut rng, spec, m, k, n);
+                let xb = from_f64(spec.dtype, &device, &p.x);
+                let biasb = from_f64(spec.dtype, &device, &p.bias);
+                let resb = from_f64(spec.dtype, &device, &p.residual);
+                let outb = zero_buffer(&device, m * n * dtype_size(spec.dtype));
+                let args = AffineFusionArgs {
+                    norm_weight: None,
+                    norm_eps: p.eps,
+                    bias: fusion.bias.then(|| bo(&biasb)),
+                    residual: fusion.residual.then(|| bo(&resb)),
+                };
+                let per_call = allocations_per_call(&device, 100, 8, |encoder| {
+                    dispatch_matmul(
+                        &device,
+                        &encoder,
+                        &kernels,
+                        spec,
+                        plan,
+                        (m, n, k),
+                        bo(&xb),
+                        (bo(&w), bo(&s), bo(&b)),
+                        None,
+                        Some((&fusion, &args)),
+                        bo(&outb),
+                        None,
+                    )
+                });
+                assert_eq!(per_call, 0.0, "{plan:?} {fusion:?}");
+            }
+        }
+    }
+    eprintln!(
+        "[allocations of the dispatch functions] every call allocated nothing: {}",
+        report.join("; ")
+    );
+}

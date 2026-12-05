@@ -1855,6 +1855,67 @@ fn precompiled_nax_gemm_gives_bit_identical_products() {
     assert!(from_source.source_libraries >= 2);
 }
 
+/// The dense product on the neural accelerators allocates nothing once its pipeline exists (the pipeline is looked
+/// up by name and function constants for every dispatch). The kernels of the other GPUs build their name for
+/// every call and are not part of this. (Not in a debug build, where the Objective-C bindings allocate for every
+/// message they send: `cargo test --release -- --ignored dispatching_`.)
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the Objective-C bindings allocate in debug builds: run with --release"
+)]
+fn dispatching_the_dense_accelerator_product_allocates_nothing() {
+    let device = device();
+    if !nax_supported(&device) || crate::kernels::injected_nax_build_failure().is_some() {
+        eprintln!("[nax gemm allocations] skipped: no neural accelerators in use here");
+        return;
+    }
+    let kernels = Kernels::new();
+    for dtype in [GemmDType::F16, GemmDType::BF16] {
+        // whole tiles and partial ones, a batch, tiles of 32 rows and of 64
+        for (b, m, n, k) in [
+            (1usize, 64usize, 128usize, 64usize),
+            (1, 100, 100, 96),
+            (3, 50, 64, 32),
+            (1, 300, 130, 256),
+        ] {
+            let lhs = new_buffer(&device, &vec![0u16; b * m * k]);
+            let rhs = new_buffer(&device, &vec![0u16; b * n * k]);
+            let output = device.new_buffer(b * m * n * 2, RESOURCE_OPTIONS).unwrap();
+            let commands = commands(&device);
+            let encoder = commands.command_encoder().unwrap();
+            let call = || {
+                call_mlx_gemm(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    (b, m, n, k),
+                    &[m * k, k, 1],
+                    0,
+                    &lhs,
+                    &[n * k, 1, k],
+                    0,
+                    &rhs,
+                    &output,
+                )
+                .unwrap()
+            };
+            for _ in 0..8 {
+                call();
+            }
+            let ((), allocated) = crate::kernel::tests::counting::allocations(|| {
+                for _ in 0..100 {
+                    call();
+                }
+            });
+            drop(encoder);
+            commands.wait_until_completed().unwrap();
+            assert_eq!(allocated, 0, "{dtype:?} b={b} m={m} n={n} k={k}");
+        }
+    }
+}
+
 /// The dense product on a system whose compiler cannot build the kernel of the neural accelerators
 /// (`CANDLE_METAL_NAX_FAIL_BUILD=1` fakes that; the test runs itself in a process of its own with the variable set,
 /// since the process remembers the failure): the product still comes out, from the other kernels, and the failure is

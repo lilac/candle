@@ -8,6 +8,7 @@ use crate::{
     Source, Value,
 };
 use objc2_metal::MTLSize;
+use std::sync::OnceLock;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum GemmDType {
@@ -469,6 +470,24 @@ struct NaxProduct {
     batch_strides: (usize, usize),
 }
 
+/// The definitions that specialize `gemm_nax.metal` for `half` and `bfloat` operands (the text that
+/// `aot_spec::gemm_nax_defines` writes, which the build script compiles the libraries of the
+/// ahead-of-time table from: the key of a precompiled library is this very text).
+const GEMM_NAX_DEFINES_HALF: &str = "#define GEMM_T half\n";
+const GEMM_NAX_DEFINES_BFLOAT: &str = "#define GEMM_T bfloat\n";
+
+/// The function constants of `gemm_nax_nt_*` for results whose rows and columns are whole tiles or not,
+/// built once.
+fn nax_gemm_constants(whole_rows: bool, whole_columns: bool) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 4] = [const { OnceLock::new() }; 4];
+    CONSTANTS[whole_rows as usize | (whole_columns as usize) << 1].get_or_init(|| {
+        ConstantValues::new(vec![
+            (0, Value::Bool(whole_rows)),
+            (1, Value::Bool(whole_columns)),
+        ])
+    })
+}
+
 /// Tile of the product of `gemm_nax.metal`: `bm` x `bn` values of the result per threadgroup of `wm` x `wn`
 /// simdgroups.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -560,24 +579,31 @@ fn call_nax_gemm(
     let (m, n, k) = p.mnk;
     let NaxTile { bm, bn, wm, wn } = tile;
     let defines = match p.dtype {
-        GemmDType::F16 => "#define GEMM_T half\n",
-        GemmDType::BF16 => "#define GEMM_T bfloat\n",
+        GemmDType::F16 => GEMM_NAX_DEFINES_HALF,
+        GemmDType::BF16 => GEMM_NAX_DEFINES_BFLOAT,
         GemmDType::F32 => {
             return Err(MetalKernelError::InvalidInput(
                 "the neural-accelerator product needs f16 or bf16".to_string(),
             ))
         }
     };
-    let name = format!("gemm_nax_nt_{bm}x{bn}_w{wm}x{wn}");
-    let pipeline = kernels.load_pipeline_with_defines(
+    // (the names are literals and the function constants are built once: this lookup is made by every
+    // dispatch and allocates nothing)
+    let name = match (bm, bn, wm, wn) {
+        (32, 64, 1, 2) => "gemm_nax_nt_32x64_w1x2",
+        (64, 32, 2, 1) => "gemm_nax_nt_64x32_w2x1",
+        _ => {
+            return Err(MetalKernelError::InvalidInput(format!(
+                "no neural-accelerator product kernel for tiles of {bm}x{bn} values with {wm}x{wn} simdgroups"
+            )))
+        }
+    };
+    let pipeline = kernels.load_pipeline_with_defines_ref(
         device,
         Source::GemmNax,
         Some(defines),
-        name.clone(),
-        Some(ConstantValues::new(vec![
-            (0, Value::Bool(m % bm == 0)),
-            (1, Value::Bool(n % bn == 0)),
-        ])),
+        name,
+        Some(nax_gemm_constants(m % bm == 0, n % bn == 0)),
     )?;
     let tiles_n = n.div_ceil(bn);
     let tiles_m = m.div_ceil(bm);
@@ -895,4 +921,40 @@ pub fn call_mlx_gemm(
     };
     encoder.dispatch_thread_groups(grid_size, group_size);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The texts that specialize `gemm_nax.metal` here are the keys of the libraries that the build
+    /// script compiles ahead of time, and the function constants of its pipelines are built once.
+    #[test]
+    fn the_definitions_and_constants_of_the_accelerator_product_are_what_the_build_compiles() {
+        assert_eq!(
+            GEMM_NAX_DEFINES_HALF,
+            crate::aot_spec::gemm_nax_defines("half")
+        );
+        assert_eq!(
+            GEMM_NAX_DEFINES_BFLOAT,
+            crate::aot_spec::gemm_nax_defines("bfloat")
+        );
+        for whole_rows in [false, true] {
+            for whole_columns in [false, true] {
+                let got = nax_gemm_constants(whole_rows, whole_columns);
+                assert_eq!(
+                    got.values(),
+                    [
+                        (0, Value::Bool(whole_rows)),
+                        (1, Value::Bool(whole_columns))
+                    ]
+                );
+                let (again, allocated) = crate::kernel::tests::counting::allocations(|| {
+                    nax_gemm_constants(whole_rows, whole_columns)
+                });
+                assert!(std::ptr::eq(got, again));
+                assert_eq!(allocated, 0);
+            }
+        }
+    }
 }

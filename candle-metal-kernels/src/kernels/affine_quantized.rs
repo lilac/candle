@@ -1313,6 +1313,68 @@ fn rows_constants(select: bool) -> &'static ConstantValues {
     CONSTANTS[select as usize].get_or_init(|| ConstantValues::new(vec![(0, Value::Bool(select))]))
 }
 
+/// The function constants of the simdgroup-matrix kernel (the selection of rows and the fused work),
+/// built once per combination: a pipeline is looked up with them at every dispatch, which must not
+/// allocate.
+fn mma_constants(select: bool, fusion: &AffineFusion) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 64] = [const { OnceLock::new() }; 64];
+    let index = select as usize
+        | (fusion.norm as usize) << 1
+        | (fusion.act.constant() as usize) << 2
+        | (fusion.bias as usize) << 4
+        | (fusion.residual as usize) << 5;
+    CONSTANTS[index].get_or_init(|| {
+        ConstantValues::new(vec![
+            (0, Value::Bool(select)),
+            (1, Value::Bool(fusion.norm)),
+            (2, Value::U16(fusion.act.constant())),
+            (3, Value::Bool(fusion.bias)),
+            (4, Value::Bool(fusion.residual)),
+        ])
+    })
+}
+
+/// [`mma_constants`] for the neural-accelerator matrix-vector kernel (the fused work).
+fn nax_constants(fusion: &AffineFusion) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 32] = [const { OnceLock::new() }; 32];
+    let index = fusion.norm as usize
+        | (fusion.act.constant() as usize) << 1
+        | (fusion.bias as usize) << 3
+        | (fusion.residual as usize) << 4;
+    CONSTANTS[index].get_or_init(|| {
+        ConstantValues::new(vec![
+            (1, Value::Bool(fusion.norm)),
+            (2, Value::U16(fusion.act.constant())),
+            (3, Value::Bool(fusion.bias)),
+            (4, Value::Bool(fusion.residual)),
+        ])
+    })
+}
+
+/// [`mma_constants`] for the neural-accelerator tile kernel (the fused work without the norm, and whether the
+/// rows and the columns of the result are whole tiles).
+fn nax_tile_constants(
+    fusion: &AffineFusion,
+    whole_rows: bool,
+    whole_columns: bool,
+) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 64] = [const { OnceLock::new() }; 64];
+    let index = fusion.act.constant() as usize
+        | (fusion.bias as usize) << 2
+        | (fusion.residual as usize) << 3
+        | (whole_rows as usize) << 4
+        | (whole_columns as usize) << 5;
+    CONSTANTS[index].get_or_init(|| {
+        ConstantValues::new(vec![
+            (2, Value::U16(fusion.act.constant())),
+            (3, Value::Bool(fusion.bias)),
+            (4, Value::Bool(fusion.residual)),
+            (5, Value::Bool(whole_rows)),
+            (6, Value::Bool(whole_columns)),
+        ])
+    })
+}
+
 /// A selection of rows of the matrix a product uses: `ids` holds a `u32` row number per output
 /// column, `n_src` is the number of rows of the matrix.
 #[derive(Clone, Copy)]
@@ -1375,18 +1437,12 @@ pub(crate) fn dispatch_matmul(
         None => (&none, None),
     };
     let load_mma = |name: &'static str| {
-        kernels.load_pipeline_with_defines(
+        kernels.load_pipeline_with_defines_ref(
             device,
             Source::AffineQuantized,
             Some(defines),
             name,
-            Some(ConstantValues::new(vec![
-                (0, Value::Bool(rows.is_some())),
-                (1, Value::Bool(fusion_kind.norm)),
-                (2, Value::U16(fusion_kind.act.constant())),
-                (3, Value::Bool(fusion_kind.bias)),
-                (4, Value::Bool(fusion_kind.residual)),
-            ])),
+            Some(mma_constants(rows.is_some(), fusion_kind)),
         )
     };
     let set_rows = |encoder: &ComputeCommandEncoder| {
@@ -1584,17 +1640,12 @@ pub(crate) fn dispatch_matmul(
         }
         Plan::Nax { wk, bn } => {
             let name = kernel_name(plan, spec, (n, k), false)?;
-            let pipeline = kernels.load_pipeline_with_defines(
+            let pipeline = kernels.load_pipeline_with_defines_ref(
                 device,
                 Source::AffineQuantizedNax,
                 Some(defines),
                 name,
-                Some(ConstantValues::new(vec![
-                    (1, Value::Bool(fusion_kind.norm)),
-                    (2, Value::U16(fusion_kind.act.constant())),
-                    (3, Value::Bool(fusion_kind.bias)),
-                    (4, Value::Bool(fusion_kind.residual)),
-                ])),
+                Some(nax_constants(fusion_kind)),
             )?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
@@ -1637,18 +1688,12 @@ pub(crate) fn dispatch_matmul(
         }
         Plan::NaxTile { bm } => {
             let name = kernel_name(plan, spec, (n, k), false)?;
-            let pipeline = kernels.load_pipeline_with_defines(
+            let pipeline = kernels.load_pipeline_with_defines_ref(
                 device,
                 Source::AffineQuantizedNax,
                 Some(defines),
                 name,
-                Some(ConstantValues::new(vec![
-                    (2, Value::U16(fusion_kind.act.constant())),
-                    (3, Value::Bool(fusion_kind.bias)),
-                    (4, Value::Bool(fusion_kind.residual)),
-                    (5, Value::Bool(m % bm == 0)),
-                    (6, Value::Bool(n % 64 == 0)),
-                ])),
+                Some(nax_tile_constants(fusion_kind, m % bm == 0, n % 64 == 0)),
             )?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
@@ -1778,6 +1823,134 @@ pub(crate) fn dispatch_matmul(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The function constants of the kernels that the lookup of a pipeline borrows are built once per
+    /// combination, hold what the by-value construction would, and no two combinations share a slot.
+    #[test]
+    fn the_function_constants_of_the_kernels_are_built_once_and_say_what_they_should() {
+        use crate::kernel::tests::counting::allocations;
+        let acts = [
+            AffineAct::None,
+            AffineAct::GatedSilu,
+            AffineAct::GeluErf,
+            AffineAct::Silu,
+        ];
+        let fusions: Vec<AffineFusion> = acts
+            .into_iter()
+            .flat_map(|act| {
+                [false, true].into_iter().flat_map(move |norm| {
+                    [false, true].into_iter().flat_map(move |bias| {
+                        [false, true].into_iter().map(move |residual| AffineFusion {
+                            norm,
+                            bias,
+                            act,
+                            residual,
+                        })
+                    })
+                })
+            })
+            .collect();
+        /// The constants that were handed out: each combination has a slot of its own.
+        #[derive(Default)]
+        struct Seen(Vec<*const ConstantValues>);
+        impl Seen {
+            fn distinct(&mut self, c: &'static ConstantValues) {
+                let p: *const ConstantValues = c;
+                assert!(!self.0.contains(&p), "two combinations share {c:?}");
+                self.0.push(p);
+            }
+            fn finish(&mut self) -> usize {
+                std::mem::take(&mut self.0).len()
+            }
+        }
+        let mut seen = Seen::default();
+        // The simdgroup-matrix kernel: rows selected or not, and the fused work.
+        for select in [false, true] {
+            for fusion in &fusions {
+                let want = vec![
+                    (0, Value::Bool(select)),
+                    (1, Value::Bool(fusion.norm)),
+                    (2, Value::U16(fusion.act.constant())),
+                    (3, Value::Bool(fusion.bias)),
+                    (4, Value::Bool(fusion.residual)),
+                ];
+                let got = mma_constants(select, fusion);
+                assert_eq!(got.values(), want, "{select} {fusion:?}");
+                seen.distinct(got);
+                let (again, allocated) = allocations(|| mma_constants(select, fusion));
+                assert!(std::ptr::eq(got, again));
+                assert_eq!(allocated, 0);
+            }
+        }
+        assert_eq!(seen.finish(), 64);
+        // The matrix-vector kernel of the accelerators: the fused work.
+        for fusion in &fusions {
+            let want = vec![
+                (1, Value::Bool(fusion.norm)),
+                (2, Value::U16(fusion.act.constant())),
+                (3, Value::Bool(fusion.bias)),
+                (4, Value::Bool(fusion.residual)),
+            ];
+            let got = nax_constants(fusion);
+            assert_eq!(got.values(), want, "{fusion:?}");
+            seen.distinct(got);
+            let (again, allocated) = allocations(|| nax_constants(fusion));
+            assert!(std::ptr::eq(got, again));
+            assert_eq!(allocated, 0);
+        }
+        assert_eq!(seen.finish(), 32);
+        // The tile kernel: no norm, the activation, bias and residual, whole rows and columns of tiles.
+        for fusion in fusions.iter().filter(|f| !f.norm) {
+            for whole_rows in [false, true] {
+                for whole_columns in [false, true] {
+                    let want = vec![
+                        (2, Value::U16(fusion.act.constant())),
+                        (3, Value::Bool(fusion.bias)),
+                        (4, Value::Bool(fusion.residual)),
+                        (5, Value::Bool(whole_rows)),
+                        (6, Value::Bool(whole_columns)),
+                    ];
+                    let got = nax_tile_constants(fusion, whole_rows, whole_columns);
+                    assert_eq!(
+                        got.values(),
+                        want,
+                        "{fusion:?} {whole_rows} {whole_columns}"
+                    );
+                    seen.distinct(got);
+                    let (again, allocated) =
+                        allocations(|| nax_tile_constants(fusion, whole_rows, whole_columns));
+                    assert!(std::ptr::eq(got, again));
+                    assert_eq!(allocated, 0);
+                }
+            }
+        }
+        assert_eq!(seen.finish(), 64);
+    }
+
+    /// The accelerator kernels cover what `aot_spec::nax_serves` says (the formats the build script
+    /// compiles libraries for): the host never chooses them for anything else.
+    #[test]
+    fn the_planner_chooses_the_accelerator_kernels_for_what_the_build_compiles() {
+        for bits in [1usize, 2, 3, 4, 5, 6, 7, 8] {
+            for dtype in [DType::F16, DType::BF16, DType::F32] {
+                let spec = AffineQuantSpec {
+                    bits,
+                    group_size: 64,
+                    dtype,
+                    scale_dtype: dtype,
+                };
+                // 16 rows of a matrix with k a multiple of 128 and n of 32: the matrix-vector kernel
+                // (with TF32 allowed, which is what makes f32 activations eligible)
+                let chosen = nax_choice(spec, (16, 256, 256), true).is_some();
+                let t = msl_type(dtype).expect("a float type");
+                assert_eq!(chosen, crate::aot_spec::nax_serves(bits, t), "{bits} {t}");
+                // without TF32 no f32 product is chosen
+                if dtype == DType::F32 {
+                    assert!(nax_choice(spec, (16, 256, 256), false).is_none(), "{bits}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_override_beats_the_environment() {
