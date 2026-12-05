@@ -297,27 +297,62 @@ same".
 
 ## The Metal validation layers and the neural-accelerator kernels
 
-With `MTL_SHADER_VALIDATION=1` the kernels for the neural accelerators (`*_nax.metal`, the M5 and later) are not
-stable: the matrix-vector kernel of the quantized product gives results that differ from one run to the next, the
-layer itself reports "Invalid device store" and "Invalid device load" in it (`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`;
-in the variant with a norm also "Invalid threadgroup store", at an offset like 4294901764), and regions of the result
-stay zero or are wrong. What was found out:
+**Do the kernels for the neural accelerators (`*_nax.metal`, the M5 and later) read or write outside of their
+buffers? No** (`NAX_BOUNDS.md` has the evidence and the commands to repeat it). What `MTL_SHADER_VALIDATION=1`
+reports about them is the layer's own build of the kernels, and it is not a reason to doubt them. But it means that
+**the accelerator kernels cannot be run under the layer**: with it on, their results differ from run to run.
 
-* it does not happen without the layer (48000 dispatches of 120 products, and every other test), nor with
-  `MTL_DEBUG_LAYER=1` alone, nor with the accelerators switched off (`CANDLE_METAL_DISABLE_NAX=1`) under the layer
-  (three scans of the same 120 products, 30 runs each, with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0`, the setting with
-  the highest rate, nothing reported);
-* the branch `chime/o2-qmm` as it was delivered does the same, so it is not a result of merging;
-* how often depends on the layer's own checks and on the timing: 8 scans of 120 products (30 runs of each) found
-  7 products that differed with the default checks, 67 with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` and 3 with
-  `MTL_SHADER_VALIDATION_STACK_OVERFLOW=0`;
-* the source is the same in the run that goes wrong and in the ones that do not, so the suspect is the code that
-  the layer adds around the matrix multiply of the accelerator, not the kernel; the cause is not known.
+What the layer does:
 
-Run the validation layers with `CANDLE_METAL_DISABLE_NAX=1` (the suites of this repository that are run under them
-do), and do not take a run of the accelerator kernels under `MTL_SHADER_VALIDATION=1` as evidence for or against them.
-The ignored test `nax_vector_kernel_under_shader_validation` reproduces it:
-`MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 cargo test --lib -- --ignored
-nax_vector_kernel_under_shader_validation` (it fails in every run on an M5, and passes without the layer).
-(`MTL_DEBUG_LAYER=1` also aborts on the kernels with more than 16 KB of threadgroup memory, because it counts it twice:
-`affine_qmv_mma_wk8_tm5`, `tm6` and the f32 tile kernel of the accelerators; an artifact of the tool.)
+* the matrix-vector kernel of the quantized product (`affine_qmv_nax`, from 80 rows or so, with fusions or without) gives results that
+  differ from run to run, and the layer itself reports "Invalid device store" (the result) and "Invalid device
+  load" (the residual of the gated activation) at offsets of 37 MB to 5.3 GB in buffers of 0.3 to 2.6 MB
+  (`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`; in the variant with a norm also "Invalid threadgroup store");
+  regions of the result stay zero or are wrong. In every report that was examined bits 16 to 31 of the 48-bit address are
+  wrong and the rest is right;
+* **the tile kernel** (`affine_qmm_t_nax`) **and the dense product `gemm_nax`** are affected as well, much more
+  rarely (the tile kernel: about 0.1 % of the values of a product, 8 bit, 513 or more rows; the dense product: one
+  product of 40 in one of 6 scans): the statement that only the matrix-vector kernel is affected was wrong. In the
+  random dependency chains (`candle-nn/tests/attention_dependency_chains.rs`) under the layer with the accelerators on
+  (20 iterations of the 10 tests, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_POISON=nan`: 15 pass, 5
+  fail) the test of programs made of nothing but dense products and attention failed with "two serialized runs
+  differ" (a program of four dense products, whose only matrix kernel is `gemm_nax`; run alone, with and without the
+  layer, it passed 40 of 40 times, like every program of the chains with the accelerators off). The kernels of every
+  GPU that use more than 16 KB of threadgroup memory (`affine_qmv_mma_wk8_tm5` / `tm6`, which have no accelerators
+  in them) are misreported the same way (29 reports and 17 of 580 products that differed with the default checks), so
+  the layer is not a trustworthy arbiter for them either; MLX's own accelerator kernels (99 shapes) were not
+  affected;
+* it does not happen without the layer (48000 dispatches of 120 products, and every other test, and 27324 products
+  with a check at every access), nor with `MTL_DEBUG_LAYER=1` alone; with the accelerators switched off
+  (`CANDLE_METAL_DISABLE_NAX=1`) the same 120 products (three scans, 30 runs each, with
+  `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0`, the setting with the highest rate) were stable and reported nothing, and
+  so were the random dependency chains (47 of 50 seeds in each of four settings, the 3 others abort on the debug
+  layer's own limit of threadgroup memory), apart from the large-threadgroup-memory kernels named above;
+  `chime/o2-qmm` as it was delivered does the same, so it is not a result of merging;
+* how often depends on the layer's own checks, the number of threadgroups and the timing: 7 of 120 products
+  differed with the default checks and 67 with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` in 8 scans of 30 runs each (3
+  with `..._STACK_OVERFLOW=0`); it needs the instrumentation of both global and threadgroup memory and the matrix
+  multiplies of the accelerators, and it goes away when the kernel is changed in ways that do not change its
+  addresses (the pointers of the weights advanced instead of kept in arrays, one kind of load removed, the multiplies
+  replaced by `fma`s).
+
+What was settled without the layer (`candle-metal-kernels/NAX_BOUNDS.md`, the module `nax_bounds` of the tests):
+a check of every device and threadgroup access of the kernels as they run (32 sites; each one reports when it is
+displaced outside of its buffer, and no other does), 27324 products of every format, shape, fusion and buffer offset
+of the vector, tile and dense kernels: no access outside of a buffer; a 96 MB arena in which the products of the
+configurations that fail under the layer change no byte outside of their result; and the layer on a build of the same
+kernels without the accelerators' multiplies, where it reports no access of device memory outside of a buffer and
+reports every displaced one. On these systems the GPU does not fault for an access outside of every buffer (the load
+gives zero, the store is dropped, the command buffer completes), so guard pages cannot serve as ground truth here. What this
+does not show: that the GPU code that the system compiles from the source has no load that the source does not have;
+a hoisted load would read zero or a neighbour here, and the layer finds none. The cause of the layer's wrong addresses
+is not known beyond what is above; a report for Apple is prepared in `NAX_BOUNDS.md` and was not sent.
+
+The consequences: **run the validation layers with `CANDLE_METAL_DISABLE_NAX=1`** (the suites of this repository that
+are run under them do), and do not take a run of the accelerator kernels under `MTL_SHADER_VALIDATION=1` as evidence
+for or against them. The ignored test `nax_vector_kernel_under_shader_validation` shows the layer's behaviour and prints
+how many of 20 runs of one product differ from the first (`MTL_SHADER_VALIDATION=1
+MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 cargo test --lib -- --ignored --nocapture
+nax_vector_kernel_under_shader_validation`; without the layer none does). (`MTL_DEBUG_LAYER=1` also aborts on the kernels
+with more than 16 KB of static threadgroup memory, because it counts it twice: `affine_qmv_mma_wk8_tm5`, `tm6` and the
+f32 tile kernel of the accelerators; an artifact of the tool.)

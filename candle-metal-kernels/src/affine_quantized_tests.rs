@@ -2714,8 +2714,8 @@ fn dispatching_the_products_allocates_nothing() {
 /// through threadgroup memory and the shuffles of the simdgroups, which a missing barrier or a read of what no
 /// thread wrote would make depend on the timing. Found by the random chains of the feed-forward block (4 bits,
 /// 768 rows of 1536 values), here with 17 to 128 rows, with and without the gated activation, 20 runs each. (Not run
-/// under `MTL_SHADER_VALIDATION=1`: the kernels of the accelerators are not stable under it for a reason of their
-/// own, see `nax_vector_kernel_under_shader_validation`.)
+/// under `MTL_SHADER_VALIDATION=1`: the validation layer gives wrong results for the kernels of the accelerators
+/// whatever they do, see `NAX_BOUNDS.md`.)
 #[test]
 fn nax_norm_prologue_gives_the_same_bits_run_after_run() {
     let device = device();
@@ -2789,120 +2789,4 @@ fn nax_norm_prologue_gives_the_same_bits_run_after_run() {
         }
     }
     eprintln!("[affine nax norm] {cells} products, 20 runs each, every run the same bits");
-}
-
-/// KNOWN ISSUE, not run by default: under `MTL_SHADER_VALIDATION=1` the matrix-vector kernel of the accelerators
-/// (`affine_qmv_nax`) gives different results from one run to the next, for every format, with and without the work
-/// around the product: regions of the result (8 rows of 32 or 64 columns, as many as a few tiles) are zero in some runs.
-/// What is known:
-///
-/// * the validation layer reports it itself (`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`): "Invalid device store" at
-///   the store of the result and "Invalid device load" at the read of the residual, at offsets that are far
-///   outside of the buffer ("Invalid threadgroup store" at an offset like 4294901764 in the reduction of the variant
-///   with a norm), so that threads of the instrumented kernel compute a wrong address (the products are as wrong
-///   with `MTL_SHADER_VALIDATION_FAIL_MODE=allow`, the other mode of the layer);
-/// * without the validation layer nothing differs (every format, shape and fusion of this test and many more, 48000
-///   dispatches in all, and this test passes), and with the accelerators switched off (`CANDLE_METAL_DISABLE_NAX=1`)
-///   nothing differs and nothing is reported under the validation layer either, nor with `MTL_DEBUG_LAYER=1` alone;
-/// * the kernel of the branch `chime/o2-qmm` as it was delivered (its tip `e2d94abd`) does the same, and the tile kernel
-///   does it now and then (one product of 144 in the scans), so it is not something that the merges introduced;
-/// * how often depends on what else the layer checks, and on the timing: with the default checks a scan of 120
-///   products (4 and 8 bits, 40 to 200 rows, 30 runs each) found 7 products that differed in 8 scans, with
-///   `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` 67, with `MTL_SHADER_VALIDATION_STACK_OVERFLOW=0` 3; this test fails
-///   in every run with `RESOURCE_USAGE=0` (12 of 12) and passed in the 12 runs with the default checks. One command
-///   buffer per dispatch makes no difference, so it is not a dependency between dispatches;
-/// * what the cause is is not known: the source is the same in the run that goes wrong and in the ones that do not,
-///   so it looks like a problem of the code that the layer adds to this kernel (the registers around the matrix
-///   multiply of the accelerator), not of the kernel.
-///
-/// The consequence for the tests: the suites that run under the validation layers (`MTL_DEBUG_LAYER=1`,
-/// `MTL_SHADER_VALIDATION=1`) set `CANDLE_METAL_DISABLE_NAX=1`, and a run of the accelerator kernels under
-/// `MTL_SHADER_VALIDATION=1` is not evidence of anything. To reproduce: `MTL_SHADER_VALIDATION=1
-/// MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 cargo test --lib -- --ignored
-/// nax_vector_kernel_under_shader_validation`.
-#[test]
-#[ignore = "known issue: the kernels of the accelerators are not stable under MTL_SHADER_VALIDATION=1"]
-fn nax_vector_kernel_under_shader_validation() {
-    let device = device();
-    if !nax_in_use(&device) {
-        eprintln!("[affine nax validation] skipped: no neural accelerators in use here");
-        return;
-    }
-    let kernels = Kernels::new();
-    let mut rng = Rng(0x40A4);
-    let none = AffineFusion::default();
-    let mut unstable = Vec::new();
-    let mut cells = 0;
-    for bits in [4usize, 8] {
-        let spec = AffineQuantSpec {
-            bits,
-            group_size: 64,
-            dtype: DType::F16,
-            scale_dtype: DType::F16,
-        };
-        let (n, k) = (1536usize, 384usize);
-        let q = HostQ::random(&mut rng, spec, n, k);
-        let (w, s, b) = q.buffers(&device);
-        for m in [64usize, 94, 128] {
-            for fusion in [
-                none,
-                AffineFusion {
-                    residual: true,
-                    ..none
-                },
-            ] {
-                let n_out = fusion.out_columns(n);
-                let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
-                let xb = from_f64(spec.dtype, &device, &p.x);
-                let resb = from_f64(spec.dtype, &device, &p.residual);
-                let args = AffineFusionArgs {
-                    norm_weight: None,
-                    norm_eps: p.eps,
-                    bias: None,
-                    residual: fusion.residual.then(|| bo(&resb)),
-                };
-                assert!(
-                    affine_fused_matmul_kernel_name(&device, spec, (m, n, k), &fusion)
-                        .contains("_nax")
-                );
-                let mut first: Option<Vec<u8>> = None;
-                let mut differing = 0;
-                for _ in 0..30 {
-                    let bytes = m * n_out * dtype_size(spec.dtype);
-                    let outb = zero_buffer(&device, bytes);
-                    run(&device, |encoder| {
-                        call_affine_matmul_t_fused(
-                            &device,
-                            encoder,
-                            &kernels,
-                            spec,
-                            (m, n, k),
-                            bo(&xb),
-                            (bo(&w), bo(&s), bo(&b)),
-                            bo(&outb),
-                            &fusion,
-                            &args,
-                        )
-                    });
-                    let got = read::<u8>(&outb, bytes);
-                    match &first {
-                        None => first = Some(got),
-                        Some(first) if *first != got => differing += 1,
-                        Some(_) => {}
-                    }
-                }
-                cells += 1;
-                if differing > 0 {
-                    unstable.push(format!(
-                        "{bits} bits m={m} {fusion:?}: {differing} of 30 runs differ from the first"
-                    ));
-                }
-            }
-        }
-    }
-    eprintln!("[affine nax validation] {cells} products, 30 runs each");
-    assert!(
-        unstable.is_empty(),
-        "differs from run to run: {unstable:#?}"
-    );
 }
