@@ -2796,8 +2796,9 @@ fn nax_norm_prologue_gives_the_same_bits_run_after_run() {
 ///
 /// * the validation layer reports it itself (`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`): "Invalid device store" at
 ///   the store of the result and "Invalid device load" at the read of the residual, at offsets that are far
-///   outside of the buffer, so that threads of the instrumented kernel compute a wrong address (the products are
-///   as wrong with `MTL_SHADER_VALIDATION_FAIL_MODE=allow`, the other mode of the layer);
+///   outside of the buffer ("Invalid threadgroup store" at an offset like 4294901764 in the reduction of the variant
+///   with a norm), so that threads of the instrumented kernel compute a wrong address (the products are as wrong
+///   with `MTL_SHADER_VALIDATION_FAIL_MODE=allow`, the other mode of the layer);
 /// * without the validation layer nothing differs (every format, shape and fusion of this test and many more, 48000
 ///   dispatches in all, and this test passes), and with the accelerators switched off (`CANDLE_METAL_DISABLE_NAX=1`)
 ///   nothing differs and nothing is reported under the validation layer either, nor with `MTL_DEBUG_LAYER=1` alone;

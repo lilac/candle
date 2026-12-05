@@ -281,12 +281,14 @@ same".
 
 With `MTL_SHADER_VALIDATION=1` the kernels for the neural accelerators (`*_nax.metal`, the M5 and later) are not
 stable: the matrix-vector kernel of the quantized product gives results that differ from one run to the next, the
-layer itself reports "Invalid device store" and "Invalid device load" in it (`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`),
-and regions of the result stay zero. What was found out:
+layer itself reports "Invalid device store" and "Invalid device load" in it (`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`;
+in the variant with a norm also "Invalid threadgroup store", at an offset like 4294901764), and regions of the result
+stay zero or are wrong. What was found out:
 
 * it does not happen without the layer (48000 dispatches of 120 products, and every other test), nor with
   `MTL_DEBUG_LAYER=1` alone, nor with the accelerators switched off (`CANDLE_METAL_DISABLE_NAX=1`) under the layer
-  (three scans of the same 120 products, 30 runs each, with the layer's most aggressive setting, nothing reported);
+  (three scans of the same 120 products, 30 runs each, with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0`, the setting with
+  the highest rate, nothing reported);
 * the branch `chime/o2-qmm` as it was delivered does the same, so it is not a result of merging;
 * how often depends on the layer's own checks and on the timing: 8 scans of 120 products (30 runs of each) found
   7 products that differed with the default checks, 67 with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` and 3 with
