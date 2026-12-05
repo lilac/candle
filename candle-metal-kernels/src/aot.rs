@@ -259,7 +259,14 @@ mod tests {
             Some("#define GEMM_T half\n"),
         );
         let stats = kernels.stats();
-        assert_eq!(stats.aot_libraries, 0, "{stats:?}");
+        let gate = nax_supported(&device);
+        assert_eq!(
+            stats.aot_libraries,
+            0,
+            "{stats:?}, nax_supported now: {gate}, needs_metal4: {}, in the table: {}",
+            crate::aot_spec::needs_metal4(Source::GemmNax.file_stem()),
+            is_precompiled(Source::GemmNax, Some("#define GEMM_T half\n"))
+        );
         assert_eq!(stats.aot_rejected, 0, "{stats:?}");
         // the other table is used as before
         kernels
