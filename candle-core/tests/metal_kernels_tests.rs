@@ -126,12 +126,12 @@ fn varied_computation(device: &Device, thread: usize, round: usize) -> Result<f3
     let a = Tensor::arange(0f32, (n * n) as f32, device)?.reshape((n, n))?;
     let b = a.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
     let mut c = a.matmul(&b)?;
-    c = if (thread + round) % 2 == 0 {
+    c = if (thread + round).is_multiple_of(2) {
         c.exp()?
     } else {
         c.tanh()?
     };
-    if (thread + round) % 3 == 0 {
+    if (thread + round).is_multiple_of(3) {
         c = (c.sqrt()? + 1.0)?;
     }
     c.sum_all()?.to_scalar::<f32>()
