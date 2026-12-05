@@ -84,6 +84,7 @@ const QUIET_BEFORE_WRITE: Duration = Duration::from_millis(300);
 const LONGEST_WAIT_BEFORE_WRITE: Duration = Duration::from_secs(3);
 /// The temporary files that a write leaves behind when the process dies are deleted after this.
 const STALE_TEMPORARY_FILE: Duration = Duration::from_secs(600);
+
 /// The caches that exist: the writer thread looks at them, and the exit hook writes what they have
 /// not written yet (a short-lived program ends before the writer's pause is over).
 static LIVE: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
@@ -146,8 +147,8 @@ struct Archive(Retained<ProtocolObject<dyn MTLBinaryArchive>>);
 // SAFETY: Metal does not say that a binary archive can be used from several threads at a time, so
 // none is, except to look pipelines up (`PipelineCache::pipeline`, which only reads, holds the
 // `RwLock` of its cache in shared mode): everything that creates, changes or serializes an
-// archive is done with the gate of the process, and an archive that exists is also behind the
-// `RwLock` of its cache (exclusive to change it, shared to serialize it).
+// archive is done with the gate of the process and, for an archive that exists, with the `RwLock`
+// of its cache held exclusively.
 unsafe impl Send for Archive {}
 unsafe impl Sync for Archive {}
 
