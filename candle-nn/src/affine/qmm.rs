@@ -344,15 +344,20 @@ const NS_PER_BYTE: f64 = 0.1;
 /// The least time of work worth a thread: the start and the end of a job on the pool cost a few
 /// microseconds.
 const MIN_THREAD_NS: f64 = 6_000.0;
-/// Single thread work, in nanoseconds, from which a product runs on every core (the global rayon
-/// pool) instead of the barrier pool, when there are more cores than the pool has threads (the
-/// performance cores of a CPU that has other cores too). The pool is for the products of a model
-/// step, a few hundred microseconds: its threads spin and answer within microseconds, but there
-/// are only a few of them. A product of milliseconds (a prefill, a long text, an audio encoder) is
-/// worth waking all the cores for: a fork/join of rayon costs a few tens of microseconds, and its
-/// work stealing hands what a slower core or a core taken by the system leaves undone to the
-/// others. `CANDLE_AFFINE_WIDE_NS` changes the limit (`0`: every product that is big enough for
-/// the pool, a huge number: none).
+/// Time of a product for one core, in nanoseconds (as the kernel that runs it takes it), from
+/// which it runs on every core (the global rayon pool) instead of the barrier pool, when there are
+/// more cores than the pool has threads (the performance cores of a CPU that has other cores
+/// too). The pool is for the products of a model step, a few hundred microseconds: its threads
+/// spin and answer within microseconds, but there are only a few of them. A product of
+/// milliseconds (a prefill, a long text, an audio encoder) is worth waking all the cores for: a
+/// fork/join of rayon with sleeping workers costs a few hundred microseconds (the workers wake
+/// one after the other), the work of the product spread over three times as many threads (of
+/// which two thirds are the slower cores) saves the more the longer it is, and the work stealing
+/// of rayon hands what a slower core or a core taken by the system leaves undone to the others.
+/// Measured on an Apple M5 Max (6 + 12 cores): the 3 ms are about where a product of the f32
+/// kernel starts to be faster on every core than on the pool in a model that runs many other
+/// operations in between, a product of 2 ms is not. `CANDLE_AFFINE_WIDE_NS` changes the limit
+/// (`0`: every product that is big enough for the pool, a huge number: none).
 const WIDE_NS: f64 = 3_000_000.0;
 
 fn wide_ns() -> f64 {
@@ -381,15 +386,25 @@ pub(crate) enum Plan {
 /// that the slower ones are late with must be small.
 const WIDE_RANGES_PER_THREAD: usize = 8;
 
-/// The plan for a product of `r` columns by `m` rows with `k` inputs of `bits` bits: every thread
-/// of the pool must get at least [`MIN_THREAD_NS`] of work, and a product of [`WIDE_NS`] goes to
-/// rayon if that has more threads than the pool.
-pub(crate) fn plan(r: usize, m: usize, k: usize, bits: usize) -> Plan {
+/// The half precision kernel (widening FMLAL) takes about 0.6 times what the f32 kernel does per
+/// multiply-accumulate (43 against 25 to 30 GMAC/s on one core).
+const FAST16_FACTOR: f64 = 0.6;
+
+/// The plan for a product of `r` columns by `m` rows with `k` inputs of `bits` bits (`fast16`: on
+/// the half precision kernel): every thread of the pool must get at least [`MIN_THREAD_NS`] of
+/// work, and a product of [`WIDE_NS`] goes to rayon if that has more threads than the pool.
+pub(crate) fn plan(r: usize, m: usize, k: usize, bits: usize, fast16: bool) -> Plan {
     let t = threads();
     let macs = (r * m * k) as f64;
     let bytes = (r * k * bits / 8) as f64;
     let one_thread_ns = (macs * NS_PER_MAC).max(bytes * NS_PER_BYTE);
-    if one_thread_ns >= wide_ns() && one_thread_ns >= MIN_THREAD_NS * t as f64 {
+    // the time of the product on one core of the kernel that runs it
+    let real_ns = if fast16 {
+        (macs * NS_PER_MAC * FAST16_FACTOR).max(bytes * NS_PER_BYTE)
+    } else {
+        one_thread_ns
+    };
+    if real_ns >= wide_ns() && one_thread_ns >= MIN_THREAD_NS * t as f64 {
         let w = wide_threads();
         if w > t {
             return Plan::Wide(r.div_ceil(w * WIDE_RANGES_PER_THREAD).clamp(4, 256).min(r));
@@ -422,7 +437,14 @@ pub(crate) fn qmm_with<O: FloatElem>(kernel: Kernel, p: &Problem, out: &mut [O])
 pub(crate) unsafe fn qmm_raw<O: FloatElem>(kernel: Kernel, p: &Problem, out: *mut O) -> Result<()> {
     let r = p.rows.map_or(p.q.n, |rows| rows.len());
     // SAFETY: as the contract of this function.
-    unsafe { qmm_planned(kernel, p, out, plan(r, p.m, p.q.k, p.q.bits)) }
+    unsafe {
+        qmm_planned(
+            kernel,
+            p,
+            out,
+            plan(r, p.m, p.q.k, p.q.bits, p.x16.is_some()),
+        )
+    }
 }
 
 /// [`qmm_raw`] with the plan given: every plan computes the same bits.
@@ -681,9 +703,9 @@ mod tests {
     /// has more threads than the pool, and the ones in between to the pool.
     #[test]
     fn the_plan_follows_the_size_of_the_product() {
-        assert_eq!(plan(1, 1, 64, 4), Plan::Inline);
-        assert_eq!(plan(0, 1, 64, 4), Plan::Inline);
-        let big = plan(4096, 256, 1024, 4);
+        assert_eq!(plan(1, 1, 64, 4, false), Plan::Inline);
+        assert_eq!(plan(0, 1, 64, 4, false), Plan::Inline);
+        let big = plan(4096, 256, 1024, 4, false);
         if wide_threads() > threads() && wide_ns() <= 1e9 {
             assert!(matches!(big, Plan::Wide(chunk) if (1..=4096).contains(&chunk)));
         } else if threads() > 1 {
@@ -691,7 +713,17 @@ mod tests {
         }
         // the work of a product of one row of a layer of a model step stays on the pool
         if threads() > 1 && wide_ns() >= WIDE_NS {
-            assert_eq!(plan(6144, 1, 1024, 4), Plan::Pool);
+            assert_eq!(plan(6144, 1, 1024, 4, false), Plan::Pool);
+        }
+        // the same product takes 0.6 times as long on the half precision kernel: 12 rows of the
+        // fused gate and up projection of a layer of 1024 inputs are about 3 ms for the f32 kernel
+        // and 1.8 ms for the half precision one
+        if threads() > 1 && wide_ns() == WIDE_NS {
+            assert_eq!(plan(6144, 12, 1024, 4, true), Plan::Pool);
+            if wide_threads() > threads() {
+                assert!(matches!(plan(6144, 12, 1024, 4, false), Plan::Wide(_)));
+                assert!(matches!(plan(6144, 24, 1024, 4, true), Plan::Wide(_)));
+            }
         }
     }
 
