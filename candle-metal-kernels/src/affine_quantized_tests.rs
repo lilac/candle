@@ -2552,3 +2552,95 @@ fn nax_norm_prologue_gives_the_same_bits_run_after_run() {
     }
     eprintln!("[affine nax norm] {cells} products, 20 runs each, every run the same bits");
 }
+
+/// KNOWN ISSUE, not run by default: under `MTL_SHADER_VALIDATION=1` the matrix-vector kernel of the accelerators with
+/// the norm prologue gives different results from one run to the next for the formats whose packed weights are read
+/// with scalar loads (2, 3, 5 and 6 bits: `words % 4 != 0`), with and without the gated activation, in about one
+/// product of four of the 15 runs of this test (up to the sign of a quarter of a tile of the result). The formats
+/// with vector loads (4 and 8 bits, the ones of the shipped models) were the same before the norm weight was read as two
+/// loads of 8 bytes (`nax_load8_by_4`) and are stable with it (see `nax_norm_prologue_gives_the_same_bits_run_after_run`).
+/// Without the validation layer nothing differs in any format (60 runs of every product of this test, `f16`, every
+/// group size), nor with `MTL_DEBUG_LAYER=1` alone, nor for the kernel of the other GPUs; with one command buffer per
+/// dispatch it still differs, so it is not a dependency between dispatches. What is known: leaving out the
+/// multiplication by the norm weight removes it (the sums of squares, their addition through threadgroup memory
+/// and the shuffles do not matter); reading the weight as scalars where it is used makes it rare (1 product in
+/// 2 scans of 30 products); so it looks like a problem of the instrumented code of this kernel (registers) rather
+/// than of its arithmetic. To reproduce: `MTL_SHADER_VALIDATION=1 cargo test --lib -- --ignored
+/// nax_norm_prologue_other_formats`.
+#[test]
+#[ignore = "known issue: not stable under MTL_SHADER_VALIDATION=1 for 2, 3, 5 and 6 bits"]
+fn nax_norm_prologue_other_formats_under_shader_validation() {
+    let device = device();
+    if !nax_in_use(&device) {
+        eprintln!("[affine nax norm formats] skipped: no neural accelerators in use here");
+        return;
+    }
+    let kernels = Kernels::new();
+    let mut rng = Rng(0x40A4);
+    let none = AffineFusion::default();
+    let mut unstable = Vec::new();
+    for bits in [2usize, 3, 5, 6] {
+        for group_size in [32usize, 64, 128] {
+            let spec = AffineQuantSpec {
+                bits,
+                group_size,
+                dtype: DType::F16,
+                scale_dtype: DType::F16,
+            };
+            let (n, k) = (768usize, 1536usize);
+            let q = HostQ::random(&mut rng, spec, n, k);
+            let (w, s, b) = q.buffers(&device);
+            for m in [64usize, 94, 128] {
+                for fusion in [
+                    AffineFusion { norm: true, ..none },
+                    AffineFusion {
+                        norm: true,
+                        act: AffineAct::GatedSilu,
+                        ..none
+                    },
+                ] {
+                    let n_out = fusion.out_columns(n);
+                    let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+                    let xb = from_f64(spec.dtype, &device, &p.x);
+                    let nwb = from_f64(spec.dtype, &device, &p.norm_weight);
+                    let args = AffineFusionArgs {
+                        norm_weight: Some(bo(&nwb)),
+                        norm_eps: p.eps,
+                        bias: None,
+                        residual: None,
+                    };
+                    let mut first: Option<Vec<u8>> = None;
+                    for _ in 0..15 {
+                        let bytes = m * n_out * dtype_size(spec.dtype);
+                        let outb = zero_buffer(&device, bytes);
+                        run(&device, |encoder| {
+                            call_affine_matmul_t_fused(
+                                &device,
+                                encoder,
+                                &kernels,
+                                spec,
+                                (m, n, k),
+                                bo(&xb),
+                                (bo(&w), bo(&s), bo(&b)),
+                                bo(&outb),
+                                &fusion,
+                                &args,
+                            )
+                        });
+                        let got = read::<u8>(&outb, bytes);
+                        match &first {
+                            None => first = Some(got),
+                            Some(first) if *first != got => {
+                                unstable
+                                    .push(format!("{bits} bits g{group_size} m={m} {fusion:?}"));
+                                break;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(unstable.is_empty(), "differs from run to run: {unstable:?}");
+}
