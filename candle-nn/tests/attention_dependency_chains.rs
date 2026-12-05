@@ -152,6 +152,11 @@ enum Projection {
     FusedResidual,
     /// The quantized product with a bias and the residual `x` added in the kernel, then the norm.
     FusedBiasResidual,
+    /// The quantized product with the output of a dense product as its residual, the dense product
+    /// encoded right before it from the same activations: the residual is written by the dispatch
+    /// before the fused one (which reads the activations of an older dispatch), so that only the
+    /// binding of the residual can order the two.
+    ProductResidual,
     /// A feed-forward block: the quantized product, `+ x`, then the gate and up projections as one
     /// product with the norm of its input and the gated activation fused, the down projection with
     /// the residual fused, then the norm.
@@ -329,6 +334,7 @@ impl Program {
             Projection::DenseLinear,
             Projection::Quantized,
             Projection::FusedResidual,
+            Projection::ProductResidual,
             Projection::FusedBiasResidual,
             Projection::FusedBlock,
         ];
@@ -348,6 +354,7 @@ impl Program {
                 Projection::DenseLinear,
                 Projection::Quantized,
                 Projection::FusedResidual,
+                Projection::ProductResidual,
                 Projection::FusedBiasResidual,
                 Projection::FusedBlock,
             ]
@@ -586,6 +593,12 @@ fn run(p: &Program, qw: &Weights, device: &Device, serialize: bool) -> Result<Ou
                 (&next + &x)?
             }
             Projection::FusedResidual => wq().matmul_t_fused(&flat, &Fusion::new().residual(&x))?,
+            Projection::ProductResidual => {
+                let w = qw.dense.as_ref().expect("the dense weights");
+                let res = flat.matmul(&w.t()?)?;
+                sync(&res)?;
+                wq().matmul_t_fused(&flat, &Fusion::new().residual(&res))?
+            }
             Projection::FusedBiasResidual => {
                 let bias = qw.bias.as_ref().expect("a bias");
                 wq().matmul_t_fused(&flat, &Fusion::new().bias(bias).residual(&x))?
@@ -801,7 +814,10 @@ fn fused_products_read_what_the_dispatches_before_them_wrote() -> Result<()> {
         p.steps.iter().all(|s| {
             matches!(
                 s.projection,
-                Projection::FusedResidual | Projection::FusedBiasResidual | Projection::FusedBlock
+                Projection::FusedResidual
+                    | Projection::ProductResidual
+                    | Projection::FusedBiasResidual
+                    | Projection::FusedBlock
             )
         })
     })

@@ -2465,3 +2465,83 @@ fn dispatching_the_products_allocates_nothing() {
         report.join("; ")
     );
 }
+
+/// The accelerator kernel with the norm prologue gives the same bits run after run. (With a load of 16 bytes
+/// of the norm weight it did not under `MTL_SHADER_VALIDATION=1`: a quarter of a tile of the result differed now and
+/// then, by as much as the sign; without the validation layer nothing differs, so this passes in any mode and
+/// shows the problem in the validation run of the suite.) The product that the random chains of the feed-forward
+/// block found it with (4 bits, 768 rows of 1536 values) with 17 to 128 rows, with and without the gated activation.
+#[test]
+fn nax_norm_prologue_gives_the_same_bits_run_after_run() {
+    let device = device();
+    if !nax_supported(&device) || injected_nax_build_failure().is_some() {
+        eprintln!("[affine nax norm] skipped: no neural accelerators in use here");
+        return;
+    }
+    let kernels = Kernels::new();
+    let mut rng = Rng(0x40A3);
+    let spec = AffineQuantSpec {
+        bits: 4,
+        group_size: 64,
+        dtype: DType::F16,
+        scale_dtype: DType::F16,
+    };
+    let (n, k) = (768usize, 1536usize);
+    let q = HostQ::random(&mut rng, spec, n, k);
+    let (w, s, b) = q.buffers(&device);
+    let none = AffineFusion::default();
+    let mut cells = 0;
+    for m in [17usize, 33, 64, 68, 100, 128] {
+        for fusion in [
+            AffineFusion { norm: true, ..none },
+            AffineFusion {
+                norm: true,
+                act: AffineAct::GatedSilu,
+                ..none
+            },
+        ] {
+            let n_out = fusion.out_columns(n);
+            let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+            let xb = from_f64(spec.dtype, &device, &p.x);
+            let nwb = from_f64(spec.dtype, &device, &p.norm_weight);
+            let args = AffineFusionArgs {
+                norm_weight: Some(bo(&nwb)),
+                norm_eps: p.eps,
+                bias: None,
+                residual: None,
+            };
+            assert!(
+                affine_fused_matmul_kernel_name(&device, spec, (m, n, k), &fusion).contains("_nax")
+            );
+            let mut first: Option<Vec<u8>> = None;
+            for rep in 0..20 {
+                let bytes = m * n_out * dtype_size(spec.dtype);
+                let outb = zero_buffer(&device, bytes);
+                run(&device, |encoder| {
+                    call_affine_matmul_t_fused(
+                        &device,
+                        encoder,
+                        &kernels,
+                        spec,
+                        (m, n, k),
+                        bo(&xb),
+                        (bo(&w), bo(&s), bo(&b)),
+                        bo(&outb),
+                        &fusion,
+                        &args,
+                    )
+                });
+                let got = read::<u8>(&outb, bytes);
+                match &first {
+                    None => first = Some(got),
+                    Some(first) => assert!(
+                        *first == got,
+                        "{fusion:?} m={m}: run {rep} differs from the first one"
+                    ),
+                }
+            }
+            cells += 1;
+        }
+    }
+    eprintln!("[affine nax norm] {cells} products, 20 runs each, every run the same bits");
+}

@@ -85,6 +85,25 @@ AFFINE_UNROLL
   }
 }
 
+// 8 values of T from device memory as two loads of 8 bytes. The norm weight is read this way: with one load of 16
+// bytes the kernel with the norm prologue gave results that differed from one run to the next under
+// `MTL_SHADER_VALIDATION=1` (a quarter of a tile of the result now and then, as wrong as a sign; no run without the
+// validation did, no other fusion did, and the non-accelerator kernel did not), found by random dependency chains
+// of products; with two loads of 8 bytes it does not (test `nax_norm_prologue_gives_the_same_bits_run_after_run`),
+// and the fused products are as fast (an A/B of the benchmark of the fused products at 4 to 64 rows, within
+// the noise).
+METAL_FUNC vec<T, 8> nax_load8_by_4(const device T* p) {
+  const vec<T, 4> a = *(const device vec<T, 4>*)p;
+  const vec<T, 4> b = *(const device vec<T, 4>*)(p + 4);
+  vec<T, 8> v;
+AFFINE_UNROLL
+  for (short i = 0; i < 4; i++) {
+    v[i] = a[i];
+    v[4 + i] = b[i];
+  }
+  return v;
+}
+
 // The same to threadgroup memory (rows of the decoded tile are 16 bytes aligned, not 32).
 METAL_FUNC void nax_store8(threadgroup T* p, vec<T, 8> v) {
   if constexpr (sizeof(T) == 4) {
@@ -289,7 +308,7 @@ AFFINE_UNROLL
     if (fuse_norm) {
 AFFINE_UNROLL
       for (short i = 0; i < 4; i++) {
-        nws[i] = nax_load8(norm_w + k + k_lane + 8 * i);
+        nws[i] = nax_load8_by_4(norm_w + k + k_lane + 8 * i);
       }
     }
     const int g = (k + k_lane) / GROUP_SIZE;
