@@ -27,6 +27,10 @@
 //! * `CANDLE_METAL_AOT_STD`: the Metal language version (default `metal3.1`, the oldest that has
 //!   `bfloat`; it makes the libraries load on macOS 14 and iOS 17 and later).
 //!
+//! A source that needs a newer Metal than that (the kernels for the neural accelerators of the
+//! newest GPUs, `*_nax.metal`: Metal 4, macOS 26) is not compiled here whatever the variables
+//! say, it is compiled at run time on the systems that can use it, see `src/aot_spec.rs`.
+//!
 //! The libraries are compiled with the default floating point options of the Metal compiler
 //! (fast math), which are also the default of the run time compiler, see
 //! `CANDLE_METAL_ENABLE_FAST_MATH` in `src/kernel.rs`.
@@ -40,9 +44,9 @@ use std::{env, fs};
 
 #[path = "src/aot_spec.rs"]
 mod aot_spec;
+use aot_spec::{aot_policy, parse_affine_list, AotPolicy, DEFAULT_AFFINE};
 
 const DEFAULT_STD: &str = "metal3.1";
-const DEFAULT_AFFINE: &str = "4:*:*,8:*:*";
 const MACOS_MIN: &str = "14.0";
 const IOS_MIN: &str = "17.0";
 
@@ -151,7 +155,11 @@ fn build(out_dir: &Path) -> Vec<(String, String, PathBuf)> {
             .unwrap_or(false);
         if !found {
             return skip(format!(
-                "`xcrun --sdk {sdk} -f {tool}` does not find the tool"
+                "`xcrun --sdk {sdk} -f {tool}` does not find the tool (it comes with Xcode, whose \
+                 recent versions install the Metal toolchain as a component of its own: \
+                 `xcodebuild -downloadComponent MetalToolchain`; select Xcode with `xcode-select \
+                 -s` or DEVELOPER_DIR, and `cargo clean -p candle-metal-kernels` when it was \
+                 installed or selected after this crate was built: cargo does not notice)"
             ));
         }
     }
@@ -200,13 +208,29 @@ fn build(out_dir: &Path) -> Vec<(String, String, PathBuf)> {
                 failures.join("\n")
             );
         }
-        for failure in &failures {
-            println!(
-                "cargo:warning=candle-metal-kernels: not compiled ahead of time (it is compiled \
-                 at run time instead): {}",
-                failure.lines().next().unwrap_or_default()
-            );
+        // One warning with the cause (the start of the first failure: when the compiler is not
+        // usable they are all the same, and its message says what to do), not one per library
+        // with the cause cut off.
+        let mut first = failures[0]
+            .trim()
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if first.len() > 500 {
+            first.truncate(500);
+            first.push_str("...");
         }
+        println!(
+            "cargo:warning=candle-metal-kernels: {} of {} libraries could not be compiled ahead of \
+             time (they are compiled when first used). The first error: {first}. If the Metal \
+             compiler is not installed or not selected: install Xcode's Metal toolchain \
+             (`xcodebuild -downloadComponent MetalToolchain`) and select Xcode (`xcode-select -s` \
+             or DEVELOPER_DIR), then `cargo clean -p candle-metal-kernels` (cargo does not notice \
+             that a toolchain was installed)",
+            failures.len(),
+            jobs.len()
+        );
     }
     let mut done = done.into_inner().expect("results");
     done.sort();
@@ -266,8 +290,8 @@ fn kernels_id(libraries: &[(String, String, PathBuf)]) -> String {
     format!("{hash:016x}")
 }
 
-/// The libraries to compile: every source (or those of `CANDLE_METAL_AOT_SOURCES`) and the
-/// specializations of the affine kernels.
+/// The libraries to compile: every source (or those of `CANDLE_METAL_AOT_SOURCES`) that is to be
+/// compiled ahead of time, and the specializations of the affine kernels.
 fn jobs() -> Result<Vec<Job>, String> {
     let mut stems = source_stems()?;
     if let Ok(list) = env::var("CANDLE_METAL_AOT_SOURCES") {
@@ -282,14 +306,24 @@ fn jobs() -> Result<Vec<Job>, String> {
                  src/source.rs (the sources are {stems:?})"
             ));
         }
+        for stem in &wanted {
+            if aot_policy(stem) == AotPolicy::RuntimeOnly {
+                println!(
+                    "cargo:warning=candle-metal-kernels: CANDLE_METAL_AOT_SOURCES names `{stem}`, \
+                     which is not compiled ahead of time (it needs a newer Metal than the other \
+                     sources); it is compiled when it is first used"
+                );
+            }
+        }
         stems = wanted;
     }
+    stems.retain(|stem| aot_policy(stem) == AotPolicy::Default);
     let mut jobs = Vec::new();
     for stem in stems {
         if stem == "affine_quantized" {
             let list =
                 env::var("CANDLE_METAL_AOT_AFFINE").unwrap_or_else(|_| DEFAULT_AFFINE.to_string());
-            for (bits, group, t, s) in affine_specs(&list)? {
+            for (bits, group, t, s) in parse_affine_list(&list)? {
                 jobs.push(Job {
                     name: format!("{stem}_b{bits}_g{group}_{t}_{s}"),
                     defines: aot_spec::affine_defines(bits, group, t, s),
@@ -305,77 +339,6 @@ fn jobs() -> Result<Vec<Job>, String> {
         }
     }
     Ok(jobs)
-}
-
-/// Parses `CANDLE_METAL_AOT_AFFINE`, see the documentation of this file. The result is
-/// `(bits, group_size, activation type, scale type)` with the names of the Metal types.
-fn affine_specs(list: &str) -> Result<Vec<(usize, usize, &'static str, &'static str)>, String> {
-    const BITS: [usize; 7] = [1, 2, 3, 4, 5, 6, 8];
-    const GROUPS: [usize; 3] = [32, 64, 128];
-    const TYPES: [(&str, &str); 3] = [("f16", "half"), ("bf16", "bfloat"), ("f32", "float")];
-    let list = list.trim();
-    if list.eq_ignore_ascii_case("none") || list.is_empty() {
-        return Ok(Vec::new());
-    }
-    let list = if list.eq_ignore_ascii_case("all") {
-        "*:*:*:*"
-    } else {
-        list
-    };
-    let mut specs = BTreeSet::new();
-    for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-        let bad = || {
-            format!(
-                "CANDLE_METAL_AOT_AFFINE: cannot parse `{item}`, expected \
-                 `bits:group[:dtype[:scale_dtype]]` with `*` for any value"
-            )
-        };
-        let fields: Vec<&str> = item.split(':').map(str::trim).collect();
-        if !(2..=4).contains(&fields.len()) {
-            return Err(bad());
-        }
-        let numbers = |field: &str, all: &[usize]| -> Result<Vec<usize>, String> {
-            if field == "*" {
-                return Ok(all.to_vec());
-            }
-            match field.parse::<usize>() {
-                Ok(n) if all.contains(&n) => Ok(vec![n]),
-                _ => Err(bad()),
-            }
-        };
-        let types = |field: &str| -> Result<Vec<&'static str>, String> {
-            if field == "*" {
-                return Ok(TYPES.iter().map(|t| t.1).collect());
-            }
-            TYPES
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(field))
-                .map(|t| vec![t.1])
-                .ok_or_else(bad)
-        };
-        let bits = numbers(fields[0], &BITS)?;
-        let groups = numbers(fields[1], &GROUPS)?;
-        let dtypes = types(fields.get(2).copied().unwrap_or("*"))?;
-        let scale_types = fields.get(3).map(|f| types(f)).transpose()?;
-        for &b in &bits {
-            for &g in &groups {
-                for &t in &dtypes {
-                    match &scale_types {
-                        // the scales have the type of the activations
-                        None => {
-                            specs.insert((b, g, t, t));
-                        }
-                        Some(scales) => {
-                            for &s in scales {
-                                specs.insert((b, g, t, s));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(specs.into_iter().collect())
 }
 
 /// Compiles one library to `<work_dir>/<name>.metallib`.
