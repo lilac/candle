@@ -4,6 +4,10 @@
 //! ```text
 //! cargo run --release --example affine_cpu -- --shapes q:4096x1024,gu:6144x1024 --ms 1,4,8,16
 //! RAYON_NUM_THREADS=1 cargo run --release --example affine_cpu -- --cpu-time
+//! # the big products of a prefill, a long text or an audio encoder (f32 activations, 8 bits
+//! # for the encoder): they run on every core, see `CANDLE_AFFINE_WIDE_NS`
+//! cargo run --release --example affine_cpu -- --dtype f32 --ms 64,128,256 --shapes gu:6144x2048
+//! cargo run --release --example affine_cpu -- --dtype f32 --bits 8 --ms 208 --shapes ffn:3584x896
 //! ```
 //!
 //! The weights of `--layers` distinct matrices are used in turn, so that every call reads weights
@@ -49,6 +53,11 @@ struct Args {
     /// One JSON object per line.
     #[arg(long)]
     json: bool,
+    /// Microseconds that the calling thread keeps busy between two calls, outside the timing
+    /// (the other operations of a model step: the worker threads of a pool that sleep when idle
+    /// are asleep again when the next product starts).
+    #[arg(long, default_value_t = 0)]
+    gap_us: u64,
     #[arg(long, default_value = "")]
     tag: String,
 }
@@ -137,6 +146,12 @@ fn main() -> Result<()> {
             let x = Tensor::randn(0f32, 0.7, (m, k), &Device::Cpu)?.to_dtype(dtype)?;
             let mut samples = Vec::with_capacity(args.reps);
             for i in 0..args.warmup + args.reps {
+                if args.gap_us > 0 {
+                    let t = Instant::now();
+                    while t.elapsed().as_micros() < u128::from(args.gap_us) {
+                        std::hint::spin_loop();
+                    }
+                }
                 let (w0, c0) = (Instant::now(), thread_cpu_ns());
                 let y = ws[i % ws.len()].matmul_t(&x)?;
                 let (w1, c1) = (w0.elapsed(), thread_cpu_ns());
