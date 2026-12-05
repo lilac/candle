@@ -1922,14 +1922,9 @@ fn dispatching_the_dense_accelerator_product_allocates_nothing() {
 /// remembered.
 #[test]
 fn mlx_gemm_nax_falls_back_when_its_kernel_does_not_build() {
-    let device = device();
-    if !nax_supported(&device) {
-        eprintln!(
-            "[mlx gemm nax fallback] skipped: no neural accelerators here (or they are disabled)"
-        );
-        return;
-    }
-    if std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_none() {
+    // (the child process is marked, so that the test also works in a run of the whole suite with the
+    // failure faked: there the other tests would turn the accelerators off for this one)
+    if std::env::var_os("CANDLE_METAL_TEST_ISOLATED").is_none() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "tests::mlx_gemm_nax_falls_back_when_its_kernel_does_not_build",
@@ -1938,6 +1933,7 @@ fn mlx_gemm_nax_falls_back_when_its_kernel_does_not_build() {
                 "--test-threads=1",
             ])
             .env("CANDLE_METAL_NAX_FAIL_BUILD", "1")
+            .env("CANDLE_METAL_TEST_ISOLATED", "1")
             .output()
             .unwrap();
         assert!(
@@ -1945,6 +1941,13 @@ fn mlx_gemm_nax_falls_back_when_its_kernel_does_not_build() {
             "the process with the failing build:\n{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let device = device();
+    if !nax_supported(&device) {
+        eprintln!(
+            "[mlx gemm nax fallback] skipped: no neural accelerators here (or they are disabled)"
         );
         return;
     }

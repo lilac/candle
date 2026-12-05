@@ -3077,6 +3077,22 @@ test_device!(
 fn fused_runs_the_separate_operations_when_the_accelerator_kernels_do_not_build() -> Result<()> {
     const NAME: &str =
         "fused_runs_the_separate_operations_when_the_accelerator_kernels_do_not_build";
+    // (the child process is marked, so that the test also works in a run of the whole suite with the
+    // failure faked: there the other tests would turn the accelerators off for this one)
+    if std::env::var_os("CANDLE_METAL_TEST_ISOLATED").is_none() {
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env("CANDLE_METAL_NAX_FAIL_BUILD", "1")
+            .env("CANDLE_METAL_TEST_ISOLATED", "1")
+            .output()?;
+        assert!(
+            out.status.success(),
+            "the process with the failing build:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
     let device = Device::new_metal(0)?;
     let Device::Metal(metal) = &device else {
         unreachable!("a Metal device")
@@ -3084,19 +3100,6 @@ fn fused_runs_the_separate_operations_when_the_accelerator_kernels_do_not_build(
     if !candle_metal_kernels::nax_supported(metal.metal_device()) {
         eprintln!(
             "[affine nax fallback] skipped: no neural accelerators here (or they are disabled)"
-        );
-        return Ok(());
-    }
-    if std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_none() {
-        let out = std::process::Command::new(std::env::current_exe()?)
-            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
-            .env("CANDLE_METAL_NAX_FAIL_BUILD", "1")
-            .output()?;
-        assert!(
-            out.status.success(),
-            "the process with the failing build:\n{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
         );
         return Ok(());
     }
