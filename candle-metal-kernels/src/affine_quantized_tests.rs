@@ -10,6 +10,8 @@ use core::ffi::c_void;
 use half::{bf16, f16};
 use std::sync::Arc;
 
+mod nax_bounds;
+
 fn device() -> Device {
     Device::system_default().unwrap()
 }
