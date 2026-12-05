@@ -346,6 +346,20 @@ impl Program {
                 _ => kinds[rng.below(kinds.len())],
             };
         }
+        // `CANDLE_CHAINS_BITS=4,8` limits the bits per weight of the programs to those (the draw above
+        // stays what it was, a value that is not in the list is replaced by one that is). The matrix-vector kernel of
+        // the accelerators with the norm prologue is not stable under `MTL_SHADER_VALIDATION=1` for 2, 3, 5 and 6
+        // bits (see the notes of `nax_norm_prologue_other_formats_under_shader_validation` in the kernels crate),
+        // which the runs under the validation layers leave out this way.
+        if let Ok(list) = std::env::var("CANDLE_CHAINS_BITS") {
+            let allowed: Vec<usize> = list
+                .split(',')
+                .filter_map(|b| b.trim().parse().ok())
+                .collect();
+            if !allowed.is_empty() && !allowed.contains(&p.bits) {
+                p.bits = allowed[p.bits % allowed.len()];
+            }
+        }
         // `CANDLE_CHAINS_PROJECTION=<kind>` makes every step of every program one kind of projection (to
         // find out which one a failure comes from), with the names of `Projection`.
         if let Ok(kind) = std::env::var("CANDLE_CHAINS_PROJECTION") {
