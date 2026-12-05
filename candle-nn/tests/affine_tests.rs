@@ -1135,6 +1135,48 @@ test_device!(
     matmul_shapes_dtypes_batches_metal
 );
 
+/// Activations that are exact in half precision (bf16 of ordinary size) can run on the half
+/// precision kernels of some CPUs, those that are not (a value beyond the range of half precision,
+/// a tiny one, an f32 with a long significand) must give the same accuracy on the f32 kernels.
+fn matmul_activations_beyond_half_precision(device: &Device) -> Result<()> {
+    let mut rng = Rng(21);
+    let mut worst = Worst::default();
+    let q = random_q(&mut rng, 24, 256, 4, 64, DType::F16, device)?;
+    for xdtype in [DType::BF16, DType::F32] {
+        let base = random_matrix(&mut rng, 5, 256);
+        for (what, edit) in [
+            ("ordinary", None),
+            ("1e6", Some((3usize, 7usize, 1e6f32))),
+            ("-7e4", Some((0, 255, -7e4))),
+            ("1e-8", Some((4, 0, 1e-8))),
+            ("long significand", Some((2, 100, 1.000_123_4))),
+        ] {
+            let mut data = base.clone();
+            if let Some((r, c, v)) = edit {
+                data[r * 256 + c] = v;
+            }
+            let x = Tensor::from_vec(data, (5, 256), &Device::Cpu)?
+                .to_dtype(xdtype)?
+                .to_device(device)?;
+            check_matmul(
+                &format!("{xdtype:?} {what}"),
+                &q,
+                &x,
+                None,
+                device,
+                &mut worst,
+            )?;
+        }
+    }
+    Ok(())
+}
+test_device!(
+    matmul_activations_beyond_half_precision,
+    matmul_activations_beyond_half_precision_cpu,
+    matmul_activations_beyond_half_precision_cuda,
+    matmul_activations_beyond_half_precision_metal
+);
+
 fn matmul_mixed_scale_and_activation_dtypes(device: &Device) -> Result<()> {
     let mut rng = Rng(12);
     let mut worst = Worst::default();

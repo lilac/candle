@@ -455,87 +455,35 @@ impl candle::CustomOp2 for RmsNorm {
         s2: &CpuStorage,
         l2: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
+        use crate::cpu::norm::rms_norm;
         use candle::backend::BackendStorage;
-
-        let eps = self.eps;
-        fn inner<
-            T: candle::WithDType
-                + num_traits::Float
-                + num_traits::AsPrimitive<f32>
-                + num_traits::FromPrimitive,
-        >(
-            src: &[T],
-            layout: &Layout,
-            alpha: &[T],
-            alpha_layout: &Layout,
-            eps: f32,
-        ) -> Result<(CpuStorage, Shape)> {
-            let src = match layout.contiguous_offsets() {
-                None => candle::bail!("input has to be contiguous"),
-                Some((o1, o2)) => &src[o1..o2],
-            };
-            let alpha = match alpha_layout.contiguous_offsets() {
-                None => candle::bail!("alpha has to be contiguous"),
-                Some((o1, o2)) => &alpha[o1..o2],
-            };
-            let el_count = layout.shape().elem_count();
-            let dims = layout.shape().dims();
-            let dim_m1 = dims[dims.len() - 1];
-            let n_rows = el_count / dim_m1;
-            let mut dst = vec![T::zero(); el_count];
-
-            fn rms_row<
-                T: candle::WithDType
-                    + num_traits::Float
-                    + num_traits::AsPrimitive<f32>
-                    + num_traits::FromPrimitive,
-            >(
-                src: &[T],
-                alpha: &[T],
-                n: usize,
-                eps: f32,
-                dst: &mut [T],
-            ) {
-                let sum2 = src
-                    .iter()
-                    .map(|&v| {
-                        let v = v.as_();
-                        v * v
-                    })
-                    .sum::<f32>();
-                let m = (sum2 / n as f32 + eps).sqrt();
-                let m = T::from_f32(m).unwrap_or_else(T::nan);
-                for ((d, s), alpha) in dst.iter_mut().zip(src.iter()).zip(alpha) {
-                    *d = *s / m * *alpha
-                }
-            }
-
-            if n_rows <= 32 {
-                let n = dim_m1;
-                for row in 0..n_rows {
-                    let src = &src[row * n..(row + 1) * n];
-                    let dst = &mut dst[row * n..(row + 1) * n];
-                    rms_row(src, alpha, n, eps, dst);
-                }
-            } else {
-                src.par_chunks(dim_m1)
-                    .zip(dst.par_chunks_mut(dim_m1))
-                    .for_each(|(src, dst)| {
-                        let n = src.len();
-                        rms_row(src, alpha, n, eps, dst);
-                    });
-            }
-            let storage = candle::WithDType::to_cpu_storage_owned(dst);
-            Ok((storage, Shape::from_dims(dims)))
-        }
-
         use CpuStorage as C;
-        match (s1, s2) {
-            (C::BF16(s1), C::BF16(s2)) => inner::<half::bf16>(s1, l1, s2, l2, eps),
-            (C::F16(s1), C::F16(s2)) => inner::<half::f16>(s1, l1, s2, l2, eps),
-            (C::F32(s1), C::F32(s2)) => inner::<f32>(s1, l1, s2, l2, eps),
-            _ => candle::bail!("unsupported dtype for rmsnorm {:?}", s1.dtype()),
+        let (o1, o2) = l1
+            .contiguous_offsets()
+            .ok_or_else(|| candle::Error::Msg("input has to be contiguous".into()))?;
+        let (a1, a2) = l2
+            .contiguous_offsets()
+            .ok_or_else(|| candle::Error::Msg("alpha has to be contiguous".into()))?;
+        let dims = l1.shape().dims();
+        let n = dims.last().copied().unwrap_or(0);
+        let el = l1.shape().elem_count();
+        let eps = self.eps;
+        macro_rules! run {
+            ($t:ty, $x:expr, $a:expr, $variant:ident) => {{
+                let mut dst = vec![<$t as Default>::default(); el];
+                if el > 0 {
+                    rms_norm::<$t>(&$x[o1..o2], &$a[a1..a2], &mut dst, n, eps);
+                }
+                C::$variant(dst)
+            }};
         }
+        let storage = match (s1, s2) {
+            (C::BF16(x), C::BF16(a)) => run!(half::bf16, x, a, BF16),
+            (C::F16(x), C::F16(a)) => run!(half::f16, x, a, F16),
+            (C::F32(x), C::F32(a)) => run!(f32, x, a, F32),
+            _ => candle::bail!("unsupported dtype for rmsnorm {:?}", s1.dtype()),
+        };
+        Ok((storage, Shape::from_dims(dims)))
     }
 
     #[cfg(feature = "cuda")]
@@ -682,6 +630,103 @@ pub fn rms_norm(xs: &Tensor, alpha: &Tensor, eps: f32) -> Result<Tensor> {
         )
     }
     xs.apply_op2_no_bwd(alpha, &RmsNorm { eps })
+}
+
+/// The rows of a layout whose last dimension is contiguous and whose leading dimensions collapse
+/// into one stride: `(first element, rows, row length, stride between rows)`.
+fn row_view(l: &Layout) -> Option<(usize, usize, usize, usize)> {
+    let (dims, strides) = (l.dims(), l.stride());
+    let n = *dims.last()?;
+    if n > 1 && *strides.last()? != 1 {
+        return None;
+    }
+    if dims.len() == 1 {
+        return Some((l.start_offset(), 1, n, n));
+    }
+    let rows: usize = dims[..dims.len() - 1].iter().product();
+    let row_stride = strides[dims.len() - 2];
+    let mut expect = row_stride;
+    for i in (0..dims.len() - 2).rev() {
+        expect *= dims[i + 1];
+        if dims[i] > 1 && strides[i] != expect {
+            return None;
+        }
+    }
+    Some((l.start_offset(), rows, n, row_stride))
+}
+
+/// `silu(gate) * up` on the CPU, row by row.
+#[derive(Debug, Clone)]
+struct SiluMul;
+
+impl candle::CustomOp2 for SiluMul {
+    fn name(&self) -> &'static str {
+        "silu-mul"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        use crate::cpu::act::{silu_mul, Rows};
+        use candle::backend::BackendStorage;
+        use CpuStorage as C;
+        let (Some((g0, rows, n, gs)), Some((u0, _, _, us))) = (row_view(l1), row_view(l2)) else {
+            candle::bail!("silu_mul: the rows have to be contiguous")
+        };
+        let dims = l1.shape().dims();
+        macro_rules! run {
+            ($t:ty, $g:expr, $u:expr, $variant:ident) => {{
+                let mut dst = vec![<$t as Default>::default(); rows * n];
+                if rows * n > 0 {
+                    silu_mul::<$t>(
+                        Rows {
+                            data: &$g[g0..],
+                            stride: gs,
+                        },
+                        Rows {
+                            data: &$u[u0..],
+                            stride: us,
+                        },
+                        &mut dst,
+                        rows,
+                        n,
+                    );
+                }
+                C::$variant(dst)
+            }};
+        }
+        let storage = match (s1, s2) {
+            (C::BF16(g), C::BF16(u)) => run!(half::bf16, g, u, BF16),
+            (C::F16(g), C::F16(u)) => run!(half::f16, g, u, F16),
+            (C::F32(g), C::F32(u)) => run!(f32, g, u, F32),
+            _ => candle::bail!("unsupported dtype for silu_mul {:?}", s1.dtype()),
+        };
+        Ok((storage, Shape::from_dims(dims)))
+    }
+}
+
+/// `silu(gate) * up`, the gated activation of the feed-forward block of Llama and Qwen models.
+///
+/// `gate` and `up` have the same shape and dtype; they may be views with rows of a larger tensor
+/// (the two halves of a fused gate/up projection). On the CPU one kernel does it row by row in
+/// the arithmetic of the dtype (the exponential, the sum, the quotient and the product are each
+/// rounded to the dtype, like `gate.silu()?.mul(up)`); other devices run those two operations.
+pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    let fused = gate.device().is_cpu()
+        && gate.dims() == up.dims()
+        && gate.dtype() == up.dtype()
+        && matches!(gate.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        && row_view(gate.layout()).is_some()
+        && row_view(up.layout()).is_some()
+        && gate.elem_count() > 0;
+    if !fused {
+        return gate.silu()?.mul(up);
+    }
+    gate.apply_op2_no_bwd(up, &SiluMul)
 }
 
 #[derive(Debug, Clone)]
@@ -1019,14 +1064,117 @@ impl candle::CustomOp3 for Sdpa {
 
     fn cpu_fwd(
         &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+        s3: &CpuStorage,
+        l3: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        candle::bail!("SDPA has no cpu impl")
+        use crate::cpu::sdpa::{sdpa as run, MaskData, MaskView, Problem};
+        use candle::backend::BackendStorage;
+        use CpuStorage as C;
+        let (b, heads, q_len, d) = l1.shape().dims4()?;
+        let (kb, kv_heads, kv_len, kd) = l2.shape().dims4()?;
+        let (vb, vkv_heads, v_len, vd) = l3.shape().dims4()?;
+        if kd != d || vd != d || kb != b || vb != b || vkv_heads != kv_heads || v_len != kv_len {
+            candle::bail!(
+                "sdpa: inconsistent shapes q {:?}, k {:?}, v {:?}",
+                l1.dims(),
+                l2.dims(),
+                l3.dims()
+            );
+        }
+        if kv_heads == 0 || heads % kv_heads != 0 {
+            candle::bail!(
+                "sdpa: {heads} query heads is not a multiple of {kv_heads} key/value heads"
+            );
+        }
+        for l in [l1, l2, l3] {
+            if d > 1 && l.stride()[3] != 1 {
+                candle::bail!("sdpa: the head dimension has to be contiguous");
+            }
+        }
+        // The additive mask, broadcast over the batch, the heads and the queries when their
+        // extent is 1.
+        let mask_sl = self.mask.as_ref().map(|m| m.storage_and_layout());
+        let mask = match &mask_sl {
+            None => None,
+            Some((storage, layout)) => {
+                let md = layout.dims();
+                let ok = md.len() == 4
+                    && (md[0] == 1 || md[0] == b)
+                    && (md[1] == 1 || md[1] == heads)
+                    && (md[2] == 1 || md[2] == q_len)
+                    && md[3] == kv_len
+                    && (md[3] == 1 || layout.stride()[3] == 1);
+                if !ok {
+                    candle::bail!(
+                        "sdpa: the mask {md:?} (strides {:?}) has to broadcast to {:?} with a contiguous last dimension",
+                        layout.stride(),
+                        [b, heads, q_len, kv_len]
+                    );
+                }
+                let candle::Storage::Cpu(cpu) = &**storage else {
+                    candle::bail!("sdpa: the mask has to be on the device of q");
+                };
+                let at = layout.start_offset();
+                let data = match cpu {
+                    C::F32(m) => MaskData::F32(&m[at..]),
+                    C::F16(m) => MaskData::F16(&m[at..]),
+                    C::BF16(m) => MaskData::BF16(&m[at..]),
+                    other => candle::bail!("sdpa: unsupported mask dtype {:?}", other.dtype()),
+                };
+                let st = layout.stride();
+                Some(MaskView {
+                    data,
+                    dims: [md[0], md[1], md[2], md[3]],
+                    strides: [st[0], st[1], st[2]],
+                })
+            }
+        };
+        let strides3 = |l: &Layout| [l.stride()[0], l.stride()[1], l.stride()[2]];
+        let out_dims = [b, heads, q_len, d];
+        let out_len: usize = out_dims.iter().product();
+        macro_rules! go {
+            ($t:ty, $q:expr, $k:expr, $v:expr, $variant:ident) => {{
+                let problem = Problem {
+                    q: &$q[l1.start_offset()..],
+                    k: &$k[l2.start_offset()..],
+                    v: &$v[l3.start_offset()..],
+                    q_strides: strides3(l1),
+                    k_strides: strides3(l2),
+                    v_strides: strides3(l3),
+                    batch: b,
+                    heads,
+                    kv_heads,
+                    q_len,
+                    kv_len,
+                    d,
+                    scale: self.scale,
+                    softcap: self.softcapping,
+                    causal: self.do_causal && mask.is_none(),
+                    mask,
+                };
+                let mut out = vec![<$t as Default>::default(); out_len];
+                if out_len > 0 {
+                    run::<$t>(&problem, &mut out);
+                }
+                C::$variant(out)
+            }};
+        }
+        let storage = match (s1, s2, s3) {
+            (C::F32(q), C::F32(k), C::F32(v)) => go!(f32, q, k, v, F32),
+            (C::F16(q), C::F16(k), C::F16(v)) => go!(half::f16, q, k, v, F16),
+            (C::BF16(q), C::BF16(k), C::BF16(v)) => go!(half::bf16, q, k, v, BF16),
+            _ => candle::bail!(
+                "sdpa: unsupported dtypes {:?} {:?} {:?}",
+                s1.dtype(),
+                s2.dtype(),
+                s3.dtype()
+            ),
+        };
+        Ok((storage, Shape::from_dims(&out_dims)))
     }
 
     #[cfg(feature = "metal")]

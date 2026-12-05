@@ -256,6 +256,49 @@ fn asort_big(device: &Device) -> Result<()> {
     Ok(())
 }
 
+/// `gelu_erf` of a half precision tensor of some size looks the result up in a table of all the
+/// values of the type: the bits must be those of the function on a short tensor (which does not).
+fn gelu_erf_table_matches_the_function(device: &Device) -> Result<()> {
+    for dtype in [DType::F16, DType::BF16] {
+        // Every bit pattern of the type: NaNs, infinities, subnormals and all.
+        let bits: Vec<u16> = (0..=u16::MAX).collect();
+        let all = match dtype {
+            DType::F16 => Tensor::from_vec(
+                bits.iter()
+                    .map(|&b| half::f16::from_bits(b))
+                    .collect::<Vec<_>>(),
+                bits.len(),
+                device,
+            )?,
+            _ => Tensor::from_vec(
+                bits.iter()
+                    .map(|&b| half::bf16::from_bits(b))
+                    .collect::<Vec<_>>(),
+                bits.len(),
+                device,
+            )?,
+        };
+        let big = all.gelu_erf()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        let mut checked = 0usize;
+        // Eight values at a time: below the size at which the table is used.
+        for (c, chunk) in bits.chunks(8).enumerate() {
+            let small = all.narrow(0, c * 8, chunk.len())?;
+            let want = small.gelu_erf()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+            for (i, w) in want.iter().enumerate() {
+                let g = big[c * 8 + i];
+                assert!(
+                    g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()),
+                    "{dtype:?} bits {:#06x}: table {g} function {w}",
+                    chunk[i]
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 65536);
+    }
+    Ok(())
+}
+
 fn unary_op(device: &Device) -> Result<()> {
     let data = &[[-3f32, 1., 4., -0.1, 0.5], [2.7, -1.8, -0.28, 1.8, 2.8]];
     let tensor = Tensor::new(data, device)?;
@@ -1880,6 +1923,12 @@ fn zero_dim(device: &Device) -> Result<()> {
     Ok(())
 }
 
+test_device!(
+    gelu_erf_table_matches_the_function,
+    gelu_erf_table_cpu,
+    gelu_erf_table_gpu,
+    gelu_erf_table_metal
+);
 test_device!(zeros, zeros_cpu, zeros_gpu, zeros_metal);
 test_device!(ones, ones_cpu, ones_gpu, ones_metal);
 test_device!(full, full_cpu, full_gpu, full_metal);
