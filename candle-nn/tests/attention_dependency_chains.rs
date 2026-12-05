@@ -318,6 +318,7 @@ impl Program {
     /// module documentation): mostly `f16`, the one dtype that the accelerators take, and always a
     /// chain (the products have to feed the attention). The choices come from a stream of their
     /// own, so that the attention programs of a seed stay what they were.
+    #[allow(clippy::unusual_byte_groupings)] // (the constant is a seed: changing it changes the programs)
     fn products(seed: u64) -> Self {
         let mut p = Program::random(seed);
         let mut rng = Rng::new(seed ^ 0xA110_C8ED_0F5E_ED5);
