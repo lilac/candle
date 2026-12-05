@@ -136,11 +136,12 @@
 //! weight rounding term `2 * u_w * B` in the bound of [`AffineQTensor::matmul_t`] (as the matrix kernels of
 //! MLX). The environment variable `CANDLE_METAL_DISABLE_NAX=1` selects the other kernels, which do not
 //! round the weights (and the accelerator kernels also give way to them where the system cannot build
-//! them). The same GPUs also run the dense `F16` and `BF16` products of `Tensor::matmul` (the layout of a
+//! them: a fused product that only they cover then runs as separate operations, and
+//! `CANDLE_METAL_NAX_FAIL_BUILD=1` fakes such a system for tests). The same GPUs also run the dense `F16` and `BF16` products of `Tensor::matmul` (the layout of a
 //! linear layer, `x @ w.t()`) on the accelerators. With F32 activations the accelerators multiply at the
 //! precision of TF32 (both operands cut off at 10 bits of mantissa, the products accumulated in f32, as MLX
 //! does by default, see above): those products run there only if the environment variable
-//! `CANDLE_METAL_ALLOW_TF32=1` or [`set_allow_tf32`] allows it. Their results are 0.9993 times the exact ones
+//! `CANDLE_METAL_ALLOW_TF32=1` or `set_allow_tf32` allows it. Their results are 0.9993 times the exact ones
 //! on average and 7.5e-4 of their size (rms) away, which is 12 to 17 times the bound above, like MLX's.
 //! Without it F32 products use the kernels that stay within the bound.
 //!

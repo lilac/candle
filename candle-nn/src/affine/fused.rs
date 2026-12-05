@@ -177,7 +177,7 @@ impl AffineQTensor {
     /// `act(norm(x) @ W^T + bias) + residual` with the work of `fusion` done inside the product
     /// kernel where there is one (see [`Self::fused_kernel_available`]) and by separate operations
     /// otherwise. Equal to the composition of [`Self::matmul_t`] and the operations of [`Fusion`], up
-    /// to rounding (see the [module documentation](self)).
+    /// to rounding (see the [module documentation](super)).
     ///
     /// `x` has shape `[..., k]`; the result has shape `[..., n]`, or `[..., n / 2]` with
     /// [`Activation::GatedSilu`].
