@@ -853,6 +853,15 @@ fn chains_with_quantized_products_on_the_gpu_are_the_chains_of_the_cpu() -> Resu
 }
 
 fn chains_against_the_cpu(make: fn(u64) -> Program, seed_stride: u64) -> Result<()> {
+    // With `CANDLE_METAL_ALLOW_TF32=1` the products with `f32` activations run on the accelerators at the
+    // precision of TF32, which is not the precision of the CPU: that run is not a comparison of the same
+    // arithmetic (the bound of 2e-3 was chosen for the kernels that compute at full `f32`).
+    let tf32 = std::env::var("CANDLE_METAL_ALLOW_TF32")
+        .is_ok_and(|v| matches!(v.as_str(), "true" | "t" | "yes" | "y" | "1"));
+    if tf32 {
+        eprintln!("skipped: f32 products are computed at the precision of TF32 here");
+        return Ok(());
+    }
     let gpu = Device::new_metal(0)?;
     let count = env_usize("CANDLE_CHAINS", 6);
     let mut seed = env_usize("CANDLE_CHAINS_SEED", 1) as u64 * seed_stride;
