@@ -128,7 +128,7 @@
 //! that skip it.
 //!
 //! On the GPUs with neural accelerators (Apple generation 17, M5, with macOS 26.2 or later) the products
-//! of 4 or more rows of F16 or BF16 activations with matrices of 2 to 6 or 8 bits run on Metal 4 tensor
+//! of 4 or more rows of F16 activations with matrices of 2 to 6 or 8 bits run on Metal 4 tensor
 //! operations (`candle_metal_kernels`, `affine_quantized_nax.metal`): a matrix-vector kernel (`k` a multiple
 //! of 128, up to a few hundred rows, which it takes in tiles of 16) and a tile kernel for more rows (`k` a
 //! multiple of 64). The weights are decoded to the activation dtype (one rounding, like `mx.dequantize` of
@@ -137,8 +137,9 @@
 //! MLX). The environment variable `CANDLE_METAL_DISABLE_NAX=1` selects the other kernels, which do not
 //! round the weights (and the accelerator kernels also give way to them where the system cannot build
 //! them: a fused product that only they cover then runs as separate operations, and
-//! `CANDLE_METAL_NAX_FAIL_BUILD=1` fakes such a system for tests). The same GPUs also run the dense `F16` and `BF16` products of `Tensor::matmul` (the layout of a
-//! linear layer, `x @ w.t()`) on the accelerators. With F32 activations the accelerators multiply at the
+//! `CANDLE_METAL_NAX_FAIL_BUILD=1` fakes such a system for tests). BF16 activations stay on the other kernels, which keep
+//! the decoded weights in f32 (the accelerators would round them to 8 bits of mantissa). The same GPUs also run the dense
+//! `F16` and `BF16` products of `Tensor::matmul` (the layout of a linear layer, `x @ w.t()`) on the accelerators. With F32 activations the accelerators multiply at the
 //! precision of TF32 (both operands cut off at 10 bits of mantissa, the products accumulated in f32, as MLX
 //! does by default, see above): those products run there only if the environment variable
 //! `CANDLE_METAL_ALLOW_TF32=1` or `set_allow_tf32` allows it. Their results are 0.9993 times the exact ones

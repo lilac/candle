@@ -43,7 +43,10 @@
 //!   accelerators cut both operands off at 10 bits of mantissa (the precision of TF32: the results are
 //!   0.9993 times the exact ones on average and 7.5e-4 of their size away), so that these products run
 //!   there only when [`set_allow_tf32`] (or the environment variable `CANDLE_METAL_ALLOW_TF32`) says so,
-//!   where MLX's `MLX_ENABLE_TF32` is on by default. The matrix-vector kernel takes
+//!   where MLX's `MLX_ENABLE_TF32` is on by default. With `bf16` activations the decoded weights would be
+//!   rounded to 8 bits of mantissa (the kernels above keep them in `f32`): the host never chooses these
+//!   kernels for `bf16` (they take it, and a caller can name them), which keeps the `bf16` products as
+//!   close to the exact ones as before. The matrix-vector kernel takes
 //!   4 rows and more (tiles of 16 rows, the weights are read again for every tile, from the caches), the
 //!   tile kernel takes over where its time is shorter (`nax_tile_wins`: from 48 to 64 rows for wide
 //!   matrices, about 160 for narrow ones; tiles of 32 or 64 rows by 64 columns, the decoded weights go
@@ -484,9 +487,13 @@ pub fn set_allow_tf32(allowed: Option<bool>) {
     );
 }
 
-/// Whether the NAX kernels take activations of this dtype (`f32` only where [`tf32_allowed`] says so).
+/// Whether the planner chooses the NAX kernels for activations of this dtype: `f16`, and `f32` only where
+/// [`tf32_allowed`] says so. Not `bf16`: the kernels decode the weights to the activation dtype, which for `bf16` (8
+/// bits of mantissa) rounds them 8 times coarser than for `f16`, while the other kernels keep them in `f32`. (The
+/// kernels themselves take `bf16`, a caller can name them with a plan; the dense product of `call_mlx_gemm` has no
+/// such rounding and runs on the accelerators for `bf16` as for `f16`.)
 fn nax_dtype_ok(dtype: DType, tf32: bool) -> bool {
-    matches!(dtype, DType::F16 | DType::BF16) || (dtype == DType::F32 && tf32)
+    dtype == DType::F16 || (dtype == DType::F32 && tf32)
 }
 
 /// The fewest rows of the activations from which the NAX kernels are the choice (measured on an M5 Max against the
@@ -516,7 +523,8 @@ const NAX_TILE_MIN_ROWS: usize = 32;
 const NAX_TILE_TALL_ROWS: usize = 800;
 
 /// The plan of the NAX tile kernel for this product format and shape, if it covers it: 2 to 6 or 8 bits,
-/// `f16` or `bf16` (`f32` where [`tf32_allowed`]), `k` a multiple of its step of 64 values.
+/// `f16` (`f32` where [`tf32_allowed`], never `bf16`, see [`nax_dtype_ok`]), `k` a multiple of its step of 64
+/// values.
 pub(crate) fn nax_tile_plan(
     spec: AffineQuantSpec,
     (m, _n, k): (usize, usize, usize),

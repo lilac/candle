@@ -1957,7 +1957,7 @@ fn nax_tile_plan_choices() {
         nax_tile_plan(spec, (1500, 1024, 3072), false),
         Some(Plan::NaxTile { bm: 64 })
     );
-    // 6 and 8 bits, bf16.
+    // 6 and 8 bits.
     assert!(nax_tile_plan(
         AffineQuantSpec { bits: 6, ..spec },
         (100, 1024, 1024),
@@ -1970,16 +1970,18 @@ fn nax_tile_plan_choices() {
         false
     )
     .is_some());
-    assert!(nax_tile_plan(
-        AffineQuantSpec {
-            dtype: DType::BF16,
-            scale_dtype: DType::BF16,
-            ..spec
-        },
-        (100, 1024, 1024),
-        false
-    )
-    .is_some());
+    // bf16 activations: never (the decoded weights would be rounded to 8 bits), with or without the TF32 permission.
+    let bf16_spec = AffineQuantSpec {
+        dtype: DType::BF16,
+        scale_dtype: DType::BF16,
+        ..spec
+    };
+    for tf32 in [false, true] {
+        for m in [4, 8, 100, 512] {
+            assert_eq!(nax_tile_plan(bf16_spec, (m, 1024, 1024), tf32), None);
+            assert_eq!(nax_choice(bf16_spec, (m, 1024, 1024), tf32), None);
+        }
+    }
     // 1 and 7 bits, k that is not a multiple of 64.
     assert!(nax_tile_plan(
         AffineQuantSpec { bits: 1, ..spec },
