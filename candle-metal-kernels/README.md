@@ -4,8 +4,10 @@ This crate contains Metal kernels used from candle.
 
 ## What the first use of a program costs, and how to avoid it
 
-Everything below is about the *first* time a program runs a kernel; once a kernel exists, using it
-costs the same in every variant.
+Everything below is about the *first* time a program runs a kernel: once a kernel exists, a program
+that created it from a precompiled library runs the same code, compiled for an older language version
+of Metal than the run time compiler of a new system uses by default (see [Steady state](#steady-state)
+for what that costs, measured).
 
 A Metal kernel goes through two compilers before it runs:
 
@@ -43,9 +45,30 @@ system rejects is compiled from source instead, and counted in `KernelsStats::ao
 | Variable (build time) | Meaning |
 |---|---|
 | `CANDLE_METAL_AOT` | `off` skips the compilation even with the feature, `require` makes a missing compiler or a failed compilation a build error (use it for release builds), anything else compiles when the compiler is there |
-| `CANDLE_METAL_AOT_SOURCES` | comma separated sources to compile, by file name without extension (default: all 19, 13.0 MB: the 16 of the common kernels and `sdpa_ragged`, `qk_norm_rope`, `qk_rope_sdpa_ragged` of the ragged decode attention); a source that is left out is compiled at run time when it is needed |
-| `CANDLE_METAL_AOT_AFFINE` | the specializations of `affine_quantized.metal` (one library of 0.2 MB each) as `bits:group[:dtype[:scale_dtype]]`, `*` for any, `none`, `all`; default `4:*:*,8:*:*` (18 libraries). Others are compiled at run time when they are used |
+| `CANDLE_METAL_AOT_SOURCES` | comma separated sources to compile, by file name without extension (default: all of them but the ones below: 19 files, 13.0 MB, the 16 of the common kernels and `sdpa_ragged`, `qk_norm_rope`, `qk_rope_sdpa_ragged` of the ragged decode attention); a source that is left out is compiled at run time when it is needed |
+| `CANDLE_METAL_AOT_AFFINE` | the specializations of `affine_quantized.metal` (one library of 0.2 MB each) as `bits:group[:dtype[:scale_dtype]]`, `*` for any, `none`, `all`; default `4:*:*,8:*:*` (18 libraries). Others are compiled at run time when they are used. **A program that knows the formats it computes with should list exactly those** (see below) |
 | `CANDLE_METAL_AOT_STD` | the Metal language version (default `metal3.1`) |
+
+Sources for the neural accelerators of the newest GPUs (`*_nax.metal`: Metal 4 tensor operations, macOS
+26) are never compiled ahead of time, whatever these variables say: they do not compile with the
+language version and deployment target (macOS 14, iOS 17) that keep the other libraries loadable on
+older systems. They are compiled when they are first used, on the systems that can run them. To
+compile them ahead of time too, give them a policy of their own in `src/aot_spec.rs`
+(`aot_policy`), compile them with `-std=metal4.0 -mmacosx-version-min=26.0` into a second table, and
+look them up only when the system and the GPU have what they need.
+
+**Say which formats a program uses.** The first product of a format that was not compiled ahead of
+time makes the process compile its kernels (0.1 to 0.5 s each). `candle_nn::affine::precompiled_metal_formats()`
+lists `(bits, group size, activation dtype, scale dtype)` of what a binary has (and
+`candle_metal_kernels::aot::precompiled_affine_specs()` the same with the kernels' types), so that a
+test of the program can fail when a format of the models it ships is missing. Put the list where
+every build of the program picks it up, so that it cannot be forgotten: `[env]` of the
+`.cargo/config.toml` of the workspace (`CANDLE_METAL_AOT_AFFINE = "3:64:f16,4:64:f16,..."`), and make
+release builds fail instead of falling back when the compiler is not there: `CANDLE_METAL_AOT=require`.
+The compiler comes with Xcode, whose recent versions install the Metal toolchain as a component of
+its own (`xcodebuild -downloadComponent MetalToolchain`); select Xcode with `xcode-select -s` or
+`DEVELOPER_DIR`. Cargo does not notice that a toolchain was installed or selected after the crate
+was built: `cargo clean -p candle-metal-kernels` then.
 
 | Variable (run time) | Meaning |
 |---|---|

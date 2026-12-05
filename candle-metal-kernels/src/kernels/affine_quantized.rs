@@ -123,6 +123,14 @@ impl AffineQuantSpec {
         }))
     }
 
+    /// Whether the kernels for this format and these types were compiled ahead of time (cargo
+    /// feature `aot`, see `CANDLE_METAL_AOT_AFFINE`): if not, the first product that uses them
+    /// compiles them (0.1 to 0.5 s). `false` for a specification that is not valid.
+    pub fn is_precompiled(&self) -> bool {
+        self.defines()
+            .is_ok_and(|defines| crate::aot::is_precompiled(Source::AffineQuantized, Some(defines)))
+    }
+
     /// Bytes of one row of `k` packed values.
     pub fn row_bytes(&self, k: usize) -> usize {
         k * self.bits / 8

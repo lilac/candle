@@ -171,6 +171,10 @@ impl MetalDevice {
     /// `candle-metal` in the user's caches directory) for the next run of the program, see
     /// [`candle_metal_kernels::pipeline_cache`]. Call it before the first kernel is created.
     /// Returns the file.
+    ///
+    /// Calling it again with the same directory does nothing (the cache that is open goes on);
+    /// another directory replaces the cache, after the one that is replaced has been written. Any
+    /// number of devices can have their caches in the same directory.
     pub fn enable_pipeline_cache(&self, directory: Option<&Path>) -> Result<PathBuf> {
         Ok(self
             .inner

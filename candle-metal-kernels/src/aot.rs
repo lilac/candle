@@ -11,19 +11,53 @@
 //! Metal compiler was not available at build time, a specialization of the affine kernels that
 //! was not in the list) is compiled from source when it is first used.
 
-use crate::kernel::Defines;
 use crate::Source;
 
 include!(concat!(env!("OUT_DIR"), "/aot_libraries.rs"));
 
 /// The library of `source`, specialized by `defines`, as it was compiled when the crate was built.
-pub(crate) fn find(source: Source, defines: Defines) -> Option<&'static [u8]> {
+pub(crate) fn find(source: Source, defines: Option<&str>) -> Option<&'static [u8]> {
     let stem = source.file_stem();
     let defines = defines.unwrap_or("");
     LIBRARIES
         .iter()
         .find(|(s, d, _)| *s == stem && *d == defines)
         .map(|(_, _, data)| *data)
+}
+
+/// Whether this binary has the library of `source`, specialized by `defines`, compiled ahead of
+/// time. A library that it does not have is compiled when it is first used (and takes 30 ms to 3
+/// s), see [`crate::KernelsStats`].
+pub fn is_precompiled(source: Source, defines: Option<&str>) -> bool {
+    find(source, defines).is_some()
+}
+
+/// The libraries that were compiled ahead of time and are part of this binary: the name of the
+/// source file (without the extension) and the definitions that specialize it (empty for the
+/// sources that are not specialized).
+pub fn precompiled_libraries() -> impl Iterator<Item = (&'static str, &'static str)> {
+    LIBRARIES.iter().map(|(stem, defines, _)| (*stem, *defines))
+}
+
+/// The specializations of the affine quantized kernels that were compiled ahead of time and are
+/// part of this binary (a specialization that is not here is compiled when a product of that
+/// format and those types is first computed: 0.1 to 0.5 s).
+pub fn precompiled_affine_specs() -> Vec<crate::AffineQuantSpec> {
+    let dtype = |msl: &str| match msl {
+        "half" => crate::DType::F16,
+        "bfloat" => crate::DType::BF16,
+        _ => crate::DType::F32,
+    };
+    precompiled_libraries()
+        .filter(|(stem, _)| *stem == Source::AffineQuantized.file_stem())
+        .filter_map(|(_, defines)| crate::aot_spec::parse_affine_defines(defines))
+        .map(|(bits, group_size, t, s)| crate::AffineQuantSpec {
+            bits,
+            group_size,
+            dtype: dtype(t),
+            scale_dtype: dtype(s),
+        })
+        .collect()
 }
 
 /// The number of libraries that were compiled ahead of time and are part of this binary, and
@@ -72,6 +106,49 @@ mod tests {
         assert_eq!(from_data.stats().aot_libraries, count as u64);
         assert_eq!(from_data.stats().source_libraries, 0);
         assert_eq!(from_source.stats().aot_libraries, 0);
+    }
+
+    /// The build compiles what `CANDLE_METAL_AOT_AFFINE` asks for (the default list when it is not
+    /// set): a specialization that was asked for and is not here would be compiled when a program
+    /// first uses it. Without precompiled libraries, or without the source of the affine kernels
+    /// among them, there is nothing to check.
+    #[test]
+    fn the_specializations_that_the_build_was_asked_for_are_in_the_binary() {
+        if !precompiled_libraries().any(|(stem, _)| stem == Source::AffineQuantized.file_stem()) {
+            eprintln!("no precompiled affine kernels in this build, nothing to check");
+            return;
+        }
+        let list = std::env::var("CANDLE_METAL_AOT_AFFINE")
+            .unwrap_or_else(|_| crate::aot_spec::DEFAULT_AFFINE.to_string());
+        let wanted = crate::aot_spec::parse_affine_list(&list).unwrap();
+        let have: Vec<&str> = precompiled_libraries()
+            .filter(|(stem, _)| *stem == Source::AffineQuantized.file_stem())
+            .map(|(_, defines)| defines)
+            .collect();
+        for (bits, group, t, s) in &wanted {
+            let defines = crate::aot_spec::affine_defines(*bits, *group, t, s);
+            assert!(
+                is_precompiled(Source::AffineQuantized, Some(&defines)),
+                "{bits}:{group}:{t}:{s} was asked for but is not in the binary; it has {have:?}"
+            );
+        }
+        assert_eq!(have.len(), wanted.len(), "{have:?}");
+        let typed = precompiled_affine_specs();
+        assert_eq!(typed.len(), wanted.len(), "{typed:?}");
+        for spec in &typed {
+            assert!(spec.is_precompiled(), "{spec:?}");
+        }
+        // one that was not asked for
+        let other = crate::AffineQuantSpec {
+            bits: 5,
+            group_size: 32,
+            dtype: crate::DType::BF16,
+            scale_dtype: crate::DType::F16,
+        };
+        assert_eq!(
+            other.is_precompiled(),
+            wanted.contains(&(5, 32, "bfloat", "half"))
+        );
     }
 
     /// With the use of precompiled libraries turned off, nothing is loaded from them; with it on,
