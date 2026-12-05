@@ -68,8 +68,22 @@ fn metal_second() -> Result<(Device, MetalDevice)> {
     metal()
 }
 
+/// Under the Metal validation layers (`MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`) Metal writes the archive
+/// of a pipeline cache but a later process never finds a pipeline in it, so the tests that expect a pipeline
+/// to be found again do not apply there.
+fn validation_layers_on() -> bool {
+    let on = |name: &str| {
+        std::env::var(name).is_ok_and(|v| matches!(v.as_str(), "true" | "t" | "yes" | "y" | "1"))
+    };
+    on("MTL_DEBUG_LAYER") || on("MTL_SHADER_VALIDATION")
+}
+
 #[test]
 fn the_pipeline_cache_serves_a_later_device() -> Result<()> {
+    if validation_layers_on() {
+        eprintln!("skipped: a binary archive written under the Metal validation layers is not found by a later process");
+        return Ok(());
+    }
     let dir =
         std::env::temp_dir().join(format!("candle-core-pipeline-cache-{}", std::process::id()));
     let (device, metal) = metal()?;
@@ -93,6 +107,10 @@ fn the_pipeline_cache_serves_a_later_device() -> Result<()> {
 
 #[test]
 fn enabling_the_pipeline_cache_again_keeps_the_cache_that_is_open() -> Result<()> {
+    if validation_layers_on() {
+        eprintln!("skipped: a binary archive written under the Metal validation layers is not found by a later process");
+        return Ok(());
+    }
     let dir = std::env::temp_dir().join(format!("candle-core-cache-again-{}", std::process::id()));
     let (device, metal) = metal()?;
     let file = metal.enable_pipeline_cache(Some(&dir))?;
@@ -164,6 +182,10 @@ fn many_devices(count: usize, dir: Option<&std::path::Path>) {
 
 #[test]
 fn several_devices_write_their_pipeline_caches_to_one_directory() -> Result<()> {
+    if validation_layers_on() {
+        eprintln!("skipped: a binary archive written under the Metal validation layers is not found by a later process");
+        return Ok(());
+    }
     let dir = std::env::temp_dir().join(format!("candle-core-many-devices-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     // The devices are dropped one after the other by the threads that end (each writes its

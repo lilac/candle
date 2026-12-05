@@ -740,6 +740,21 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::Barrier;
 
+    /// Under the Metal validation layers (`MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`) Metal writes the
+    /// archive but a later process never finds a pipeline in it (measured: no hit of 13 pipelines, against
+    /// all of them without the layers), so the tests that expect a pipeline to be found again do not
+    /// apply there. (The cache is of no use under the layers, and harmless.)
+    macro_rules! skip_under_validation {
+        () => {
+            if crate::utils::get_env_bool("MTL_DEBUG_LAYER", false)
+                || crate::utils::get_env_bool("MTL_SHADER_VALIDATION", false)
+            {
+                eprintln!("skipped: a binary archive written under the Metal validation layers is not found by a later process");
+                return;
+            }
+        };
+    }
+
     thread_local! {
         /// Replaces the value of `CANDLE_METAL_PIPELINE_CACHE` for the kernels created on this
         /// thread (the process environment is shared by all the tests).
@@ -835,6 +850,7 @@ mod tests {
 
     #[test]
     fn a_second_kernels_finds_the_pipelines_of_the_first_in_the_file() {
+        skip_under_validation!();
         let dir = TempDir::new("reuse");
         let device = device();
         let first = Kernels::new();
@@ -934,6 +950,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_an_archive_is_replaced() {
+        skip_under_validation!();
         let dir = TempDir::new("garbage");
         let device = device();
         let first = Kernels::new();
@@ -974,6 +991,7 @@ mod tests {
     /// when the last write came after the libraries were released.
     #[test]
     fn the_archive_is_written_when_the_kernels_are_dropped() {
+        skip_under_validation!();
         let dir = TempDir::new("drop");
         let device = device();
         for round in 0..24u64 {
@@ -1002,6 +1020,7 @@ mod tests {
     /// still leaves its archive: it is written when the process exits.
     #[test]
     fn the_archive_is_written_when_the_process_exits() {
+        skip_under_validation!();
         let dir = TempDir::new("exit");
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -1044,6 +1063,7 @@ mod tests {
 
     #[test]
     fn several_threads_create_pipelines_that_a_later_run_finds() {
+        skip_under_validation!();
         let dir = TempDir::new("threads");
         let device = device();
         let kernels = Kernels::new();
@@ -1138,6 +1158,7 @@ mod tests {
     /// happens here, and the file holds the pipelines they have in common in the end.
     #[test]
     fn many_caches_written_at_the_same_time_in_one_process() {
+        skip_under_validation!();
         let device = device();
         let names = unary_names();
         for same_directory in [true, false] {
@@ -1244,6 +1265,7 @@ mod tests {
     /// not written yet and the thread that writes it.
     #[test]
     fn enabling_the_cache_again_keeps_the_one_that_is_open() {
+        skip_under_validation!();
         let dir = TempDir::new("again");
         let device = device();
         let kernels = Kernels::new();
@@ -1283,6 +1305,7 @@ mod tests {
     /// Enabling the cache for another directory writes the cache that is replaced first.
     #[test]
     fn enabling_another_directory_writes_the_cache_that_it_replaces() {
+        skip_under_validation!();
         let (first, second) = (TempDir::new("switch-a"), TempDir::new("switch-b"));
         let device = device();
         let kernels = Kernels::new();
@@ -1319,6 +1342,7 @@ mod tests {
     /// drops pipelines from an archive object that is serialized again and again.
     #[test]
     fn an_archive_that_is_written_many_times_loses_no_pipeline() {
+        skip_under_validation!();
         let dir = TempDir::new("rewrites");
         let device = device();
         let names = unary_names();
@@ -1358,6 +1382,7 @@ mod tests {
     /// new in it) is not an error.
     #[test]
     fn a_write_with_nothing_new_in_the_archive_is_not_an_error() {
+        skip_under_validation!();
         let dir = TempDir::new("nothing-new");
         let device = device();
         let library = Kernels::new().load_library(&device, Source::Unary).unwrap();
