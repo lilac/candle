@@ -80,6 +80,23 @@ fn bo(buffer: &Buffer) -> BufferOffset<'_> {
     }
 }
 
+/// The buffers among `buffers` that the hazard tracking of `encoder` was not told about since `clear_seen`: a read of a
+/// buffer that an earlier dispatch of the same encoder writes needs a barrier, and the encoder only puts one where its
+/// setters were told (a buffer bound through the raw encoder goes unordered, which no result of a product can show
+/// unless the timing is unlucky, because the weights, the norm weight and the bias of a model are written long
+/// before). Not an assertion: the encoder has to be ended before a failure unwinds through the test.
+fn untracked_buffers(
+    encoder: &crate::metal::ComputeCommandEncoder,
+    buffers: &[(&str, &Buffer)],
+) -> Vec<String> {
+    let state = encoder.state.borrow();
+    buffers
+        .iter()
+        .filter(|(_, buffer)| !state.knows(buffer.raw_ptr() as usize))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 /// SplitMix64.
 struct Rng(u64);
 
@@ -1299,34 +1316,65 @@ fn run_fused(
         q.n,
         q.k
     );
-    run(device, |encoder| match forced {
-        None => call_affine_matmul_t_fused(
-            device,
-            encoder,
-            kernels,
-            spec,
-            (m, q.n, q.k),
-            bo(&xb),
-            (bo(&w), bo(&s), bo(&b)),
-            bo(&outb),
-            fusion,
-            &args,
-        ),
-        Some(plan) => dispatch_matmul(
-            device,
-            &encoder,
-            kernels,
-            spec,
-            plan,
-            (m, q.n, q.k),
-            bo(&xb),
-            (bo(&w), bo(&s), bo(&b)),
-            None,
-            Some((fusion, &args)),
-            bo(&outb),
-            None,
-        ),
+    let mut untracked = Vec::new();
+    run(device, |encoder| {
+        let raw_encoder: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+        raw_encoder.state.borrow_mut().clear_seen();
+        let result = match forced {
+            None => call_affine_matmul_t_fused(
+                device,
+                encoder,
+                kernels,
+                spec,
+                (m, q.n, q.k),
+                bo(&xb),
+                (bo(&w), bo(&s), bo(&b)),
+                bo(&outb),
+                fusion,
+                &args,
+            ),
+            Some(plan) => dispatch_matmul(
+                device,
+                &encoder,
+                kernels,
+                spec,
+                plan,
+                (m, q.n, q.k),
+                bo(&xb),
+                (bo(&w), bo(&s), bo(&b)),
+                None,
+                Some((fusion, &args)),
+                bo(&outb),
+                None,
+            ),
+        };
+        if result.is_ok() {
+            let mut bound = vec![
+                ("activations", &xb),
+                ("weights", &w),
+                ("scales", &s),
+                ("biases", &b),
+                ("result", &outb),
+            ];
+            if fusion.norm {
+                bound.push(("norm weight", &nwb));
+            }
+            if fusion.bias {
+                bound.push(("bias", &biasb));
+            }
+            if fusion.residual && !in_place_residual {
+                bound.push(("residual", &resb));
+            }
+            untracked = untracked_buffers(raw_encoder, &bound);
+        }
+        result
     });
+    assert!(
+        untracked.is_empty(),
+        "{untracked:?} bound without telling the encoder: {spec:?} m={m} n={} k={} {fusion:?} {forced:?}",
+        q.n,
+        q.k
+    );
     let got = to_f64(spec.dtype, &outb, m * n_out);
     let rounds = match forced {
         Some(plan) => matches!(plan, Plan::Nax { .. } | Plan::NaxTile { .. }),
@@ -1477,6 +1525,95 @@ fn fused_work_matches_the_reference() {
         }
     }
     eprintln!("[affine fused] {cases} cases, worst error / allowed: {worst:.3}");
+}
+
+/// Every buffer that a fused product binds is known to the hazard tracking of its encoder, for every kernel that does
+/// fused work (the simdgroup-matrix kernel, the matrix-vector and the tile kernel of the neural accelerators), every
+/// fusion and every buffer the fusion adds (the norm weight, the bias, the residual): `run_fused` asserts it for each
+/// product that it runs (the other tests that go through it check it as well). The chain tests of `candle-nn` cannot
+/// see a binding that is left out for a buffer that is written long before (a weight of the model), nor for a buffer
+/// that the kernel reads late (a bias), because they depend on the timing; this does not. Without precompiled
+/// kernels or accelerators the kernels that are not there are not checked.
+#[test]
+fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0x40A9);
+    let mut products = 0;
+    let mut kernel_names = std::collections::BTreeSet::new();
+    for (bits, group_size, dtype) in [
+        (4usize, 64usize, DType::F16),
+        (8, 64, DType::F16),
+        (4, 64, DType::BF16),
+        (3, 32, DType::F32),
+    ] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        // (k a multiple of 64 and not of 128 for the tile kernel of the accelerators: the matrix-vector kernel does not
+        // apply to that one)
+        for (n, k) in [(96usize, 128usize), (128, 192)] {
+            let q = HostQ::random(&mut rng, spec, n, k);
+            for m in [1usize, 2, 4, 8, 17, 33, 49, 64, 100] {
+                for fusion in fusions() {
+                    let gated = fusion.act == AffineAct::GatedSilu;
+                    let n_out = fusion.out_columns(n);
+                    let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+                    let mut plans: Vec<Option<Plan>> = Vec::new();
+                    if affine_fused_matmul_supported(&device, spec, (m, n, k), &fusion) {
+                        plans.push(None);
+                    }
+                    if m <= if gated { 24 } else { 32 } {
+                        plans.push(Some(Plan::Mma {
+                            wk: 8,
+                            bn: if gated { 16 } else { 8 },
+                            tm: m.div_ceil(8),
+                        }));
+                    }
+                    if nax_in_use(&device) {
+                        for (wk, bn) in [(4usize, 32usize), (8, 32), (4, 16), (8, 16)] {
+                            if (gated && bn != 32) || (!gated && n_out % bn != 0) {
+                                continue;
+                            }
+                            plans.push(Some(Plan::Nax { wk, bn }));
+                        }
+                        // (no tile kernel for the norm and the gated activation; k is a multiple of 64)
+                        if !fusion.norm && !gated {
+                            for bm in [32usize, 64] {
+                                plans.push(Some(Plan::NaxTile { bm }));
+                            }
+                        }
+                    }
+                    for forced in plans {
+                        if forced.is_none() {
+                            kernel_names.insert(affine_fused_matmul_kernel_name(
+                                &device,
+                                spec,
+                                (m, n, k),
+                                &fusion,
+                            ));
+                        }
+                        // (asserts that the buffers are known, and that the result has the right size)
+                        let (got, _) =
+                            run_fused(&device, &kernels, &q, m, &fusion, false, forced, &p);
+                        assert_eq!(got.len(), m * n_out);
+                        products += 1;
+                    }
+                }
+            }
+        }
+    }
+    // (3240 products with the accelerators, 564 without: only the simdgroup-matrix kernels)
+    assert!(
+        products > if nax_in_use(&device) { 3000 } else { 500 },
+        "{products}"
+    );
+    eprintln!(
+        "[affine fused buffers] {products} products, the kernels the host chose: {kernel_names:?}"
+    );
 }
 
 /// The residual may be the buffer of the result (`y += x W^T`).

@@ -207,6 +207,10 @@ pub struct EncoderState {
     next_inputs: Vec<usize>,
     /// The dispatch being encoded needs a barrier before it.
     needs_barrier: bool,
+    /// Every buffer that was reported since `clear_seen`, whatever the segment: what a test asks
+    /// to know whether a kernel told the encoder about all the buffers that it binds.
+    #[cfg(test)]
+    seen: std::collections::HashSet<usize>,
 }
 
 impl Default for EncoderState {
@@ -223,7 +227,22 @@ impl EncoderState {
             next_outputs: Vec::with_capacity(8),
             next_inputs: Vec::with_capacity(8),
             needs_barrier: false,
+            #[cfg(test)]
+            seen: Default::default(),
         }
+    }
+
+    /// Forgets which buffers were reported (tests).
+    #[cfg(test)]
+    pub(crate) fn clear_seen(&mut self) {
+        self.seen.clear();
+    }
+
+    /// Whether a dispatch reported the buffer at `addr` since `clear_seen` (tests): every buffer
+    /// that a kernel binds has to be, or a read of what an earlier dispatch writes goes unordered.
+    #[cfg(test)]
+    pub(crate) fn knows(&self, addr: usize) -> bool {
+        self.seen.contains(&addr)
     }
 
     /// The dispatch that is being encoded reads the buffer at `addr`.
@@ -233,6 +252,8 @@ impl EncoderState {
             self.needs_barrier = true;
         }
         self.next_inputs.push(addr);
+        #[cfg(test)]
+        self.seen.insert(addr);
     }
 
     /// The dispatch that is being encoded writes the buffer at `addr`.
@@ -242,6 +263,8 @@ impl EncoderState {
             self.needs_barrier = true;
         }
         self.next_outputs.push(addr);
+        #[cfg(test)]
+        self.seen.insert(addr);
     }
 
     /// To be called right before a dispatch is encoded: returns whether a barrier has to be
@@ -271,6 +294,8 @@ impl EncoderState {
         self.next_outputs.clear();
         self.next_inputs.clear();
         self.needs_barrier = false;
+        #[cfg(test)]
+        self.seen.clear();
     }
 }
 

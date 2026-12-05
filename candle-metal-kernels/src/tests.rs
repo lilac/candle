@@ -1476,6 +1476,21 @@ fn where_cond_u32_f32() {
     assert_eq!(approx(results, 4), vec![-1.0f32, 2.0, -3.0, -4.0, 5.0, 6.0]);
 }
 
+/// The buffers among `buffers` that the hazard tracking of `encoder` was not told about since `clear_seen` (a buffer
+/// that the kernel reads and that was bound through the raw encoder gets no barrier after the dispatch that wrote it).
+/// Not an assertion: the encoder has to be ended before a failure unwinds through the test.
+fn untracked_gemm_buffers(
+    encoder: &crate::metal::CommandsGuard<'_>,
+    buffers: [(&str, &Buffer); 3],
+) -> Vec<String> {
+    let state = encoder.as_ref().state.borrow();
+    buffers
+        .into_iter()
+        .filter(|(_, buffer)| !state.knows(buffer.raw_ptr() as usize))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_mlx_gemm<T: Clone>(
     dtype: GemmDType,
@@ -1511,6 +1526,7 @@ fn run_mlx_gemm<T: Clone>(
     let output = device
         .new_buffer(length * core::mem::size_of::<T>(), options)
         .unwrap();
+    encoder.as_ref().state.borrow_mut().clear_seen();
     call_mlx_gemm(
         &device,
         &encoder,
@@ -1526,10 +1542,49 @@ fn run_mlx_gemm<T: Clone>(
         &output,
     )
     .unwrap();
+    let untracked = untracked_gemm_buffers(
+        &encoder,
+        [("lhs", &lhs), ("rhs", &rhs), ("output", &output)],
+    );
     drop(encoder);
     commands.wait_until_completed().unwrap();
+    assert!(
+        untracked.is_empty(),
+        "{untracked:?} bound without telling the encoder: {dtype:?} {:?}",
+        (b, m, n, k)
+    );
 
     read_to_vec(&output, length)
+}
+
+/// The encoder knows the buffers that are bound through its setters and not the one that is bound through the raw
+/// encoder: the check of the products (`knows`) can see a binding that the hazard tracking is not told about.
+#[test]
+fn the_encoder_knows_the_buffers_of_its_setters_and_not_the_others() {
+    use objc2_metal::MTLComputeCommandEncoder as _;
+    let device = device();
+    let commands = commands(&device);
+    let encoder = commands.command_encoder().unwrap();
+    let new = |n: usize| device.new_buffer(n * 4, RESOURCE_OPTIONS).unwrap();
+    let (input, output, raw, other) = (new(16), new(16), new(16), new(16));
+    let inner: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+    inner.state.borrow_mut().clear_seen();
+    inner.set_input_buffer(0, Some(&input), 0);
+    inner.set_output_buffer(1, Some(&output), 0);
+    unsafe { inner.raw.setBuffer_offset_atIndex(Some(raw.as_ref()), 0, 2) };
+    let known: Vec<bool> = {
+        let state = inner.state.borrow();
+        [&input, &output, &raw, &other]
+            .iter()
+            .map(|b| state.knows(b.raw_ptr() as usize))
+            .collect()
+    };
+    inner.state.borrow_mut().clear_seen();
+    let forgotten = !inner.state.borrow().knows(input.raw_ptr() as usize);
+    drop(encoder);
+    commands.wait_until_completed().unwrap();
+    assert_eq!(known, [true, true, false, false]);
+    assert!(forgotten);
 }
 
 #[test]
@@ -1705,6 +1760,7 @@ fn mlx_gemm_linear_layout_matches_reference() {
                 let lhs = new_buffer(&device, &lhs_bytes);
                 let rhs = new_buffer(&device, &rhs_bytes);
                 let output = device.new_buffer(b * m * n * 2, RESOURCE_OPTIONS).unwrap();
+                encoder.as_ref().state.borrow_mut().clear_seen();
                 call_mlx_gemm(
                     &device,
                     &encoder,
@@ -1720,8 +1776,17 @@ fn mlx_gemm_linear_layout_matches_reference() {
                     &output,
                 )
                 .unwrap();
+                let untracked = untracked_gemm_buffers(
+                    &encoder,
+                    [("lhs", &lhs), ("rhs", &rhs), ("output", &output)],
+                );
                 drop(encoder);
                 commands.wait_until_completed().unwrap();
+                assert!(
+                    untracked.is_empty(),
+                    "{untracked:?} bound without telling the encoder: {dtype:?} {:?}",
+                    (b, m, n, k)
+                );
                 let raw: Vec<u16> = read_to_vec(&output, b * m * n);
                 let got: Vec<f64> = raw
                     .iter()
@@ -1816,6 +1881,7 @@ fn precompiled_nax_gemm_gives_bit_identical_products() {
                 let lhs_buffer = new_buffer(&device, &lhs);
                 let rhs_buffer = new_buffer(&device, &rhs);
                 let output = device.new_buffer(b * m * n * 2, RESOURCE_OPTIONS).unwrap();
+                encoder.as_ref().state.borrow_mut().clear_seen();
                 call_mlx_gemm(
                     &device,
                     &encoder,
@@ -1831,8 +1897,21 @@ fn precompiled_nax_gemm_gives_bit_identical_products() {
                     &output,
                 )
                 .unwrap();
+                let untracked = untracked_gemm_buffers(
+                    &encoder,
+                    [
+                        ("lhs", &lhs_buffer),
+                        ("rhs", &rhs_buffer),
+                        ("output", &output),
+                    ],
+                );
                 drop(encoder);
                 commands.wait_until_completed().unwrap();
+                assert!(
+                    untracked.is_empty(),
+                    "{untracked:?} bound without telling the encoder: {dtype:?} {:?}",
+                    (b, m, n, k)
+                );
                 read_to_vec(&output, b * m * n)
             };
             assert_eq!(
