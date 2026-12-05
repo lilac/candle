@@ -106,6 +106,27 @@ instead of having the system compile them, whatever the state of the system's sh
 off unless asked for. It does not help with libraries compiled from source (the AIR comes first),
 which is why it complements the `aot` feature and does not replace it.
 
+Any number of `Kernels` (every `Device::new_metal` of candle makes one) can have the cache on the same
+directory in one process:
+
+* Metal cannot write two binary archives at the same time in one process: it fails, and with four
+  writers or more it crashes in `objc_retain` inside `-[_MTLBinaryArchive airntSerializeToURL:...]`,
+  whether the files are the same or not. Everything that adds to an archive, loads one or writes one
+  is done under one lock for the whole process, and one thread writes the archives of all the caches
+  (when the additions pause, when a `Kernels` is dropped, when the process exits normally); it sleeps
+  while nothing is pending. The caches of several devices on one file end up as the file of the one
+  that wrote last (what they have in common is in it).
+* Asking again for the cache of the directory that is open (`enable_pipeline_cache` again, which a
+  program with several parts that want the cache on can do without knowing about each other) changes
+  nothing; another directory replaces the cache after the replaced one has been written; the
+  environment's choice never replaces a cache that was chosen explicitly.
+* Metal drops pipelines from an archive object that it serializes again and again (126 pipelines,
+  written after every 3: 73 to 89 of them left after 42 writes), so the cache replaces its archive
+  after every write by one that it loads from the file that was written. A write of an archive that
+  has nothing new in it is not an error (Metal then moves its last file, which is gone: "no such file").
+* A write that was interrupted leaves a temporary file and a `<uuid>.metallib` in the directory;
+  they are deleted when a cache is opened and they are 10 minutes old.
+
 ### What it buys
 
 All numbers: Apple M5 Max, every run in a process of its own started from a freshly copied binary,
@@ -113,10 +134,11 @@ All numbers: Apple M5 Max, every run in a process of its own started from a fres
 repetition). "Cold" is `MTL_SHADER_CACHE_SIZE=0`: the process does not use the system's shader cache at
 all (the first launch after an update, or after the cache was emptied); "warm" is the cache as it is,
 filled by a run of the same variant 8 s earlier. Medians of 3 runs (2 for the engines other than the
-Pinyin model).
+first model).
 
-First forward passes of the 12 layer Pinyin model of Chime (`kit_bench cold`: a prefill and beam steps
-of 1, 8 and 12 beams, the exact head, a candidate pass; 8 libraries, 34 pipelines):
+First forward passes of a 12 layer Qwen3 type model (1024 wide, 16 and 8 heads, 4 bit weights, f16; the
+first forward passes of its benchmark: a prefill of 11 tokens, beam steps of 1, 8 and 12 rows, the
+exact head, a candidate pass; 8 libraries, 34 pipelines):
 
 | variant | cold | warm |
 |---|---:|---:|
@@ -128,16 +150,33 @@ of 1, 8 and 12 beams, the exact head, a candidate pass; 8 libraries, 34 pipeline
 | no `aot`, `prewarm` | 3918 ms | 7.8 ms |
 | no `aot`, file of GPU code (second launch) | 5702 ms | 16.5 ms |
 
-The other engines of Chime, cold, before / `aot` / `aot` + `prewarm` / + file of GPU code:
+A paired run of the final build against the previous revision of this work (interleaved, cold, four
+repetitions, the GPU quiet probe passed before each, M5 Max, `with-bench-lock`) gives the first forward passes
+in 400 ms against 495 ms with `aot`, 129 against 126 with `prewarm` as well, 126 against 135 with the file of GPU code
+(second launch) and 25.6 against 29.1 with all three: the writer that writes the pipeline caches of all the devices of a
+process one at a time did not make anything slower. An earlier measurement of the final build, at a time when every
+phase of a run took about twice as long (reading and uploading the weights, which compiles nothing, 101 to 148 ms
+instead of 75 to 102), gave 837 ms, 326 ms, 181 ms and 61 ms for the four variants above and 15.2 s for the libraries compiled
+at first use (`CANDLE_METAL_ENABLE_AOT=0`, 6.0 to 15.7 s): the ratios are those of the table, the absolute times
+depend on what else the machine is doing. The first launch with the file costs more than the following ones when the
+system's cache is not used, as in this cold state: 1.9 s instead of 0.84 s with `aot` alone, because every pipeline is
+compiled twice, once for the process and once more when it is added to the file; a cache that works serves the
+second one (+6 ms in the measurement with the system's cache as it is).
+
+A product of a quantized format that the build did not compile ahead of time compiles its libraries when it
+is first computed: 187 to 273 ms with 2 or 3 libraries from source, instead of 20 to 25 ms with none, for each of seven
+formats on a fresh device (cold, medians of 3).
+
+The other models of the same program, cold, before / `aot` / `aot` + `prewarm` / + file of GPU code:
 
 | engine (what is timed) | before | `aot` | + `prewarm` | + file |
 |---|---:|---:|---:|---:|
-| Pinyin LM, `chime bench` of one query, process start to result | 6665 ms | 1401 ms | 806 ms | 705 ms |
+| 12 layer model, a command line run of one query, process start to result | 6665 ms | 1401 ms | 806 ms | 705 ms |
 | (its first query alone) | 166 ms | 166 ms | 32 ms | 32 ms |
-| edit tagger, test process | 10991 ms | 1476 ms | 964 ms | 883 ms |
-| rewrite 1.7B, load | 7137 ms | 614 ms | 377 ms | 338 ms |
+| 6 layer bidirectional tagger (f32), test process | 10991 ms | 1476 ms | 964 ms | 883 ms |
+| 1.7B decoder (bf16 scales, f32), load | 7137 ms | 614 ms | 377 ms | 338 ms |
 | (its first request, time to first token) | 103 ms | 99 ms | 43 ms | 41 ms |
-| audio tower, libraries + pipelines (sum of the times) | 9597 ms | 823 ms | | 115 ms (`aot` + file) |
+| 24 layer audio encoder (convolutions and transformer), libraries + pipelines (sum of the times) | 9597 ms | 823 ms | | 115 ms (`aot` + file) |
 
 (The process times include about half a second that the system needs to start a binary it has not seen
 before, 0.1 s more for the 14 MB of libraries in it, and the loading of the models.) With the system's
@@ -145,7 +184,7 @@ shader cache in the state it happens to be in, a run that finds everything in it
 variant (the first row's warm column); the precompiled libraries make a start independent of that
 state.
 
-A Metal System Trace of the cold start of the Pinyin model shows where the time goes: 6.0 s of library
+A Metal System Trace of the cold start of the first model shows where the time goes: 6.0 s of library
 compiles (`reduce.metal` 3.09 s, `scaled_dot_product_attention.metal` 1.67 s, `binary.metal` 0.38 s, the
 five others 0.04 to 0.16 s) and 0.32 s for the GPU code of the 34 pipelines; the process itself uses 61
 ms of CPU in the 5.9 s (a Time Profiler run), the rest is waiting for the system's compiler service. With
@@ -154,11 +193,46 @@ other (0.36 s), on 8 threads (0.10 s) or from the file (0.09 s). Without them `p
 compiles of the libraries at the same time (3.9 s: `reduce.metal` takes 3.2 s by itself), and the file
 does nothing, because a library has to exist before a pipeline can be looked up in it.
 
+### Steady state
+
+The libraries that the build compiles are for Metal 3.1 and macOS 14, which is what makes them load on
+every system the crate runs on, while the run time compiler of a newer system uses its newest language
+version by default. The AIR of the two differs in one operand: the scope of `air.simdgroup.barrier`
+is written 1 by Metal 3.1 and 4 by Metal 4.0 for the same source line (`simdgroup_barrier(mem_flags::mem_none)`
+gives `(0, 1)` and `(0, 4)`; an earlier analysis found 509 call sites, in `reduce.metal` and `scaled_dot_product_attention.metal`, and
+nothing else that differs). Whether that costs anything once the kernels exist was measured with one
+binary, run with its precompiled libraries (A) and with `CANDLE_METAL_ENABLE_AOT=0` (B: the same
+libraries compiled from the same sources when they are first used), alternating A and B in
+every repetition, on the step of a 12 layer transformer (4 bit weights, f16, 12 layers, a head over 32
+rows, one readback: 300 timed steps after 40 warm-up, KV length 16 and 64, 1 row, 8 rows of one
+parent, 12 and 18 rows of different parents). Five repetitions that the GPU quiet probe passed before
+and after (37 were discarded: the machine was busy), M5 Max, under `with-bench-lock`:
+
+| rows of the step (KV 16 / KV 64) | A/B of the p50 | A/B of the p10 |
+|---|---|---|
+| 1 row | 1.011 / 1.044 | 1.011 / 1.034 |
+| 8 rows, one parent | 1.078 / 0.982 | 1.082 / 0.993 |
+| 12 rows | 0.938 / 0.914 | 0.995 / 0.926 |
+| 18 rows | 0.969 / 0.883 | 0.908 / 0.914 |
+
+The median over the rows is 0.975 (p50) and 0.994 (p10): there is no systematic difference between the
+two, and none at all in the quietest repetition (load 2.9, probe 141 / 154 us), where every row is within
+0.989 to 1.011. The other four repetitions scatter by 10 to 30 % in both directions (another program was
+using the GPU), which is also what puts the 1 row cells of the table 1 to 4 % above 1: from repetition
+to repetition they range from 0.92 to 1.06 (KV 16) and from 0.90 to 1.10 (KV 64). An in-process
+comparison of single kernels (reductions, softmax and attention at 1 to 12 rows; an earlier measurement,
+not under the lock) found no difference either (ratios 0.89 to 1.10, a spread of the same
+size). What is claimed is therefore the modest thing: not measurably slower than what the run time
+compiler makes of the same sources, at the precision of these measurements (a few percent), not "the
+same".
+
 ### What still compiles at run time
 
 * every library, when the crate was built without the feature or without the Metal compiler, or
   with `CANDLE_METAL_ENABLE_AOT=0` or `CANDLE_METAL_ENABLE_FAST_MATH=0`;
 * the specializations of the affine kernels, and the sources, that the build was told not to
-  compile;
+  compile (see `candle_nn::affine::precompiled_metal_formats()` for what a binary has);
+* the sources for the neural accelerators (`*_nax.metal`: Metal 4, macOS 26), which are never compiled
+  by the build, see above;
 * the GPU code of a pipeline that is neither in the system's shader cache nor in the file of the
   pipeline cache, when it is first created (use `prewarm` to take it off the critical path).
