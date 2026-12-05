@@ -3025,3 +3025,69 @@ test_device!(
     fused_errors_and_edges_cuda,
     fused_errors_and_edges_metal
 );
+
+/// A system whose compiler cannot build the neural-accelerator kernels (`CANDLE_METAL_NAX_FAIL_BUILD=1` fakes that;
+/// the test runs itself in a process of its own with the variable set, since the process remembers the failure): a
+/// fused product that only those kernels cover (more rows than the other fused kernels take) is done by separate
+/// operations, with the result of `matmul_t_composed`, and the products after it do not try the kernels again.
+#[cfg(feature = "metal")]
+#[test]
+fn fused_runs_the_separate_operations_when_the_accelerator_kernels_do_not_build() -> Result<()> {
+    const NAME: &str =
+        "fused_runs_the_separate_operations_when_the_accelerator_kernels_do_not_build";
+    let device = Device::new_metal(0)?;
+    let Device::Metal(metal) = &device else {
+        unreachable!("a Metal device")
+    };
+    if !candle_metal_kernels::nax_supported(metal.metal_device()) {
+        eprintln!(
+            "[affine nax fallback] skipped: no neural accelerators here (or they are disabled)"
+        );
+        return Ok(());
+    }
+    if std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe()?)
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env("CANDLE_METAL_NAX_FAIL_BUILD", "1")
+            .output()?;
+        assert!(
+            out.status.success(),
+            "the process with the failing build:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return Ok(());
+    }
+    let mut rng = Rng(41);
+    let q = random_q(&mut rng, 192, 256, 4, 64, DType::F16, &device)?;
+    let x = random_tensor(&mut rng, &[100, 256], DType::F16, &device)?;
+    let bias = random_tensor(&mut rng, &[192], DType::F16, &device)?;
+    let residual = random_tensor(&mut rng, &[100, 192], DType::F16, &device)?;
+    let fusion = Fusion::new()
+        .bias(&bias)
+        .activation(Activation::GeluErf)
+        .residual(&residual);
+    assert!(
+        q.fused_kernel_available(&x, &fusion),
+        "before: the neural-accelerator kernel fuses 100 rows"
+    );
+    let y = q.matmul_t_fused(&x, &fusion)?;
+    assert!(
+        !q.fused_kernel_available(&x, &fusion),
+        "after: the failure is remembered, there is no fused kernel for 100 rows"
+    );
+    let want = q.matmul_t_composed(&x, &fusion)?;
+    assert_eq!(
+        to_f64(&y.to_device(&Device::Cpu)?)?,
+        to_f64(&want.to_device(&Device::Cpu)?)?,
+        "the separate operations ran, on the other kernels"
+    );
+    // The plain product and a product with fewer rows (the other fused kernel) work as before.
+    let plain = q.matmul_t(&x)?;
+    assert_eq!(plain.dims(), &[100, 192]);
+    let few = random_tensor(&mut rng, &[8, 256], DType::F16, &device)?;
+    let y = q.matmul_t_fused(&few, &Fusion::new().bias(&bias))?;
+    assert_eq!(y.dims(), &[8, 192]);
+    eprintln!("[affine nax fallback] ok");
+    Ok(())
+}

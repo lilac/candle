@@ -194,7 +194,14 @@ impl AffineQTensor {
         }
         if self.has_fused_kernel(x, m, fusion) {
             #[cfg(feature = "metal")]
-            return super::metal::matmul_t_fused(self, x, m, fusion);
+            match super::metal::matmul_t_fused(self, x, m, fusion) {
+                Ok(y) => return Ok(y),
+                // The kernel was one of the neural accelerators and its source does not build on this system
+                // (the failure is remembered): the product has no fused kernel from now on, the separate
+                // operations do it.
+                Err(_) if !self.has_fused_kernel(x, m, fusion) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.matmul_t_composed(x, fusion)
     }

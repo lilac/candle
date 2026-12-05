@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::kernels::affine_quantized::{
-    dispatch_matmul, nax_choice, nax_tile_plan, splitk_plan, Plan, Rows,
+    dispatch_matmul, nax_choice, nax_tile_plan, reset_nax_failed, splitk_plan, Plan, Rows,
 };
 use crate::metal::{Commands, ResidencySet};
 use core::ffi::c_void;
@@ -1806,6 +1806,132 @@ fn nax_f32_products_are_tf32() {
             "{plan:?} m={m}: relative error {relative:e}"
         );
     }
+}
+
+/// What happens on a system whose compiler cannot build the neural-accelerator kernels (`CANDLE_METAL_NAX_FAIL_BUILD=1`
+/// fakes that; the test runs itself in a process of its own with the variable set, since the process remembers the
+/// failure): the product that finds out runs on the other kernels (within the bound of kernels that do not round the
+/// weights), the failure is remembered and the products after it are planned without the accelerators; a fused product
+/// that only the accelerators cover gives an error that tells the caller to run the separate operations.
+#[test]
+fn nax_falls_back_when_its_kernels_do_not_build() {
+    let device = device();
+    if !nax_supported(&device) {
+        eprintln!(
+            "[affine nax fallback] skipped: no neural accelerators here (or they are disabled)"
+        );
+        return;
+    }
+    if std::env::var_os("CANDLE_METAL_NAX_FAIL_BUILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "affine_quantized_tests::nax_falls_back_when_its_kernels_do_not_build",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CANDLE_METAL_NAX_FAIL_BUILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "the process with the failing build:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let kernels = Kernels::new();
+    let mut rng = Rng(32);
+    let spec = AffineQuantSpec {
+        bits: 4,
+        group_size: 64,
+        dtype: DType::F16,
+        scale_dtype: DType::F16,
+    };
+    let q = HostQ::random(&mut rng, spec, 128, 256);
+    let is_nax =
+        |m: usize| affine_matmul_t_kernel_name(&device, spec, (m, 128, 256)).contains("_nax");
+    // The matrix-vector kernel and the tile kernel are the host's choice; both fail, the product still comes out.
+    for m in [8usize, 64] {
+        reset_nax_failed();
+        assert!(
+            nax_supported(&device) && is_nax(m),
+            "m={m}: the host chooses a NAX kernel"
+        );
+        check_matmul(&mut rng, &device, &kernels, &q, m);
+        assert!(!nax_supported(&device), "m={m}: the failure is remembered");
+        assert!(!is_nax(m), "m={m}: the next product is planned without NAX");
+        check_matmul(&mut rng, &device, &kernels, &q, m);
+    }
+    // The fused matrix-vector kernel falls back to the fused kernel of the other generations.
+    reset_nax_failed();
+    let fusion = AffineFusion {
+        norm: true,
+        act: AffineAct::GatedSilu,
+        ..AffineFusion::default()
+    };
+    assert!(
+        affine_fused_matmul_kernel_name(&device, spec, (8, 128, 256), &fusion).contains("_nax")
+    );
+    check_fused(&mut rng, &device, &kernels, &q, 8, &fusion, false);
+    assert!(!nax_supported(&device));
+    assert!(
+        !affine_fused_matmul_kernel_name(&device, spec, (8, 128, 256), &fusion).contains("_nax")
+    );
+    // A fused product with more rows than the other fused kernels take: an error, the caller composes the operations.
+    reset_nax_failed();
+    let fusion = AffineFusion {
+        bias: true,
+        act: AffineAct::GeluErf,
+        residual: true,
+        ..AffineFusion::default()
+    };
+    let m = 100;
+    assert!(affine_fused_matmul_supported(
+        &device,
+        spec,
+        (m, q.n, q.k),
+        &fusion
+    ));
+    let p = FusedProblem::random(&mut rng, spec, m, q.k, q.n);
+    let (w, s, b) = q.buffers(&device);
+    let xb = from_f64(spec.dtype, &device, &p.x);
+    let biasb = from_f64(spec.dtype, &device, &p.bias);
+    let resb = from_f64(spec.dtype, &device, &p.residual);
+    let outb = zero_buffer(&device, m * q.n * dtype_size(spec.dtype));
+    let args = AffineFusionArgs {
+        norm_weight: None,
+        norm_eps: p.eps,
+        bias: Some(bo(&biasb)),
+        residual: Some(bo(&resb)),
+    };
+    let result = COMMANDS.with(|commands| {
+        let result = {
+            let encoder = commands.command_encoder().unwrap();
+            call_affine_matmul_t_fused(
+                &device,
+                &encoder,
+                &kernels,
+                spec,
+                (m, q.n, q.k),
+                bo(&xb),
+                (bo(&w), bo(&s), bo(&b)),
+                bo(&outb),
+                &fusion,
+                &args,
+            )
+        };
+        commands.wait_until_completed().unwrap();
+        result
+    });
+    let error = result.expect_err("no kernel is left for this product");
+    assert!(error.to_string().contains("do not build"), "{error}");
+    assert!(
+        !affine_fused_matmul_supported(&device, spec, (m, q.n, q.k), &fusion),
+        "after the failure the product is no longer asked for"
+    );
+    eprintln!("[affine nax fallback] ok");
 }
 
 /// Which tile the host chooses, where the tile kernel does not apply, and where it takes over from the

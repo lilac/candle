@@ -57,6 +57,28 @@
 //! The kernels that run the fused work around the product (norm, bias, activation, residual, see
 //! [`AffineFusion`]) are the simdgroup-matrix kernel and the NAX ones.
 //!
+//! # How the neural-accelerator kernels are built and loaded
+//!
+//! `affine_quantized_nax.metal` and `gemm_nax.metal` need Metal 4 (`MetalPerformancePrimitives`, the language
+//! version 4.0) and are never loaded on a GPU or system that cannot run them: [`nax_supported`] is true only for
+//! a GPU whose architecture name says generation 17 or later (M5 and later), on macOS 26.2 or later (the system is
+//! asked at run time, `objc2::available!`; the crate builds and runs on older systems and older GPUs), unless
+//! `CANDLE_METAL_DISABLE_NAX=1` or [`set_nax_override`] switched them off. Like every other source they are
+//! compiled from their text on the first use of a specialization (`newLibraryWithSource`, with the language
+//! version set to 4.0 for these two sources), one library per `(bits, group_size, dtype, scale_dtype)` of the
+//! affine kernels and one per activation type of the dense kernel, and a pipeline per kernel configuration and
+//! function constants (the fused work and the partial tiles are function constants). A build that compiles the
+//! sources ahead of time for `metal3.1` (the oldest language version with `bfloat`, which loads on macOS 14)
+//! cannot include these two sources: they stay compiled at run time, or are compiled for `metal4.0` and macOS 26
+//! into libraries that are created only where [`nax_supported`] says so.
+//!
+//! If the system rejects the source or a kernel of it (`LoadLibraryError`, `FailedToCreatePipeline`,
+//! `LoadFunctionError` on the first use), the failure is remembered by the process ([`nax_supported`] is false from
+//! then on), the product that found out runs on the other kernels and so do all the later ones; the fused
+//! kernels that only the accelerators cover (more rows than the other fused kernels take) give an error that
+//! `candle_nn::affine` answers with the separate operations. `CANDLE_METAL_NAX_FAIL_BUILD=1` fakes such a
+//! failure at the first use (for tests and by hand).
+//!
 //! Tried and dropped (with the dependent-chain benchmarks of `examples/affine_benchmarks.rs`, MLX's
 //! kernels compiled in the same process): tiles of 64 x 32, 32 x 64 and 64 x 64 for the tile kernel
 //! (1.7 to 20 times slower), a K step of 64 instead of 32 (not faster), an activation tile in `f32`
@@ -393,6 +415,27 @@ pub fn set_nax_override(enabled: Option<bool>) {
 /// Remembers that the neural-accelerator kernels do not build here (see [`nax_supported`]).
 pub(crate) fn mark_nax_failed() {
     NAX_FAILED.store(true, Ordering::Relaxed);
+}
+
+/// Forgets that the neural-accelerator kernels failed to build (tests).
+#[cfg(test)]
+pub(crate) fn reset_nax_failed() {
+    NAX_FAILED.store(false, Ordering::Relaxed);
+}
+
+/// The error of a source that does not build, if the environment variable `CANDLE_METAL_NAX_FAIL_BUILD` asks for
+/// one: the first use of the neural-accelerator kernels of the process then fails like a source that the system's
+/// compiler rejects, so that what happens on a system that cannot build them (the products run on the other
+/// kernels, see [`nax_supported`]) can be tried here, in tests or by hand.
+pub(crate) fn injected_nax_build_failure() -> Option<MetalKernelError> {
+    static FAIL: OnceLock<bool> = OnceLock::new();
+    FAIL.get_or_init(|| crate::utils::get_env_bool("CANDLE_METAL_NAX_FAIL_BUILD", false))
+        .then(|| {
+            MetalKernelError::LoadLibraryError(
+                "CANDLE_METAL_NAX_FAIL_BUILD is set: the source of the neural-accelerator kernels does not build"
+                    .to_string(),
+            )
+        })
 }
 
 /// What [`set_allow_tf32`] says: 0 follows the environment, 1 allows, 2 forbids.
@@ -901,9 +944,15 @@ fn dispatch_with_fallback(
     out: BufferOffset,
     workspace: Option<&Buffer>,
 ) -> Result<(), MetalKernelError> {
-    let result = dispatch_matmul(
-        device, ep, kernels, spec, plan, mnk, x, weights, rows, fusion, out, workspace,
-    );
+    let injected = matches!(plan, Plan::Nax { .. } | Plan::NaxTile { .. })
+        .then(injected_nax_build_failure)
+        .flatten();
+    let result = match injected {
+        Some(error) => Err(error),
+        None => dispatch_matmul(
+            device, ep, kernels, spec, plan, mnk, x, weights, rows, fusion, out, workspace,
+        ),
+    };
     match result {
         Err(
             MetalKernelError::LoadLibraryError(_)

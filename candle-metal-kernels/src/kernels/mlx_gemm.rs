@@ -1,4 +1,6 @@
-use crate::kernels::affine_quantized::{mark_nax_failed, nax_supported};
+use crate::kernels::affine_quantized::{
+    injected_nax_build_failure, mark_nax_failed, nax_supported,
+};
 use crate::metal::{Buffer, ComputeCommandEncoder, Device, MetalDeviceType};
 use crate::utils::{EncoderProvider, Input};
 use crate::{
@@ -748,16 +750,20 @@ pub fn call_mlx_gemm(
         },
     };
     if let Some(tile) = nax_gemm_tile(device, &nax) {
-        match call_nax_gemm(
-            device,
-            &ep,
-            kernels,
-            tile,
-            &nax,
-            (lhs_buffer, lhs_offset),
-            (rhs_buffer, rhs_offset),
-            output,
-        ) {
+        let attempt = match injected_nax_build_failure() {
+            Some(error) => Err(error),
+            None => call_nax_gemm(
+                device,
+                &ep,
+                kernels,
+                tile,
+                &nax,
+                (lhs_buffer, lhs_offset),
+                (rhs_buffer, rhs_offset),
+                output,
+            ),
+        };
+        match attempt {
             Err(
                 MetalKernelError::LoadLibraryError(_)
                 | MetalKernelError::FailedToCreatePipeline(_)
