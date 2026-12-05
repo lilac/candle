@@ -209,13 +209,13 @@ mod tests {
         assert_eq!(from_source.stats().aot_libraries, 0);
     }
 
-    /// Where the accelerators cannot be used the second table is not looked at: a library of a source
-    /// for them is compiled from source (the gate is [`crate::nax_supported`], which the test cannot
-    /// switch without affecting the other tests of the process, so it looks at what the gate does
-    /// with the answer).
+    /// Where the accelerators cannot be used the second table is not looked at: a library of a source for them is
+    /// compiled from source (here: `CANDLE_METAL_DISABLE_NAX=1`, in a process of its own, the gate that a GPU of an
+    /// older generation or a system before macOS 26.2 closes in the same way; this machine can still compile the
+    /// source), and nothing is loaded from the table, nor rejected. Without a second table in the build there is
+    /// nothing to check.
     #[test]
     fn the_metal4_libraries_are_inert_without_accelerators() {
-        let device = Device::system_default().unwrap();
         // every Metal 4 source is behind the gate, the others are not
         for source in Source::ALL {
             assert_eq!(
@@ -224,20 +224,48 @@ mod tests {
                 "{source:?}"
             );
         }
-        if accelerators_in_use(&device) || LIBRARIES_METAL4.is_empty() {
-            eprintln!("accelerators in use here (or no Metal 4 libraries): the inert case is not this system");
+        if LIBRARIES_METAL4.is_empty() {
+            eprintln!("no precompiled Metal 4 libraries in this build, nothing to check");
             return;
         }
-        // (a system without them: nothing is loaded from the table, the source is compiled, or fails
-        // to compile where the system cannot, and either way no precompiled data is rejected)
+        if std::env::var_os("CANDLE_METAL_TEST_ISOLATED").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "aot::tests::the_metal4_libraries_are_inert_without_accelerators",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("CANDLE_METAL_DISABLE_NAX", "1")
+                .env("CANDLE_METAL_TEST_ISOLATED", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "the process with the accelerators off:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let device = Device::system_default().unwrap();
+        assert!(!nax_supported(&device));
         let kernels = Kernels::with_aot(true);
+        // (the source of the dense kernel compiles on a system that has Metal 4; on one that has not, this
+        // fails like it always did, which is not what is looked at here)
         let _ = kernels.load_library_with_defines(
             &device,
             Source::GemmNax,
             Some("#define GEMM_T half\n"),
         );
-        assert_eq!(kernels.stats().aot_libraries, 0);
-        assert_eq!(kernels.stats().aot_rejected, 0);
+        let stats = kernels.stats();
+        assert_eq!(stats.aot_libraries, 0, "{stats:?}");
+        assert_eq!(stats.aot_rejected, 0, "{stats:?}");
+        // the other table is used as before
+        kernels
+            .load_library(&device, Source::Unary)
+            .expect("the library of a source of the first table");
+        assert_eq!(kernels.stats().aot_libraries, 1);
     }
 
     /// The build compiles what `CANDLE_METAL_AOT_AFFINE` asks for (the default list when it is not
