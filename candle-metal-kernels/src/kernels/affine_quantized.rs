@@ -420,11 +420,14 @@ static NAX_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// in the process.
 pub fn nax_supported(device: &Device) -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
+    // The cheap and certain answers first: the system version is asked before the device is, so that
+    // a system that is too old for the accelerators never sends `architecture` to its GPU, and a
+    // platform that `available!` does not list (iOS, tvOS, ...) is a plain no.
     nax_not_disabled(NAX_OVERRIDE.load(Ordering::Relaxed), || {
         *DISABLED.get_or_init(|| crate::utils::get_env_bool("CANDLE_METAL_DISABLE_NAX", false))
     }) && !NAX_FAILED.load(Ordering::Relaxed)
-        && gpu_generation(device).0 >= 17
         && objc2::available!(macos = 26.2)
+        && gpu_generation(device).0 >= 17
 }
 
 /// Whether the accelerators are allowed: the override (1 on, 2 off), else the environment.
