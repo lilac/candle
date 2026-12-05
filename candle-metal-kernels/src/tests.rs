@@ -4053,7 +4053,7 @@ fn precompiled_kernels_give_bit_identical_results() {
     });
 }
 
-/// What one step of the ragged decode attention (chime/o4-attn) is run on: the head layout, the
+/// What one step of the ragged decode attention is run on: the head layout, the
 /// rows (new tokens that extend a sequence of `old` positions of the cache), and whether the
 /// q / k norms are applied.
 struct RaggedCase {
@@ -4242,8 +4242,8 @@ fn run_ragged_attention<T: Copy>(case: &RaggedCase, convert: impl Fn(f32) -> T) 
 }
 
 /// The three kernels of the ragged decode attention (`sdpa_ragged`, `qk_norm_rope_kv_append`,
-/// `qk_rope_sdpa_ragged`), which `chime/o4-attn` added after the ahead-of-time libraries of
-/// `chime/o5-aot` were written, give bit for bit the same results as precompiled libraries and as
+/// `qk_rope_sdpa_ragged`), which were added after the ahead-of-time libraries were written, give
+/// bit for bit the same results as precompiled libraries and as
 /// libraries compiled from source (without precompiled libraries this compares the source with
 /// itself): the production layout (16 query heads over 8 key / value heads of 128, f16), a
 /// cache long enough for several simdgroups per row (bf16, 4 query heads per key / value head)

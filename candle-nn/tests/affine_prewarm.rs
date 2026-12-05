@@ -4,8 +4,8 @@
 //!
 //! The pipelines of the products are looked up by the text of their preprocessor definitions (the
 //! bit width, the group size, the types), which the dispatch keeps in a table of strings that live
-//! for the whole program (`chime/o1-encoder`), while a manifest read from a file makes its own
-//! copy of every text before it creates the pipeline (`chime/o5-aot`): a pipeline that the
+//! for the whole program, while a manifest read from a file makes its own copy of every text
+//! before it creates the pipeline: a pipeline that the
 //! prewarm created is found by the dispatch only if the two are the same key, which nothing but a
 //! first step that compiles again would show.
 
