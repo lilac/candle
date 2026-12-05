@@ -58,9 +58,9 @@
 //!   3 to 4 times the 32 x 32 tile kernel (which MLX's `qmm_t` equals).
 //!
 //! The kernels that run the fused work around the product (norm, bias, activation, residual, see
-//! [`AffineFusion`]) are the simdgroup-matrix kernel and the NAX ones. The norm of the NAX kernels is
-//! applied to the decoded weights (and the sum), not to the activations, so that its result does not
-//! depend on the size of the activations (see [`AffineFusion`]).
+//! [`AffineFusion`]) are the simdgroup-matrix kernel and the NAX ones. The norm of the NAX kernels never
+//! rounds `x * norm_weight`, so that its result does not depend on the size of the activations (see
+//! [`AffineFusion`]).
 //!
 //! # How the neural-accelerator kernels are built and loaded
 //!
@@ -569,6 +569,11 @@ const NAX_MAX_ROWS: usize = 256;
 /// kernels were not measured against that).
 const NAX_FUSED_MAX_ROWS: usize = 128;
 
+/// The matrix-vector kernel normalizes the activations first (`norm_first` of the kernel: a pass over them before the
+/// multiplies) for more rows than this, one tile of its 16 rows: where the weights are decoded for several tiles, scaling
+/// the decoded weights by the norm weight, which is the way for one tile, costs more than that pass.
+const NAX_NORM_FIRST_ROWS: usize = 16;
+
 /// The fewest rows for which the NAX tile kernel is considered (below, its 32 rows per tile are mostly empty).
 const NAX_TILE_MIN_ROWS: usize = 32;
 
@@ -825,11 +830,15 @@ impl AffineAct {
 /// but the range of the type (a value of 3000 in a row of 1024 times a norm weight of 100 is 300000,
 /// beyond the 65504 of `f16`, and the rows of a model's residual stream and the weights of its norms
 /// reach such sizes), where the normalized value times the weight is at most `sqrt(k)` times the weight. The
-/// simdgroup-matrix kernel multiplies in `f32`; the neural-accelerator kernels (which multiply in the
-/// activation type) take `x` as it is, multiply the decoded weights by the norm weight and scale the sum
-/// by `1 / rms` at the end. Activations of any size that `f16` can hold therefore give the finite
-/// result of the separate norm and product. The one bound that remains is a property of the
-/// parameters, not of the data: on the accelerators the decoded weights times the norm weight must be
+/// simdgroup-matrix kernel multiplies in `f32`. The neural-accelerator kernels, which multiply in the
+/// activation type, normalize the activations first for more than 16 rows (a pass over them sums the
+/// squares, and they enter the multiplies as `x / rms * norm_weight`, rounded once like the separate
+/// norm's result) and for up to 16 rows (one tile) take them as they are, multiply the decoded weights by
+/// the norm weight and scale the sum by `1 / rms` at the end (no pass over the activations, whose latency
+/// matters for one tile; for more tiles the multiplication of the weights, repeated for each of them, costs
+/// more than the pass). Activations of any size that `f16` can hold therefore give the finite result of
+/// the separate norm and product. The one bound that remains, for up to 16 rows on the accelerators,
+/// is a property of the parameters, not of the data: the decoded weights times the norm weight must be
 /// finite in the activation type (at most 65504 for `f16`; a model's weights are in the tens at most).
 /// Tests: `fused_norm_of_activations_beyond_the_range_of_the_dtype`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1380,19 +1389,22 @@ fn mma_constants(select: bool, fusion: &AffineFusion) -> &'static ConstantValues
     })
 }
 
-/// [`mma_constants`] for the neural-accelerator matrix-vector kernel (the fused work).
-fn nax_constants(fusion: &AffineFusion) -> &'static ConstantValues {
-    static CONSTANTS: [OnceLock<ConstantValues>; 32] = [const { OnceLock::new() }; 32];
+/// [`mma_constants`] for the neural-accelerator matrix-vector kernel (the fused work, and whether the activations are
+/// normalized first, `norm_first`, which the host asks for with a norm and more than [`NAX_NORM_FIRST_ROWS`] rows).
+fn nax_constants(fusion: &AffineFusion, norm_first: bool) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 64] = [const { OnceLock::new() }; 64];
     let index = fusion.norm as usize
         | (fusion.act.constant() as usize) << 1
         | (fusion.bias as usize) << 3
-        | (fusion.residual as usize) << 4;
+        | (fusion.residual as usize) << 4
+        | (norm_first as usize) << 5;
     CONSTANTS[index].get_or_init(|| {
         ConstantValues::new(vec![
             (1, Value::Bool(fusion.norm)),
             (2, Value::U16(fusion.act.constant())),
             (3, Value::Bool(fusion.bias)),
             (4, Value::Bool(fusion.residual)),
+            (7, Value::Bool(norm_first)),
         ])
     })
 }
@@ -1691,7 +1703,10 @@ pub(crate) fn dispatch_matmul(
                 Source::AffineQuantizedNax,
                 Some(defines),
                 name,
-                Some(nax_constants(fusion_kind)),
+                Some(nax_constants(
+                    fusion_kind,
+                    fusion_kind.norm && m > NAX_NORM_FIRST_ROWS,
+                )),
             )?;
             encoder.set_compute_pipeline_state(&pipeline);
             debug_group!(
@@ -1929,22 +1944,25 @@ mod tests {
             }
         }
         assert_eq!(seen.finish(), 64);
-        // The matrix-vector kernel of the accelerators: the fused work.
+        // The matrix-vector kernel of the accelerators: the fused work, normalizing first or not.
         for fusion in &fusions {
-            let want = vec![
-                (1, Value::Bool(fusion.norm)),
-                (2, Value::U16(fusion.act.constant())),
-                (3, Value::Bool(fusion.bias)),
-                (4, Value::Bool(fusion.residual)),
-            ];
-            let got = nax_constants(fusion);
-            assert_eq!(got.values(), want, "{fusion:?}");
-            seen.distinct(got);
-            let (again, allocated) = allocations(|| nax_constants(fusion));
-            assert!(std::ptr::eq(got, again));
-            assert_eq!(allocated, 0);
+            for norm_first in [false, true] {
+                let want = vec![
+                    (1, Value::Bool(fusion.norm)),
+                    (2, Value::U16(fusion.act.constant())),
+                    (3, Value::Bool(fusion.bias)),
+                    (4, Value::Bool(fusion.residual)),
+                    (7, Value::Bool(norm_first)),
+                ];
+                let got = nax_constants(fusion, norm_first);
+                assert_eq!(got.values(), want, "{fusion:?} {norm_first}");
+                seen.distinct(got);
+                let (again, allocated) = allocations(|| nax_constants(fusion, norm_first));
+                assert!(std::ptr::eq(got, again));
+                assert_eq!(allocated, 0);
+            }
         }
-        assert_eq!(seen.finish(), 32);
+        assert_eq!(seen.finish(), 64);
         // The tile kernel: no norm, the activation, bias and residual, whole rows and columns of tiles.
         for fusion in fusions.iter().filter(|f| !f.norm) {
             for whole_rows in [false, true] {

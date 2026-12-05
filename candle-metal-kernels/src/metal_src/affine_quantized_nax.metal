@@ -110,6 +110,9 @@ constant bool fuse_norm [[function_constant(1)]];
 constant ushort fuse_act [[function_constant(2)]];
 constant bool fuse_bias [[function_constant(3)]];
 constant bool fuse_res [[function_constant(4)]];
+// With `fuse_norm`: how the kernel normalizes (see `affine_qmv_nax`). The host sets it for every kernel that has the
+// function constants of the fused work, `false` without a norm.
+constant bool norm_first [[function_constant(7)]];
 
 #define AFFINE_FUSION_ARGS                                                      \
   const device T* norm_w [[buffer(12), function_constant(fuse_norm)]],          \
@@ -220,15 +223,23 @@ AFFINE_CONST bool NAX_HALF_DEQUANT =
 // (BN = 32): a threadgroup computes 16 columns of the result, `silu(gate) * up`, from 16 gate and 16 up rows.
 //
 // With `fuse_norm` (RMS norm of x over K with the weight `norm_w`, `eps` = `norm_eps`) the product is
-// `inv_rms * x . (norm_w * W)^T`: the activations enter the multiplies as they are, the decoded weights are
-// multiplied by the norm weight (one rounding to T more, like the rounding of `x * norm_w` that the other order
-// has) and the sum over K is scaled by `inv_rms = rsqrt(mean(x^2) + eps)` at the end (the sum of squares is
-// taken on the way, so that x is read once). Nothing that enters a multiply then depends on the size of the
-// activations, which the other order does: `x * norm_w` rounded to `half` is infinite for every `x` beyond 65504 /
-// `norm_w` (a value of 3000 in a row of 1024 times a weight of 100 is 300000), where the normalized value times the
-// weight is at most `sqrt(K)` times the weight, and a model's rows (residual streams with a few values 3 to 4
-// orders of magnitude above the rest) and norm weights (100 and more) reach such sizes. The product `norm_w * W`
-// is not data dependent: the host's `AffineFusion` documents the one limit that remains (it must be finite in T).
+// `x . (norm_w * W)^T / rms` in one of two ways, so that nothing that is rounded to T depends on the size of the
+// activations: `x * norm_w` rounded to `half` is infinite for every `x` beyond 65504 / `norm_w` (a value of 3000 in a
+// row of 1024 times a weight of 100 is 300000), where the normalized value times the weight is at most `sqrt(K)`
+// times the weight, and a model's rows (residual streams with a few values 3 to 4 orders of magnitude above the
+// rest) and norm weights (100 and more) reach such sizes.
+//
+// * `norm_first` (the host sets it from 17 rows, where the weights are decoded for several tiles of rows): the
+//   activations enter the multiplies normalized, `T(x * inv_rms * norm_w)` (the rounding of the separate norm), after a
+//   first pass over x that sums the squares and a barrier. The multiplies then are those of the product without
+//   a norm.
+// * Otherwise (up to 16 rows, one tile) the activations enter as they are and the decoded weights are multiplied by
+//   the norm weight (one rounding to T more, like the rounding of `x * norm_w` that the other order has); the sum of
+//   squares is taken on the way, so that x is read once, and the sum over K is scaled by `inv_rms = rsqrt(mean(x^2) +
+//   eps)` at the end. This costs no latency, which the first pass of the other way does, but multiplies every decoded
+//   weight once per tile of 16 rows, which costs more than the first pass from the second tile on. The one bound that
+//   remains is a property of the parameters, not of the data: the decoded weights times the norm weight must be
+//   finite in T.
 //
 // Requirements: K a multiple of 128, N a multiple of BN (N / 2 a multiple of 16 when gated), x and the
 // packed weights aligned to 16 bytes, grid = (N / BN, ceil(M / 16)), threadgroup = (32, WK).
@@ -284,8 +295,59 @@ AFFINE_UNROLL
   for (short t = 0; t < TN; t++) {
     D[t] = nax_acc_t(0);
   }
-  // Sums of squares of the values of K of the thread for its two rows (RMS norm).
+  // RMS norm. Without `norm_first`, the sums of squares of the values of K that the thread holds, for its two rows,
+  // are taken in the loop below and scale the sum at the end. With it, the first pass sums them before the first
+  // multiply: then the 4 threads that hold other values of K of the same row (lane bits 0 and 3) and the simdgroups
+  // add them up.
   float sq[2] = {0.0f, 0.0f};
+  float inv_rms[2] = {1.0f, 1.0f};
+  // The partial results of the simdgroups are added up through this memory at the end: `part` values of every lane of
+  // simdgroups 1 to WK - 1, `TN * 8` of the fragments and 2 of the sums of squares, which the first pass of `norm_first`
+  // does not use: the sums of its simdgroups (16 rows each) take their place (no memory of their own: a kernel that asks
+  // for more threadgroup memory than the one without a norm has fewer threadgroups per core).
+  constexpr int part = TN * 8 + 2;
+  threadgroup float Ps[(WK - 1) * part * 32];
+  threadgroup float* norm_sums = Ps + TN * 8 * 32;
+  if (fuse_norm && norm_first) {
+    float first_sq[2] = {0.0f, 0.0f};
+    for (int k = simd_gid * BK; k < K; k += WK * BK) {
+AFFINE_UNROLL
+      for (short r = 0; r < 2; r++) {
+        if (x_rows[r]) {
+AFFINE_UNROLL
+          for (short i = 0; i < 4; i++) {
+            const vec<T, 8> v = nax_load8(x + 8 * r * static_cast<int64_t>(K) + k + 8 * i);
+AFFINE_UNROLL
+            for (short j = 0; j < 8; j++) {
+              first_sq[r] = fma(float(v[j]), float(v[j]), first_sq[r]);
+            }
+          }
+        }
+      }
+    }
+AFFINE_UNROLL
+    for (short r = 0; r < 2; r++) {
+      first_sq[r] += simd_shuffle_xor(first_sq[r], ushort(1));
+      first_sq[r] += simd_shuffle_xor(first_sq[r], ushort(8));
+    }
+    // (the sum of row `i % 16` of simdgroup `i / 16` is value `i` of the unused slots, 64 per block of a simdgroup)
+    if (coord.x == 0) {
+      norm_sums[(simd_gid * 16 + fm) / 64 * part * 32 + (simd_gid * 16 + fm) % 64] = first_sq[0];
+      norm_sums[(simd_gid * 16 + fm + 8) / 64 * part * 32 + (simd_gid * 16 + fm + 8) % 64] = first_sq[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+AFFINE_UNROLL
+    for (short r = 0; r < 2; r++) {
+      float total = 0.0f;
+AFFINE_UNROLL
+      for (short w = 0; w < WK; w++) {
+        const int i = w * 16 + fm + 8 * r;
+        total += norm_sums[i / 64 * part * 32 + i % 64];
+      }
+      // (the rows beyond M hold zeros: 0 rather than a possible infinity for an eps of 0)
+      inv_rms[r] = x_rows[r] ? rsqrt(total / float(K) + norm_eps) : 0.0f;
+    }
+  }
 
   for (int k = simd_gid * BK; k < K; k += WK * BK) {
     vec<T, 8> xs[2][4];
@@ -360,11 +422,15 @@ AFFINE_UNROLL
 AFFINE_UNROLL
         for (short j = 0; j < 4; j++) {
           const T xt = xs[r][pos[j] / 8][pos[j] % 8];
-          if (fuse_norm) {
-            const float xv = float(xt);
-            sq[r] = fma(xv, xv, sq[r]);
+          if (fuse_norm && norm_first) {
+            a[4 * r + j] = static_cast<T>((float(xt) * inv_rms[r]) * float(nws[pos[j] / 8][pos[j] % 8]));
+          } else {
+            if (fuse_norm) {
+              const float xv = float(xt);
+              sq[r] = fma(xv, xv, sq[r]);
+            }
+            a[4 * r + j] = xt;
           }
-          a[4 * r + j] = xt;
         }
       }
       nax_frag_t b[TN];
@@ -375,7 +441,7 @@ AFFINE_UNROLL
         // The norm weights of the 4 values of the fragment, in the order of the halves of d0 and d1 below.
         half2 nw01 = half2(1.0h);
         half2 nw23 = half2(1.0h);
-        if (fuse_norm) {
+        if (fuse_norm && !norm_first) {
           // (T is half whenever this branch runs; the casts keep the other types compiling)
           nw01 = half2(half(float(nws[pos[0] / 8][pos[0] % 8])), half(float(nws[pos[1] / 8][pos[1] % 8])));
           nw23 = half2(half(float(nws[pos[2] / 8][pos[2] % 8])), half(float(nws[pos[3] / 8][pos[3] % 8])));
@@ -398,7 +464,7 @@ AFFINE_UNROLL
             }
             half2 d0 = fma(as_type<half2>(p0 | 0x64006400) - half2(1024.0h), sc, bi);
             half2 d1 = fma(as_type<half2>(p1 | 0x64006400) - half2(1024.0h), sc, bi);
-            if (fuse_norm) {
+            if (fuse_norm && !norm_first) {
               d0 *= nw01;
               d1 *= nw23;
             }
@@ -424,7 +490,7 @@ AFFINE_UNROLL
 AFFINE_UNROLL
             for (short j = 0; j < 4; j++) {
               float wv = ss[t][r] * float((q >> (BITS * j)) & mask) + bs[t][r];
-              if (fuse_norm) {
+              if (fuse_norm && !norm_first) {
                 wv *= float(nws[pos[j] / 8][pos[j] % 8]);
               }
               b[t][4 * r + j] = static_cast<T>(wv);
@@ -446,7 +512,7 @@ AFFINE_UNROLL
   }
 
   // Sums of squares: the 4 threads that hold other values of K of the same row (lane bits 0 and 3).
-  if (fuse_norm) {
+  if (fuse_norm && !norm_first) {
 AFFINE_UNROLL
     for (short r = 0; r < 2; r++) {
       sq[r] += simd_shuffle_xor(sq[r], ushort(1));
@@ -455,8 +521,6 @@ AFFINE_UNROLL
   }
 
   // Add up the partial results of the simdgroups.
-  constexpr int part = TN * 8 + 2;
-  threadgroup float Ps[(WK - 1) * part * 32];
   if (simd_gid > 0) {
     threadgroup float* p = Ps + (simd_gid - 1) * part * 32 + simd_lid;
 AFFINE_UNROLL
@@ -466,7 +530,7 @@ AFFINE_UNROLL
         p[(t * 8 + e) * 32] = D[t][e];
       }
     }
-    if (fuse_norm) {
+    if (fuse_norm && !norm_first) {
       p[(TN * 8) * 32] = sq[0];
       p[(TN * 8 + 1) * 32] = sq[1];
     }
@@ -482,7 +546,7 @@ AFFINE_UNROLL
           D[t][e] += p[(t * 8 + e) * 32];
         }
       }
-      if (fuse_norm) {
+      if (fuse_norm && !norm_first) {
         sq[0] += p[(TN * 8) * 32];
         sq[1] += p[(TN * 8 + 1) * 32];
       }
@@ -493,13 +557,14 @@ AFFINE_UNROLL
       if (!x_rows[r]) {
         continue;
       }
-      const float inv_rms = fuse_norm ? rsqrt(sq[r] / float(K) + norm_eps) : 1.0f;
+      // (with `norm_first` the activations were normalized before the multiplies)
+      const float scale = (fuse_norm && !norm_first) ? rsqrt(sq[r] / float(K) + norm_eps) : 1.0f;
       const int64_t out_row = (fm + 8 * r) * static_cast<int64_t>(n_out);
       if (gated) {
         vec<T, 4> v;
 AFFINE_UNROLL
         for (short j = 0; j < 4; j++) {
-          float out = affine_silu(D[0][4 * r + j] * inv_rms) * (D[1][4 * r + j] * inv_rms);
+          float out = affine_silu(D[0][4 * r + j] * scale) * (D[1][4 * r + j] * scale);
           if (fuse_res) {
             out += float(res[16 * static_cast<int64_t>(tid.y) * n_out + out_row + y_col + coord.x + j]);
           }
@@ -513,7 +578,7 @@ AFFINE_UNROLL
           vec<T, 4> v;
 AFFINE_UNROLL
           for (short j = 0; j < 4; j++) {
-            float out = D[t][4 * r + j] * inv_rms;
+            float out = D[t][4 * r + j] * scale;
             if (fuse_bias) {
               out += float(bias_v[col + j]);
             }

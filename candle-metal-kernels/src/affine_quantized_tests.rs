@@ -1587,7 +1587,10 @@ fn fused_norm_of_activations_beyond_the_range_of_the_dtype() {
                     if affine_fused_matmul_supported(&device, spec, (m, n, k), fusion) {
                         plans.push(None);
                     }
-                    if m <= if gated { 24 } else { 48 } {
+                    // (the simdgroup-matrix kernel by name up to 32 rows: from 40 rows its threadgroup memory is above
+                    // 16 KB, which Metal's shader validation counts twice; the host's choice covers more rows where
+                    // it takes this kernel)
+                    if m <= if gated { 24 } else { 32 } {
                         plans.push(Some(Plan::Mma {
                             wk: 8,
                             bn: if gated { 16 } else { 8 },
