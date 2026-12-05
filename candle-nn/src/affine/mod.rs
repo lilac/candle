@@ -114,9 +114,20 @@
 //! less time (`CANDLE_AFFINE_NO_FP16=1` turns it off). Setting the environment variable
 //! `CANDLE_AFFINE_PORTABLE=1` forces the portable kernel, and `CANDLE_AFFINE_ASSUME_AVX2=1`
 //! assumes AVX2 and FMA on x86_64 without asking the CPU (Rosetta 2 executes AVX2 code but does
-//! not report it). The threads are those of the barrier pool of candle-core
-//! (`CANDLE_NUM_THREADS`, `RAYON_NUM_THREADS`): a product of a model step takes microseconds, a
-//! fork/join through rayon pays more than that to wake its sleeping workers.
+//! not report it).
+//!
+//! The threads are those of the barrier pool of candle-core (`CANDLE_NUM_THREADS`,
+//! `RAYON_NUM_THREADS`, by default the performance cores): a product of a model step takes
+//! microseconds, and a fork/join through rayon pays more than that to wake its sleeping workers.
+//! A product that is small runs on the calling thread. A product of milliseconds (a prefill, a
+//! long text, an audio encoder: from 3 ms of work for one thread on) runs on every core of the
+//! global rayon pool instead, where that has more threads than the barrier pool (a CPU with
+//! cores of two kinds, where the default barrier pool leaves the second kind idle) and
+//! `CANDLE_NUM_THREADS` does not fix the number of threads: the work stealing of rayon hands what
+//! a slower core leaves to the others, and the wake-up of the cores is nothing next to such a
+//! product. `CANDLE_AFFINE_WIDE_NS` changes that size (`0`: every product that is big enough for
+//! the barrier pool, a huge number: none). Which threads compute a column does not change a
+//! result, see the numerics above.
 //!
 //! Metal tensors (feature `metal`) use dedicated GPU kernels (`candle_metal_kernels`) for every
 //! operation: matrix-vector kernels for one activation row and for a few (the weights are read once

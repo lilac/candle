@@ -15,7 +15,7 @@
 
 use super::cpu::CpuQ;
 use super::format::{dispatch_bits, unpack32, FloatElem, CHUNK};
-use crate::par::{parallel_for, parallel_ranges, threads, SharedMut};
+use crate::par::{parallel_for, parallel_ranges, rayon_ranges, threads, wide_threads, SharedMut};
 use candle::Result;
 use std::sync::OnceLock;
 
@@ -88,6 +88,8 @@ pub(crate) struct Problem<'a> {
     pub x: &'a [f32],
     /// The same activations as the bits of `f16` values, when they are half precision and the CPU
     /// has the half precision kernel (`qmm_neon_f16`): that kernel reads them instead of `x`.
+    /// (Only the aarch64 kernels read them.)
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     pub x16: Option<&'a [u16]>,
     /// Per-group sums of the activations, `[m, k / group_size]`.
     pub sumx: &'a [f32],
@@ -342,18 +344,62 @@ const NS_PER_BYTE: f64 = 0.1;
 /// The least time of work worth a thread: the start and the end of a job on the pool cost a few
 /// microseconds.
 const MIN_THREAD_NS: f64 = 6_000.0;
+/// Single thread work, in nanoseconds, from which a product runs on every core (the global rayon
+/// pool) instead of the barrier pool, when there are more cores than the pool has threads (the
+/// performance cores of a CPU that has other cores too). The pool is for the products of a model
+/// step, a few hundred microseconds: its threads spin and answer within microseconds, but there
+/// are only a few of them. A product of milliseconds (a prefill, a long text, an audio encoder) is
+/// worth waking all the cores for: a fork/join of rayon costs a few tens of microseconds, and its
+/// work stealing hands what a slower core or a core taken by the system leaves undone to the
+/// others. `CANDLE_AFFINE_WIDE_NS` changes the limit (`0`: every product that is big enough for
+/// the pool, a huge number: none).
+const WIDE_NS: f64 = 3_000_000.0;
 
-/// Whether the product of `[m, r]` outputs with `k` inputs of `bits` bits is worth the pool (all
-/// its threads join in): every thread must get at least [`MIN_THREAD_NS`] of work.
-fn worth_the_pool(r: usize, m: usize, k: usize, bits: usize) -> bool {
+fn wide_ns() -> f64 {
+    static LIMIT: OnceLock<f64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("CANDLE_AFFINE_WIDE_NS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(WIDE_NS)
+    })
+}
+
+/// How a product is spread over the threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plan {
+    /// On the calling thread.
+    Inline,
+    /// On the barrier pool: ranges of columns claimed from a counter.
+    Pool,
+    /// On the rayon pool, in ranges of this many columns.
+    Wide(usize),
+}
+
+/// Ranges per thread of a product on the rayon pool: the cores are not all alike, and the ranges
+/// that the slower ones are late with must be small.
+const WIDE_RANGES_PER_THREAD: usize = 8;
+
+/// The plan for a product of `r` columns by `m` rows with `k` inputs of `bits` bits: every thread
+/// of the pool must get at least [`MIN_THREAD_NS`] of work, and a product of [`WIDE_NS`] goes to
+/// rayon if that has more threads than the pool.
+pub(crate) fn plan(r: usize, m: usize, k: usize, bits: usize) -> Plan {
     let t = threads();
-    if t <= 1 {
-        return false;
-    }
     let macs = (r * m * k) as f64;
     let bytes = (r * k * bits / 8) as f64;
     let one_thread_ns = (macs * NS_PER_MAC).max(bytes * NS_PER_BYTE);
-    one_thread_ns >= MIN_THREAD_NS * t as f64
+    if one_thread_ns >= wide_ns() && one_thread_ns >= MIN_THREAD_NS * t as f64 {
+        let w = wide_threads();
+        if w > t {
+            return Plan::Wide(r.div_ceil(w * WIDE_RANGES_PER_THREAD).clamp(4, 256).min(r));
+        }
+    }
+    if t > 1 && one_thread_ns >= MIN_THREAD_NS * t as f64 {
+        Plan::Pool
+    } else {
+        Plan::Inline
+    }
 }
 
 /// Computes `out[m, r] = x * W[rows]^T` with the chosen inner kernel, converting the f32 results to `O`.
@@ -374,6 +420,21 @@ pub(crate) fn qmm_with<O: FloatElem>(kernel: Kernel, p: &Problem, out: &mut [O])
 /// `out` must be valid for writes of `m * r` elements (they need not be initialized; every one is
 /// written).
 pub(crate) unsafe fn qmm_raw<O: FloatElem>(kernel: Kernel, p: &Problem, out: *mut O) -> Result<()> {
+    let r = p.rows.map_or(p.q.n, |rows| rows.len());
+    // SAFETY: as the contract of this function.
+    unsafe { qmm_planned(kernel, p, out, plan(r, p.m, p.q.k, p.q.bits)) }
+}
+
+/// [`qmm_raw`] with the plan given: every plan computes the same bits.
+///
+/// # Safety
+/// As [`qmm_raw`].
+pub(crate) unsafe fn qmm_planned<O: FloatElem>(
+    kernel: Kernel,
+    p: &Problem,
+    out: *mut O,
+    plan: Plan,
+) -> Result<()> {
     // Never run SIMD code the CPU cannot execute, whatever the caller asks for.
     let kernel = if kernel == Kernel::Simd && !Kernel::simd_available() {
         Kernel::Portable
@@ -381,17 +442,16 @@ pub(crate) unsafe fn qmm_raw<O: FloatElem>(kernel: Kernel, p: &Problem, out: *mu
         kernel
     };
     let r = p.rows.map_or(p.q.n, |rows| rows.len());
-    let pooled = worth_the_pool(r, p.m, p.q.k, p.q.bits);
     let out = SharedMut::from_ptr(out);
     dispatch_bits!(p.q.bits, B => {
-        if pooled {
-            parallel_ranges(r, |cols| {
-                // SAFETY: a range writes only its columns of every row, ranges are disjoint.
-                unsafe { run_columns::<B, O>(p, (cols.start, cols.end), r, out.ptr(), kernel) };
-            });
-        } else {
-            // SAFETY: the one range writes the columns of every row, nobody else writes.
-            unsafe { run_columns::<B, O>(p, (0, r), r, out.ptr(), kernel) };
+        let run = |cols: std::ops::Range<usize>| {
+            // SAFETY: a range writes only its columns of every row, ranges are disjoint.
+            unsafe { run_columns::<B, O>(p, (cols.start, cols.end), r, out.ptr(), kernel) };
+        };
+        match plan {
+            Plan::Wide(chunk) => rayon_ranges(r, chunk, run),
+            Plan::Pool => parallel_ranges(r, run),
+            Plan::Inline => run(0..r),
         }
     });
     Ok(())
@@ -565,6 +625,73 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Inline, on the barrier pool and on rayon (with a range of columns that divides them evenly
+    /// or not) give the same bits, for every kernel.
+    #[test]
+    fn every_plan_gives_the_same_bits() {
+        let mut rng = Rng(7);
+        let (bits, group, k, n, m) = (4usize, 64usize, 384usize, 70usize, 19usize);
+        let (gpr, rw) = (k / group, k * bits / 32);
+        let words: Vec<u32> = (0..n * rw).map(|_| rng.next() as u32).collect();
+        let scales: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32() * 0.1).collect();
+        let biases: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32()).collect();
+        let q = CpuQ {
+            bits,
+            group_size: group,
+            n,
+            k,
+            words: &words,
+            scales: FloatSlice::F32(&scales),
+            biases: FloatSlice::F32(&biases),
+        };
+        let x: Vec<f32> = (0..m * k).map(|_| rng.normal_f32()).collect();
+        let sumx = group_sums(&x, m, k, group);
+        let p = Problem {
+            q: &q,
+            x: &x,
+            x16: None,
+            sumx: &sumx,
+            m,
+            rows: None,
+        };
+        for kernel in test_kernels() {
+            let run = |plan: Plan| {
+                let mut out = vec![0f32; m * n];
+                // SAFETY: `out` has `m * n` elements.
+                unsafe { qmm_planned(kernel, &p, out.as_mut_ptr(), plan).unwrap() };
+                out
+            };
+            let want = run(Plan::Inline);
+            for plan in [
+                Plan::Pool,
+                Plan::Wide(1),
+                Plan::Wide(4),
+                Plan::Wide(7),
+                Plan::Wide(1000),
+            ] {
+                assert_eq!(run(plan), want, "{kernel:?} {plan:?}");
+            }
+        }
+    }
+
+    /// Products too small for the pool run inline, products of milliseconds go to rayon when it
+    /// has more threads than the pool, and the ones in between to the pool.
+    #[test]
+    fn the_plan_follows_the_size_of_the_product() {
+        assert_eq!(plan(1, 1, 64, 4), Plan::Inline);
+        assert_eq!(plan(0, 1, 64, 4), Plan::Inline);
+        let big = plan(4096, 256, 1024, 4);
+        if wide_threads() > threads() && wide_ns() <= 1e9 {
+            assert!(matches!(big, Plan::Wide(chunk) if (1..=4096).contains(&chunk)));
+        } else if threads() > 1 {
+            assert_eq!(big, Plan::Pool);
+        }
+        // the work of a product of one row of a layer of a model step stays on the pool
+        if threads() > 1 && wide_ns() >= WIDE_NS {
+            assert_eq!(plan(6144, 1, 1024, 4), Plan::Pool);
         }
     }
 

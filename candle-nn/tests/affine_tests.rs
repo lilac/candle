@@ -1980,36 +1980,27 @@ fn from_tensors_consumes_the_three_entries() -> Result<()> {
     Ok(())
 }
 
+/// What still runs on a rayon pool of the caller's choice is the lookup of rows (the products run
+/// on the barrier pool of candle-core, whose size is fixed when it is first used, and on the global
+/// rayon pool for the big ones): its result must not depend on the size of that pool. That the
+/// products give the same bits for every number of threads of the barrier pool is checked by
+/// `tests/cpu_pool_threads.rs`, which runs children with other sizes of the pool.
 #[test]
-fn results_do_not_depend_on_the_thread_count() -> Result<()> {
+fn the_lookup_of_rows_does_not_depend_on_the_size_of_the_rayon_pool() -> Result<()> {
     let dev = Device::Cpu;
     let mut rng = Rng(41);
     for (bits, group) in [(4usize, 64usize), (3, 32), (8, 128)] {
         let q = random_q(&mut rng, 300, 384, bits, group, DType::F16, &dev)?;
-        let x = random_tensor(&mut rng, &[40, 384], DType::F16, &dev)?;
-        let want = to_bits_f32(&q.matmul_t(&x)?)?;
         let ids = Tensor::from_vec((0..300u32).step_by(7).collect::<Vec<_>>(), 43, &dev)?;
-        let want_rows = to_bits_f32(&q.matmul_t_rows(&x, &ids)?)?;
         let want_gather = to_bits_f32(&q.gather_dequantize(&ids)?)?;
         for threads in [1usize, 2, 3, 7] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap();
-            let got = pool.install(|| -> Result<_> {
-                Ok((
-                    to_bits_f32(&q.matmul_t(&x)?)?,
-                    to_bits_f32(&q.matmul_t_rows(&x, &ids)?)?,
-                    to_bits_f32(&q.gather_dequantize(&ids)?)?,
-                ))
-            })?;
-            assert_eq!(got.0, want, "matmul_t, {bits} bits, {threads} threads");
+            let got = pool.install(|| -> Result<_> { to_bits_f32(&q.gather_dequantize(&ids)?) })?;
             assert_eq!(
-                got.1, want_rows,
-                "matmul_t_rows, {bits} bits, {threads} threads"
-            );
-            assert_eq!(
-                got.2, want_gather,
+                got, want_gather,
                 "gather_dequantize, {bits} bits, {threads} threads"
             );
         }

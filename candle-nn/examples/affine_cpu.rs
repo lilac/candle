@@ -4,6 +4,10 @@
 //! ```text
 //! cargo run --release --example affine_cpu -- --shapes q:4096x1024,gu:6144x1024 --ms 1,4,8,16
 //! RAYON_NUM_THREADS=1 cargo run --release --example affine_cpu -- --cpu-time
+//! # the big products of a prefill, a long text or an audio encoder (f32 activations, 8 bits
+//! # for the encoder): they run on every core, see `CANDLE_AFFINE_WIDE_NS`
+//! cargo run --release --example affine_cpu -- --dtype f32 --ms 64,128,256 --shapes gu:6144x2048
+//! cargo run --release --example affine_cpu -- --dtype f32 --bits 8 --ms 208 --shapes ffn:3584x896
 //! ```
 //!
 //! The weights of `--layers` distinct matrices are used in turn, so that every call reads weights

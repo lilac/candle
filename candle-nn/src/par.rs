@@ -6,12 +6,37 @@
 //! The pool runs one job at a time and runs a job started from one of its workers on that worker;
 //! the number of threads is `CANDLE_NUM_THREADS` or `RAYON_NUM_THREADS` when set, the number of
 //! performance cores otherwise (see `candle::utils::get_num_threads`).
+//!
+//! The jobs that take many milliseconds (the products of a prefill, of a long tagged text or of an
+//! audio encoder) are better run on every core: [`wide_threads`] and [`rayon_ranges`] are for them.
+//! A fork/join of rayon costs a few tens of microseconds more than a job of the pool, which is
+//! nothing next to such a job, and its work stealing hands the share of a core that the system
+//! took away, or that is slower than the others, to the other cores.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 /// The number of threads of a parallel loop, the calling thread included.
 pub(crate) fn threads() -> usize {
     candle::utils::barrier_pool().n_workers() + 1
+}
+
+/// The number of threads that a job of many milliseconds may use: the threads of the global rayon
+/// pool (every core, unless `RAYON_NUM_THREADS` says otherwise), or those of the barrier pool when
+/// `CANDLE_NUM_THREADS` fixes the number of threads of the CPU kernels.
+pub(crate) fn wide_threads() -> usize {
+    static FIXED: OnceLock<bool> = OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| {
+        std::env::var("CANDLE_NUM_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|n| n > 0)
+    });
+    if fixed {
+        threads()
+    } else {
+        rayon::current_num_threads().max(threads())
+    }
 }
 
 /// Calls `f(range)` for ranges that partition `0..total`, on all the threads of the pool (about
@@ -19,6 +44,18 @@ pub(crate) fn threads() -> usize {
 /// returned. A job that is too small for that is better run with a plain loop by the caller.
 pub(crate) fn parallel_ranges<F: Fn(Range<usize>) + Sync>(total: usize, f: F) {
     candle::utils::barrier_pool().execute_chunked(total, f);
+}
+
+/// Calls `f(range)` for ranges of `chunk` items that partition `0..total`, on the global rayon
+/// pool (see [`wide_threads`]), and returns when all the calls have returned. For the jobs of many
+/// milliseconds: the threads of that pool sleep when they have nothing to do, which costs a few
+/// tens of microseconds to undo.
+pub(crate) fn rayon_ranges<F: Fn(Range<usize>) + Sync + Send>(total: usize, chunk: usize, f: F) {
+    use rayon::prelude::*;
+    let chunk = chunk.max(1);
+    (0..total.div_ceil(chunk))
+        .into_par_iter()
+        .for_each(|c| f(c * chunk..((c + 1) * chunk).min(total)));
 }
 
 /// Calls `f(i)` for every `i` in `0..chunks` on all the threads of the pool.

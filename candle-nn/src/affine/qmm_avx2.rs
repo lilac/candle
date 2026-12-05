@@ -110,13 +110,13 @@ unsafe fn decode32<const BITS: usize>(words: *const u32) -> [__m256; 4] {
     }
     let mask = _mm256_set1_epi32(((1u32 << BITS) - 1) as i32);
     let mut out = [_mm256_setzero_ps(); 4];
-    for v in 0..4 {
+    for (v, o) in out.iter_mut().enumerate() {
         let window = _mm256_broadcastsi128_si256(load_window::<BITS>(p, Tables::<BITS>::WINDOW[v]));
         let idx = _mm256_loadu_si256(Tables::<BITS>::IDX[v].as_ptr().cast());
         let shift = _mm256_loadu_si256(Tables::<BITS>::SHIFT[v].as_ptr().cast());
         let dwords = _mm256_shuffle_epi8(window, idx);
         let vals = _mm256_and_si256(_mm256_srlv_epi32(dwords, shift), mask);
-        out[v] = _mm256_cvtepi32_ps(vals);
+        *o = _mm256_cvtepi32_ps(vals);
     }
     out
 }
