@@ -159,7 +159,10 @@ impl MetalDevice {
     /// that do not exist yet on `threads` threads at the same time. Call it on a background
     /// thread (`MetalDevice` is `Clone + Send`) while the model loads: a program that knows
     /// which kernels it needs does not have to wait for the Metal compiler one kernel at a time
-    /// in its first forward pass.
+    /// in its first forward pass. A line that cannot be created (a kernel that does not exist
+    /// any more, a line that gives no value to a function constant that its kernel needs: a
+    /// manifest of another version of the kernels, or one written by hand) is counted in
+    /// [`PrewarmReport::failed`] and skipped, never an error and never the end of the process.
     pub fn prewarm_kernels(&self, manifest: &str, threads: usize) -> PrewarmReport {
         let (specs, _unreadable) = candle_metal_kernels::parse_manifest(manifest);
         self.inner
