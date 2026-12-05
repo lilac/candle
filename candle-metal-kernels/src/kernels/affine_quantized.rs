@@ -58,7 +58,9 @@
 //!   3 to 4 times the 32 x 32 tile kernel (which MLX's `qmm_t` equals).
 //!
 //! The kernels that run the fused work around the product (norm, bias, activation, residual, see
-//! [`AffineFusion`]) are the simdgroup-matrix kernel and the NAX ones.
+//! [`AffineFusion`]) are the simdgroup-matrix kernel and the NAX ones. The norm of the NAX kernels is
+//! applied to the decoded weights (and the sum), not to the activations, so that its result does not
+//! depend on the size of the activations (see [`AffineFusion`]).
 //!
 //! # How the neural-accelerator kernels are built and loaded
 //!
@@ -764,6 +766,20 @@ impl AffineAct {
 ///
 /// The sums are in `f32` and the result is rounded once. See [`AffineFusionArgs`] for the operands and
 /// [`affine_fused_matmul_supported`] for the products that have a kernel.
+///
+/// # The size of the activations and of the norm weight
+///
+/// With a `norm`, no kernel rounds `x * norm_weight` to the activation type: that product has no bound
+/// but the range of the type (a value of 3000 in a row of 1024 times a norm weight of 100 is 300000,
+/// beyond the 65504 of `f16`, and the rows of a model's residual stream and the weights of its norms
+/// reach such sizes), where the normalized value times the weight is at most `sqrt(k)` times the weight. The
+/// simdgroup-matrix kernel multiplies in `f32`; the neural-accelerator kernels (which multiply in the
+/// activation type) take `x` as it is, multiply the decoded weights by the norm weight and scale the sum
+/// by `1 / rms` at the end. Activations of any size that `f16` can hold therefore give the finite
+/// result of the separate norm and product. The one bound that remains is a property of the
+/// parameters, not of the data: on the accelerators the decoded weights times the norm weight must be
+/// finite in the activation type (at most 65504 for `f16`; a model's weights are in the tens at most).
+/// Tests: `fused_norm_of_activations_beyond_the_range_of_the_dtype`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct AffineFusion {
     pub norm: bool,

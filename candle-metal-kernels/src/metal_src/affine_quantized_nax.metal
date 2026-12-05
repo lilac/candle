@@ -219,6 +219,17 @@ AFFINE_CONST bool NAX_HALF_DEQUANT =
 // With `fuse_act == 1` the rows of the matrix are the gate rows followed by the up rows of a gated activation
 // (BN = 32): a threadgroup computes 16 columns of the result, `silu(gate) * up`, from 16 gate and 16 up rows.
 //
+// With `fuse_norm` (RMS norm of x over K with the weight `norm_w`, `eps` = `norm_eps`) the product is
+// `inv_rms * x . (norm_w * W)^T`: the activations enter the multiplies as they are, the decoded weights are
+// multiplied by the norm weight (one rounding to T more, like the rounding of `x * norm_w` that the other order
+// has) and the sum over K is scaled by `inv_rms = rsqrt(mean(x^2) + eps)` at the end (the sum of squares is
+// taken on the way, so that x is read once). Nothing that enters a multiply then depends on the size of the
+// activations, which the other order does: `x * norm_w` rounded to `half` is infinite for every `x` beyond 65504 /
+// `norm_w` (a value of 3000 in a row of 1024 times a weight of 100 is 300000), where the normalized value times the
+// weight is at most `sqrt(K)` times the weight, and a model's rows (residual streams with a few values 3 to 4
+// orders of magnitude above the rest) and norm weights (100 and more) reach such sizes. The product `norm_w * W`
+// is not data dependent: the host's `AffineFusion` documents the one limit that remains (it must be finite in T).
+//
 // Requirements: K a multiple of 128, N a multiple of BN (N / 2 a multiple of 16 when gated), x and the
 // packed weights aligned to 16 bytes, grid = (N / BN, ceil(M / 16)), threadgroup = (32, WK).
 template <int WK, int BN>
@@ -348,12 +359,12 @@ AFFINE_UNROLL
       for (short r = 0; r < 2; r++) {
 AFFINE_UNROLL
         for (short j = 0; j < 4; j++) {
-          float xv = float(xs[r][pos[j] / 8][pos[j] % 8]);
+          const T xt = xs[r][pos[j] / 8][pos[j] % 8];
           if (fuse_norm) {
+            const float xv = float(xt);
             sq[r] = fma(xv, xv, sq[r]);
-            xv *= float(nws[pos[j] / 8][pos[j] % 8]);
           }
-          a[4 * r + j] = static_cast<T>(xv);
+          a[4 * r + j] = xt;
         }
       }
       nax_frag_t b[TN];
@@ -361,6 +372,14 @@ AFFINE_UNROLL
         constexpr short per_word = 32 / BITS;
         const short wq = f * 4 / per_word;
         const short lo = BITS == 4 ? ((f * 4) % per_word) / 2 : 0;
+        // The norm weights of the 4 values of the fragment, in the order of the halves of d0 and d1 below.
+        half2 nw01 = half2(1.0h);
+        half2 nw23 = half2(1.0h);
+        if (fuse_norm) {
+          // (T is half whenever this branch runs; the casts keep the other types compiling)
+          nw01 = half2(half(float(nws[pos[0] / 8][pos[0] % 8])), half(float(nws[pos[1] / 8][pos[1] % 8])));
+          nw23 = half2(half(float(nws[pos[2] / 8][pos[2] % 8])), half(float(nws[pos[3] / 8][pos[3] % 8])));
+        }
 AFFINE_UNROLL
         for (short t = 0; t < TN; t++) {
 AFFINE_UNROLL
@@ -377,8 +396,12 @@ AFFINE_UNROLL
               p0 = word & 0x00ff00ff;
               p1 = (word >> 8) & 0x00ff00ff;
             }
-            const half2 d0 = fma(as_type<half2>(p0 | 0x64006400) - half2(1024.0h), sc, bi);
-            const half2 d1 = fma(as_type<half2>(p1 | 0x64006400) - half2(1024.0h), sc, bi);
+            half2 d0 = fma(as_type<half2>(p0 | 0x64006400) - half2(1024.0h), sc, bi);
+            half2 d1 = fma(as_type<half2>(p1 | 0x64006400) - half2(1024.0h), sc, bi);
+            if (fuse_norm) {
+              d0 *= nw01;
+              d1 *= nw23;
+            }
             b[t][4 * r + 0] = d0.x;
             b[t][4 * r + 1] = d0.y;
             b[t][4 * r + 2] = d1.x;
@@ -400,8 +423,11 @@ AFFINE_UNROLL
             }
 AFFINE_UNROLL
             for (short j = 0; j < 4; j++) {
-              b[t][4 * r + j] =
-                  static_cast<T>(ss[t][r] * float((q >> (BITS * j)) & mask) + bs[t][r]);
+              float wv = ss[t][r] * float((q >> (BITS * j)) & mask) + bs[t][r];
+              if (fuse_norm) {
+                wv *= float(nws[pos[j] / 8][pos[j] % 8]);
+              }
+              b[t][4 * r + j] = static_cast<T>(wv);
             }
           }
         }

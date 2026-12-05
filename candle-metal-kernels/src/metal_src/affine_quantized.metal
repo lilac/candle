@@ -954,7 +954,8 @@ METAL_FUNC void frag_mma(
 //
 // * `fuse_norm`: the activations are normalized first, `x / sqrt(mean(x^2) + eps) * norm_w` (RMS norm over
 //   K, `norm_w` has K values of the activation type, `norm_eps` is a float). The product is computed
-//   with `x * norm_w`, the sum of squares of every vector is accumulated on the way and the sum
+//   with `x * norm_w` (in float: it cannot overflow, which the same product in `half` does for the
+//   activations of a model), the sum of squares of every vector is accumulated on the way and the sum
 //   over K is scaled by `rsqrt(sum / K + eps)` at the end, so that the activations are read once.
 // * `fuse_bias`: `bias_v[column]` is added to every result row.
 // * `fuse_act`: 1 = the rows of the matrix are the gate rows `[0, N / 2)` followed by the up rows

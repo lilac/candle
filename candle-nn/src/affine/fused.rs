@@ -8,8 +8,14 @@
 //! [`AffineQTensor`] do this work themselves, inside the product, for the sizes that they cover (see
 //! [`AffineQTensor::fused_kernel_available`]), and everything else, on every device, runs the
 //! operations one after the other. The two give the same result up to rounding: the fused kernels
-//! keep every intermediate value in `f32` and round once, the composed version rounds to the dtype of
-//! the activations after each operation.
+//! keep every intermediate value in `f32` and round once (the kernels of the neural accelerators of the
+//! M5 multiply in the dtype of the activations, like they do for a plain product, and round the
+//! decoded weights, times the norm weight with a norm, to it), the composed version rounds to the
+//! dtype of the activations after each operation. The size of the activations does not matter: no
+//! kernel computes `x * weight` in the dtype of the activations (a few values of a model's residual
+//! stream are 3 to 4 orders of magnitude above the rest of the row, and norm weights reach 100 and
+//! more, so that the product leaves the range of `f16` where the normalized value does not), a row
+//! that the separate norm and product turn into finite values gives the same finite values here.
 //!
 //! ```
 //! use candle::{DType, Device, Tensor};
@@ -74,7 +80,9 @@ impl<'a> Fusion<'a> {
         Self::default()
     }
 
-    /// Normalizes the rows of `x` first: `x / sqrt(mean(x^2) + eps) * weight` (`weight`: `[k]`).
+    /// Normalizes the rows of `x` first: `x / sqrt(mean(x^2) + eps) * weight` (`weight`: `[k]`). Rows of any
+    /// size are fine (see the [module documentation](self)); on the neural accelerators the quantized
+    /// weights times `weight` must be finite in the dtype of `x`, which they are for the weights of a model.
     pub fn rms_norm(mut self, weight: &'a Tensor, eps: f32) -> Self {
         self.rms_norm = Some((weight, eps));
         self
