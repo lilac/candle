@@ -1040,6 +1040,52 @@ impl FusedProblem {
     }
 }
 
+/// The activations of a problem whose scale is far from that of the norm weights.
+#[derive(Debug, Clone, Copy)]
+enum Extreme {
+    /// One value of this size in every row (at a column that depends on the row), the rest of the row at the scale of
+    /// 0.8: the "massive activations" that the residual stream of a model carries.
+    Outlier(f64),
+    /// Every value of the rows at this scale.
+    Scale(f64),
+}
+
+impl FusedProblem {
+    /// Activations of the kind `rows` and a norm weight of about `norm_weight` (all rounded to the dtype of `spec`
+    /// and at most 60000 in size, so that they are finite in `f16`): their product with the norm weight lies outside
+    /// the range of `f16` (65504) or below its normal numbers, where the normalized activations are of the size of
+    /// the weight.
+    fn extreme(
+        rng: &mut Rng,
+        spec: AffineQuantSpec,
+        (m, k, n_out): (usize, usize, usize),
+        rows: Extreme,
+        norm_weight: f64,
+        eps: f32,
+    ) -> Self {
+        let round = |v: f64| round_to(spec.dtype, v.clamp(-60000.0, 60000.0));
+        let scale = match rows {
+            Extreme::Outlier(_) => 0.8,
+            Extreme::Scale(scale) => scale,
+        };
+        let mut x: Vec<f64> = (0..m * k).map(|_| round(rng.normal() * scale)).collect();
+        if let Extreme::Outlier(size) = rows {
+            for row in 0..m {
+                x[row * k + (17 + 131 * row) % k] = round(if row % 2 == 0 { size } else { -size });
+            }
+        }
+        Self {
+            x,
+            norm_weight: (0..k)
+                .map(|_| round(norm_weight * (0.75 + 0.5 * rng.uniform())))
+                .collect(),
+            eps,
+            bias: (0..n_out).map(|_| round(rng.normal() * 0.5)).collect(),
+            residual: (0..m * n_out).map(|_| round(rng.normal())).collect(),
+        }
+    }
+}
+
 fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
 }
@@ -1170,9 +1216,58 @@ fn check_fused_with(
     in_place_residual: bool,
     forced: Option<Plan>,
 ) -> f64 {
+    let p = FusedProblem::random(rng, q.spec, m, q.k, fusion.out_columns(q.n));
+    check_fused_problem(device, kernels, q, m, fusion, in_place_residual, forced, &p)
+}
+
+/// [`check_fused_with`] for the operands `p` (`m` rows of `q.k` values, results of `fusion.out_columns(q.n)` columns).
+#[allow(clippy::too_many_arguments)]
+fn check_fused_problem(
+    device: &Device,
+    kernels: &Kernels,
+    q: &HostQ,
+    m: usize,
+    fusion: &AffineFusion,
+    in_place_residual: bool,
+    forced: Option<Plan>,
+    p: &FusedProblem,
+) -> f64 {
+    let (got, rounds) = run_fused(device, kernels, q, m, fusion, in_place_residual, forced, p);
+    // The NAX kernels round the dequantized weights to the activation dtype first.
+    let weight_rounding = if rounds {
+        nax_rounding(q.spec.dtype)
+    } else {
+        0.0
+    };
+    let (want, acc_err) = reference_fused(q, p, m, fusion, weight_rounding);
+    compare_fused(
+        q,
+        p,
+        m,
+        fusion,
+        &got,
+        &want,
+        &acc_err,
+        &format!("{forced:?}"),
+    )
+}
+
+/// Runs `fusion` of the operands `p` on the GPU with the kernel of `forced` (if any) instead of the one the host
+/// chooses; returns the results and whether the kernel rounds the dequantized weights to the activation dtype (the
+/// NAX kernels do).
+#[allow(clippy::too_many_arguments)]
+fn run_fused(
+    device: &Device,
+    kernels: &Kernels,
+    q: &HostQ,
+    m: usize,
+    fusion: &AffineFusion,
+    in_place_residual: bool,
+    forced: Option<Plan>,
+    p: &FusedProblem,
+) -> (Vec<f64>, bool) {
     let spec = q.spec;
     let n_out = fusion.out_columns(q.n);
-    let p = FusedProblem::random(rng, spec, m, q.k, n_out);
     let (w, s, b) = q.buffers(device);
     let xb = from_f64(spec.dtype, device, &p.x);
     let nwb = from_f64(spec.dtype, device, &p.norm_weight);
@@ -1231,20 +1326,31 @@ fn check_fused_with(
         ),
     });
     let got = to_f64(spec.dtype, &outb, m * n_out);
-    // The NAX kernels round the dequantized weights to the activation dtype first.
     let rounds = match forced {
         Some(plan) => matches!(plan, Plan::Nax { .. } | Plan::NaxTile { .. }),
         None => {
             affine_fused_matmul_kernel_name(device, spec, (m, q.n, q.k), fusion).contains("_nax")
         }
     };
-    let weight_rounding = if rounds {
-        nax_rounding(spec.dtype)
-    } else {
-        0.0
-    };
-    let (want, acc_err) = reference_fused(q, &p, m, fusion, weight_rounding);
-    let u = unit_roundoff(spec.dtype);
+    (got, rounds)
+}
+
+/// Checks the results `got` of a fusion against the f64 reference `want` and the accumulated error that a kernel may
+/// have (`acc_err`, from [`reference_fused`]); returns the worst ratio of the error to the allowed error. `what`
+/// says what was run, for the message of a failure.
+#[allow(clippy::too_many_arguments)]
+fn compare_fused(
+    q: &HostQ,
+    p: &FusedProblem,
+    m: usize,
+    fusion: &AffineFusion,
+    got: &[f64],
+    want: &[f64],
+    acc_err: &[f64],
+    what: &str,
+) -> f64 {
+    let n_out = fusion.out_columns(q.n);
+    let u = unit_roundoff(q.spec.dtype);
     let mut worst = 0f64;
     for i in 0..got.len() {
         // The accumulated error of the kernel, the rounding of the result (also of the residual
@@ -1262,9 +1368,11 @@ fn check_fused_with(
             + 2f64.powi(-24);
         let err = (got[i] - want[i]).abs();
         worst = worst.max(err / allowed);
+        // (`!(err <= allowed)`: an infinity or a NaN in the result is a failure)
         assert!(
             err <= allowed,
-            "{spec:?} {fusion:?} m={m} n={} k={} element {i} (row {} column {}): got {} want {} (error {err:e} > {allowed:e})",
+            "{what}: {:?} {fusion:?} m={m} n={} k={} element {i} (row {} column {}): got {} want {} (error {err:e} > {allowed:e})",
+            q.spec,
             q.n,
             q.k,
             i / n_out,
@@ -1396,6 +1504,133 @@ fn fused_residual_in_place() {
             true,
         );
     }
+}
+
+/// The norm of the fused work for activations whose product with the norm weight is outside the range of the
+/// activation dtype where the normalized activation is not: the residual stream of a model has a few "massive"
+/// values 3 to 4 orders of magnitude above the rest of its row (4700 at the stream of a 1024-wide model) and the weights
+/// of a norm reach 100 to 200, so that a row of `f16` can hold values above 65504 / 4 whose product with the weight
+/// has no `f16`, while the normalized value times the weight (at most `sqrt(k)` times the weight) is far from it.
+/// Every kernel that does the norm must give what the separate norm followed by the product gives: finite, and within
+/// the error of the kernel of the reference (not the infinities that the rounding of `x * norm_weight` to `f16` gave).
+/// Rows far below the normal numbers of `f16` get the same accuracy as rows of the size of one. All the kernels that
+/// have the norm, all the row counts around their tiles, 3 dtypes (the other two cannot overflow, and are here to
+/// show that nothing else changed).
+#[test]
+fn fused_norm_of_activations_beyond_the_range_of_the_dtype() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(31);
+    let none = AffineFusion::default();
+    let fusions = [
+        AffineFusion { norm: true, ..none },
+        AffineFusion {
+            norm: true,
+            bias: true,
+            act: AffineAct::Silu,
+            residual: true,
+        },
+        AffineFusion {
+            norm: true,
+            act: AffineAct::GatedSilu,
+            ..none
+        },
+    ];
+    // (rows, norm weight, eps): 3000 * 4 fits in `f16`, the others do not (a weight of 1 with an outlier of 60000
+    // does, 8 * 60000 and the rows at the scale of 20000 do not), the last rows are all subnormal in `f16` after the
+    // product with the weight.
+    let all_cases = [
+        (Extreme::Outlier(3000.0), 4.0, 1e-6f32),
+        (Extreme::Outlier(20000.0), 4.0, 1e-6),
+        (Extreme::Outlier(30000.0), 4.0, 1e-6),
+        (Extreme::Outlier(60000.0), 1.0, 1e-6),
+        (Extreme::Outlier(60000.0), 8.0, 1e-6),
+        (Extreme::Scale(20000.0), 4.0, 1e-6),
+        (Extreme::Scale(2.0e-5), 1.5, 1e-12),
+    ];
+    let (n, k) = (64usize, 640usize);
+    let mut worst = 0f64;
+    let mut cases = 0;
+    for dtype in [DType::F16, DType::BF16, DType::F32] {
+        let spec = AffineQuantSpec {
+            bits: 4,
+            group_size: 64,
+            dtype,
+            scale_dtype: dtype,
+        };
+        let q = HostQ::random(&mut rng, spec, n, k);
+        // (the f16 rows are the ones that matter: fewer for the dtypes that cannot overflow)
+        let (case_ids, row_counts): (&[usize], &[usize]) = if dtype == DType::F16 {
+            (&[0, 1, 2, 3, 4, 5, 6], &[1, 4, 8, 16, 17, 24, 48, 100])
+        } else {
+            (&[2, 5], &[8, 100])
+        };
+        for &case in case_ids {
+            let (rows, norm_weight, eps) = all_cases[case];
+            let mut worst_case = 0f64;
+            for &m in row_counts {
+                for fusion in &fusions {
+                    let gated = fusion.act == AffineAct::GatedSilu;
+                    let n_out = fusion.out_columns(n);
+                    let p = FusedProblem::extreme(
+                        &mut rng,
+                        spec,
+                        (m, k, n_out),
+                        rows,
+                        norm_weight,
+                        eps,
+                    );
+                    // The reference once for every kernel, with the larger bound of the kernels that round the weights.
+                    let (want, acc_err) =
+                        reference_fused(&q, &p, m, fusion, nax_rounding(spec.dtype));
+                    let mut plans: Vec<Option<Plan>> = Vec::new();
+                    if affine_fused_matmul_supported(&device, spec, (m, n, k), fusion) {
+                        plans.push(None);
+                    }
+                    // (the simdgroup-matrix kernel by name up to 32 rows: from 40 rows its threadgroup memory is above
+                    // 16 KB, which Metal's shader validation counts twice; the host's choice covers more rows where
+                    // it takes this kernel)
+                    if m <= if gated { 24 } else { 32 } {
+                        plans.push(Some(Plan::Mma {
+                            wk: 8,
+                            bn: if gated { 16 } else { 8 },
+                            tm: m.div_ceil(8),
+                        }));
+                    }
+                    if nax_supported(&device) {
+                        for (wk, bn) in [(4usize, 32usize), (8, 32), (4, 16), (8, 16)] {
+                            if (gated && bn != 32) || (!gated && n_out % bn != 0) {
+                                continue;
+                            }
+                            plans.push(Some(Plan::Nax { wk, bn }));
+                        }
+                    }
+                    if plans.is_empty() {
+                        // (more rows than the simdgroup-matrix kernel takes, and no accelerators here)
+                        assert!(
+                            !nax_supported(&device) && m > if gated { 24 } else { 48 },
+                            "m={m} {fusion:?}: no kernel to check"
+                        );
+                        continue;
+                    }
+                    for forced in plans {
+                        let (got, _) =
+                            run_fused(&device, &kernels, &q, m, fusion, false, forced, &p);
+                        let what = format!("{rows:?} norm weight {norm_weight} {forced:?}");
+                        worst_case = worst_case.max(compare_fused(
+                            &q, &p, m, fusion, &got, &want, &acc_err, &what,
+                        ));
+                        cases += 1;
+                    }
+                }
+            }
+            eprintln!(
+                "[affine fused norm] {dtype:?} {rows:?} norm weight {norm_weight}: worst error / allowed {worst_case:.3}"
+            );
+            worst = worst.max(worst_case);
+        }
+    }
+    eprintln!("[affine fused norm, extreme activations] {cases} products, worst error / allowed: {worst:.3}");
 }
 
 /// Products that the fused kernel does not take are refused instead of computed wrongly.

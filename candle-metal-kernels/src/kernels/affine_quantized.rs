@@ -58,7 +58,9 @@
 //!   3 to 4 times the 32 x 32 tile kernel (which MLX's `qmm_t` equals).
 //!
 //! The kernels that run the fused work around the product (norm, bias, activation, residual, see
-//! [`AffineFusion`]) are the simdgroup-matrix kernel and the NAX ones.
+//! [`AffineFusion`]) are the simdgroup-matrix kernel and the NAX ones. The norm of the NAX kernels never
+//! rounds `x * norm_weight`, so that its result does not depend on the size of the activations (see
+//! [`AffineFusion`]).
 //!
 //! # How the neural-accelerator kernels are built and loaded
 //!
@@ -515,6 +517,11 @@ const NAX_MAX_ROWS: usize = 256;
 /// kernels were not measured against that).
 const NAX_FUSED_MAX_ROWS: usize = 128;
 
+/// The matrix-vector kernel normalizes the activations first (`norm_first` of the kernel: a pass over them before the
+/// multiplies) for more rows than this, one tile of its 16 rows: where the weights are decoded for several tiles, scaling
+/// the decoded weights by the norm weight, which is the way for one tile, costs more than that pass.
+const NAX_NORM_FIRST_ROWS: usize = 16;
+
 /// The fewest rows for which the NAX tile kernel is considered (below, its 32 rows per tile are mostly empty).
 const NAX_TILE_MIN_ROWS: usize = 32;
 
@@ -764,6 +771,24 @@ impl AffineAct {
 ///
 /// The sums are in `f32` and the result is rounded once. See [`AffineFusionArgs`] for the operands and
 /// [`affine_fused_matmul_supported`] for the products that have a kernel.
+///
+/// # The size of the activations and of the norm weight
+///
+/// With a `norm`, no kernel rounds `x * norm_weight` to the activation type: that product has no bound
+/// but the range of the type (a value of 3000 in a row of 1024 times a norm weight of 100 is 300000,
+/// beyond the 65504 of `f16`, and the rows of a model's residual stream and the weights of its norms
+/// reach such sizes), where the normalized value times the weight is at most `sqrt(k)` times the weight. The
+/// simdgroup-matrix kernel multiplies in `f32`. The neural-accelerator kernels, which multiply in the
+/// activation type, normalize the activations first for more than 16 rows (a pass over them sums the
+/// squares, and they enter the multiplies as `x / rms * norm_weight`, rounded once like the separate
+/// norm's result) and for up to 16 rows (one tile) take them as they are, multiply the decoded weights by
+/// the norm weight and scale the sum by `1 / rms` at the end (no pass over the activations, whose latency
+/// matters for one tile; for more tiles the multiplication of the weights, repeated for each of them, costs
+/// more than the pass). Activations of any size that `f16` can hold therefore give the finite result of
+/// the separate norm and product. The one bound that remains, for up to 16 rows on the accelerators,
+/// is a property of the parameters, not of the data: the decoded weights times the norm weight must be
+/// finite in the activation type (at most 65504 for `f16`; a model's weights are in the tens at most).
+/// Tests: `fused_norm_of_activations_beyond_the_range_of_the_dtype`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct AffineFusion {
     pub norm: bool,
@@ -1566,6 +1591,7 @@ pub(crate) fn dispatch_matmul(
                     (2, Value::U16(fusion_kind.act.constant())),
                     (3, Value::Bool(fusion_kind.bias)),
                     (4, Value::Bool(fusion_kind.residual)),
+                    (7, Value::Bool(fusion_kind.norm && m > NAX_NORM_FIRST_ROWS)),
                 ])),
             )?;
             encoder.set_compute_pipeline_state(&pipeline);
