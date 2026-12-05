@@ -90,3 +90,146 @@ fn the_pipeline_cache_serves_a_later_device() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn enabling_the_pipeline_cache_again_keeps_the_cache_that_is_open() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("candle-core-cache-again-{}", std::process::id()));
+    let (device, metal) = metal()?;
+    let file = metal.enable_pipeline_cache(Some(&dir))?;
+    let expected = computation(&device)?;
+    let before = metal.kernels().pipeline_cache_stats().unwrap();
+    assert_eq!(before.added, metal.kernel_stats().pipelines);
+    // Every part of a program that wants the cache on can ask: nothing is reopened, nothing the
+    // cache has not written yet is lost.
+    for _ in 0..20 {
+        assert_eq!(metal.enable_pipeline_cache(Some(&dir))?, file);
+    }
+    assert_eq!(metal.kernels().pipeline_cache_stats().unwrap(), before);
+    metal
+        .kernels()
+        .flush_pipeline_cache()
+        .map_err(candle_core::Error::wrap)?;
+
+    let (other_device, other) = metal_second()?;
+    other.enable_pipeline_cache(Some(&dir))?;
+    assert_eq!(computation(&other_device)?, expected);
+    let stats = other.kernels().pipeline_cache_stats().unwrap();
+    assert_eq!((stats.hits, stats.misses), (before.added, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A computation whose kernels depend on the thread and the round, so that every device keeps
+/// adding pipelines to its cache for a while.
+fn varied_computation(device: &Device, thread: usize, round: usize) -> Result<f32> {
+    let n = 8 + 4 * round;
+    let a = Tensor::arange(0f32, (n * n) as f32, device)?.reshape((n, n))?;
+    let b = a.to_dtype(DType::F16)?.to_dtype(DType::F32)?;
+    let mut c = a.matmul(&b)?;
+    c = if (thread + round) % 2 == 0 {
+        c.exp()?
+    } else {
+        c.tanh()?
+    };
+    if (thread + round) % 3 == 0 {
+        c = (c.sqrt()? + 1.0)?;
+    }
+    c.sum_all()?.to_scalar::<f32>()
+}
+
+/// Devices on threads of one process, all with the pipeline cache on the same directory, running
+/// something, going quiet for longer than the pause before the writer thread writes the archive
+/// of a cache (so that the archives of all of them are written at about the same time) and ending:
+/// Metal crashes when two of the archives are written at the same time, and every
+/// `Device::new_metal` has an archive of its own. The code that wrote them without a lock
+/// crashed in 8 of 8 runs of this with 8 devices, and 2 of 8 with 2.
+fn many_devices(count: usize, dir: Option<&std::path::Path>) {
+    std::thread::scope(|scope| {
+        for thread in 0..count {
+            scope.spawn(move || {
+                let (device, metal) = metal().unwrap();
+                if let Some(dir) = dir {
+                    metal.enable_pipeline_cache(Some(dir)).unwrap();
+                }
+                // (what every device does, which is in the file whichever of them wrote it last)
+                computation(&device).unwrap();
+                for round in 0..3 {
+                    varied_computation(&device, thread, round).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn several_devices_write_their_pipeline_caches_to_one_directory() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("candle-core-many-devices-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // The devices are dropped one after the other by the threads that end (each writes its
+    // archive when its kernels are dropped); the first run has to find no file.
+    many_devices(8, Some(&dir));
+    let (device, metal) = metal()?;
+    let file = metal.enable_pipeline_cache(Some(&dir))?;
+    assert!(file.exists(), "no pipeline cache file in {}", dir.display());
+    // what every device did is in the file, whichever of them wrote it last
+    computation(&device)?;
+    let stats = metal.kernels().pipeline_cache_stats().unwrap();
+    assert_eq!((stats.misses, stats.added), (0, 0), "{stats:?}");
+    assert_eq!(stats.hits, metal.kernel_stats().pipelines);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The child process of the next test: many devices, the cache on by `CANDLE_METAL_PIPELINE_CACHE`
+/// alone (no call to `enable_pipeline_cache`, no flush: the writer thread and the exit of the
+/// process write the archives).
+#[test]
+#[ignore = "run by several_devices_with_the_cache_of_the_environment in a child process"]
+fn many_devices_with_the_cache_of_the_environment_child() {
+    let count = std::env::var("CANDLE_CORE_CHILD_DEVICES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    if count > 0 {
+        many_devices(count, None);
+    }
+}
+
+#[test]
+fn several_devices_with_the_cache_of_the_environment() {
+    for devices in [2, 4, 8] {
+        let dir = std::env::temp_dir().join(format!(
+            "candle-core-env-devices-{devices}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for run in 0..3 {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "many_devices_with_the_cache_of_the_environment_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("CANDLE_METAL_PIPELINE_CACHE", &dir)
+                .env("CANDLE_CORE_CHILD_DEVICES", devices.to_string())
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "{devices} devices, run {run}: {status} (a crash in the writer of the pipeline caches?)"
+            );
+        }
+        assert!(
+            std::fs::read_dir(&dir).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".metalar")),
+            "{devices} devices: no pipeline cache file in {}",
+            dir.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
