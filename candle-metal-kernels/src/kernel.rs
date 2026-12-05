@@ -1393,12 +1393,13 @@ pub(crate) mod tests {
             good.len(),
             bad.len()
         );
-        assert!(
-            good.len() >= 8 && bad.len() >= 2 * good.len(),
-            "{} {}",
+        // (one function of each of the six sources that every GPU has; with the accelerators the six kernels of
+        // `affine_quantized_nax` and the first of `gemm_nax`)
+        assert_eq!(
             good.len(),
-            bad.len()
+            6 + if accelerators_in_use(&device) { 7 } else { 0 }
         );
+        assert!(bad.len() >= 2 * good.len(), "{} {}", good.len(), bad.len());
         for line in &good {
             kernels
                 .check_pipeline_spec(&device, line)
