@@ -1104,6 +1104,73 @@ pub(crate) mod tests {
         assert_eq!(fresh.used_pipelines().len(), 5);
     }
 
+    /// A manifest that was recorded on a GPU with neural accelerators lists pipelines of the sources for
+    /// them; where the accelerators cannot be used (here: `CANDLE_METAL_DISABLE_NAX=1`, in a process of its
+    /// own, which is what a GPU of an older generation or a system before macOS 26.2 sees) the prewarm
+    /// skips those and counts them as skipped, not as failed, and creates the others.
+    #[test]
+    fn the_prewarm_skips_the_pipelines_of_accelerators_that_this_system_cannot_use() {
+        if std::env::var_os("CANDLE_METAL_DISABLE_NAX").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "kernel::tests::the_prewarm_skips_the_pipelines_of_accelerators_that_this_system_cannot_use",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("CANDLE_METAL_DISABLE_NAX", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "the process with the accelerators off:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let device = Device::system_default().unwrap();
+        assert!(!nax_supported(&device));
+        let affine = Some(
+            "#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n",
+        );
+        let spec = |source, defines: Option<&str>, name: &str| PipelineSpec {
+            source,
+            defines: defines.map(str::to_string),
+            name: name.to_string(),
+            constants: Vec::new(),
+        };
+        let manifest = vec![
+            spec(Source::Unary, None, "cos_f32"),
+            spec(
+                Source::AffineQuantizedNax,
+                affine,
+                "affine_qmv_nax_wk8_bn16",
+            ),
+            spec(
+                Source::GemmNax,
+                Some("#define GEMM_T half\n"),
+                "gemm_nax_nt_32x64_w1x2",
+            ),
+            spec(Source::Unary, None, "no_such_kernel"),
+        ];
+        let kernels = Kernels::new();
+        let report = kernels.prewarm(&device, &manifest, 2);
+        assert_eq!(
+            (
+                report.requested,
+                report.created,
+                report.failed,
+                report.skipped
+            ),
+            (4, 1, 1, 2)
+        );
+        // nothing of the accelerator sources was compiled or loaded
+        let stats = kernels.stats();
+        assert_eq!(stats.pipelines, 1);
+        assert_eq!(stats.source_libraries + stats.aot_libraries, 1);
+    }
+
     #[test]
     fn recorded_pipelines_make_a_manifest_that_reads_back() {
         let file = std::env::temp_dir().join(format!(
