@@ -88,6 +88,8 @@ pub(crate) struct Problem<'a> {
     pub x: &'a [f32],
     /// The same activations as the bits of `f16` values, when they are half precision and the CPU
     /// has the half precision kernel (`qmm_neon_f16`): that kernel reads them instead of `x`.
+    /// (Only the aarch64 kernels read them.)
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     pub x16: Option<&'a [u16]>,
     /// Per-group sums of the activations, `[m, k / group_size]`.
     pub sumx: &'a [f32],
