@@ -50,8 +50,25 @@
 //! Dropping a barrier, binding the cache or an output of one of the kernels as an input, or
 //! dropping the wait between encoders makes these tests fail: one of each was tried when they
 //! were written.
+//!
+//! # Products around the attention
+//!
+//! The step between two attentions can be the dense product of the first programs, or the
+//! quantized products of `candle_nn::affine`, which run on different kernels according to the
+//! number of rows, the dtype and the GPU (on the GPUs with neural accelerators: the
+//! matrix-vector kernel from 4 rows, the tile kernel for many, and the dense product of
+//! `Tensor::matmul` too), with the work around the product fused into the kernel: the residual
+//! (which is the state of the chain, produced by the norm of the step before), a bias, a feed-forward
+//! block whose gate and up projections run as one product with the norm of its input as a prologue
+//! and a gated activation as its epilogue, followed by the down projection with the residual fused
+//! in. Those kernels read the residual and the weights of the norm through bindings of their own
+//! and write their results in buffers that the next operation reads, so a binding that the encoder
+//! does not track (or an output bound as an input) is a race here as well. The programs of this
+//! kind (`Program::products`) mostly run in `f16` (`f32` and `bf16` do not reach the accelerators)
+//! with the shapes and numbers of rows of the attention programs.
 
 use candle::{DType, Device, Result, Tensor};
+use candle_nn::affine::{Activation, AffineQTensor, Fusion};
 use candle_nn::attention::{
     qk_norm_rope_kv_append, qk_norm_rope_sdpa_ragged, sdpa_ragged, RaggedKeys,
 };
@@ -121,8 +138,37 @@ enum Attention {
     Dependent,
 }
 
+/// What turns the output of the attention of a step into the rows of the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Projection {
+    /// The dense product of the first programs, `+ x` and the norm as separate operations.
+    Dense,
+    /// The dense product in the layout of a linear layer (`flat @ w.t()`), which the GPUs with
+    /// neural accelerators run on a kernel of their own for `f16` and `bf16`.
+    DenseLinear,
+    /// The quantized product (`matmul_t`), `+ x` and the norm as separate operations.
+    Quantized,
+    /// The quantized product with the residual `x` added in the kernel, then the norm.
+    FusedResidual,
+    /// The quantized product with a bias and the residual `x` added in the kernel, then the norm.
+    FusedBiasResidual,
+    /// A feed-forward block: the quantized product, `+ x`, then the gate and up projections as one
+    /// product with the norm of its input and the gated activation fused, the down projection with
+    /// the residual fused, then the norm.
+    FusedBlock,
+}
+
+impl Projection {
+    /// Whether the product needs weights of the program (the dense product of the first programs
+    /// draws its own).
+    fn needs_weights(self) -> bool {
+        self != Projection::Dense
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Step {
+    projection: Projection,
     attention: Attention,
     /// The slot of the first new row of the step.
     first_slot: usize,
@@ -149,6 +195,9 @@ struct Program {
     norms: bool,
     /// No data dependency between the steps but the cache (see the module documentation).
     independent: bool,
+    /// Bits per weight of the quantized projections, and the width of the feed-forward block.
+    bits: usize,
+    ff: usize,
     steps: Vec<Step>,
     seed: u64,
 }
@@ -232,6 +281,7 @@ impl Program {
                     .collect();
                 let starts = (0..rows).map(|_| rng.below(max_pos - 1) as u32).collect();
                 Step {
+                    projection: Projection::Dense,
                     attention,
                     first_slot,
                     plan,
@@ -252,9 +302,45 @@ impl Program {
             max_pos,
             norms: rng.chance(75),
             independent,
+            bits: 4,
+            ff: 128,
             steps,
             seed,
         }
+    }
+
+    /// A program of the same attention steps with quantized projections between them (see the
+    /// module documentation): mostly `f16`, the one dtype that the accelerators take, and always a
+    /// chain (the products have to feed the attention). The choices come from a stream of their
+    /// own, so that the attention programs of a seed stay what they were.
+    fn products(seed: u64) -> Self {
+        let mut p = Program::random(seed);
+        let mut rng = Rng::new(seed ^ 0xA110_C8ED_0F5E_ED5);
+        p.independent = false;
+        p.dtype = match rng.below(10) {
+            0..=5 => DType::F16,
+            6..=7 => DType::F32,
+            _ => DType::BF16,
+        };
+        p.bits = [4, 4, 4, 8, 3, 6, 2, 5][rng.below(8)];
+        p.ff = 128 * (1 + rng.below(3));
+        // Several kinds in one program, so that a product meets the fused work of its neighbours.
+        let kinds = [
+            Projection::DenseLinear,
+            Projection::Quantized,
+            Projection::FusedResidual,
+            Projection::FusedBiasResidual,
+            Projection::FusedBlock,
+        ];
+        let favourite = kinds[rng.below(kinds.len())];
+        for step in &mut p.steps {
+            step.projection = match rng.below(10) {
+                0 => Projection::Dense,
+                1..=4 => favourite,
+                _ => kinds[rng.below(kinds.len())],
+            };
+        }
+        p
     }
 }
 
@@ -263,6 +349,79 @@ impl Program {
 struct Outcome {
     x: Vec<f32>,
     cache: Vec<f32>,
+}
+
+/// The quantized weights of the products of a program (on the CPU, they are moved to the device of
+/// every run): the projection of the attention output to the next fused QKV row, the gate and up
+/// projections of the feed-forward block as one matrix, the down projection, and a bias.
+#[derive(Default)]
+struct Weights {
+    /// The weights of the dense linear product, `[n, k]` (used as `w.t()`).
+    dense: Option<Tensor>,
+    wq: Option<AffineQTensor>,
+    gate_up: Option<AffineQTensor>,
+    down: Option<AffineQTensor>,
+    bias: Option<Tensor>,
+}
+
+impl Weights {
+    fn new(p: &Program) -> Result<Self> {
+        let used = |f: fn(Projection) -> bool| p.steps.iter().any(|s| f(s.projection));
+        if !used(Projection::needs_weights) {
+            return Ok(Weights::default());
+        }
+        let cpu = Device::Cpu;
+        let mut rng = Rng::new(p.seed ^ 0x57A7_1C0D);
+        let (rows_out, k_in) = (p.n_q + 2 * p.n_kv, p.n_q * p.d);
+        let width = rows_out * p.d;
+        // `n * k` values of the noise of a layer of `k` inputs, small enough to keep a chain contractive.
+        let noise = |rng: &mut Rng, n: usize, k: usize| -> Result<Tensor> {
+            let scale = 0.6 / (k as f32).sqrt();
+            let w: Vec<f32> = (0..n * k).map(|_| rng.noise(scale)).collect();
+            Tensor::from_vec(w, (n, k), &cpu)?.to_dtype(p.dtype)
+        };
+        let make = |rng: &mut Rng, n: usize, k: usize| -> Result<AffineQTensor> {
+            AffineQTensor::quantize(&noise(rng, n, k)?, p.bits, 64)
+        };
+        let dense = noise(&mut rng, width, k_in)?;
+        let wq = make(&mut rng, width, k_in)?;
+        let block = used(|k| k == Projection::FusedBlock);
+        let (gate_up, down) = if block {
+            (
+                Some(make(&mut rng, 2 * p.ff, width)?),
+                Some(make(&mut rng, width, p.ff)?),
+            )
+        } else {
+            (None, None)
+        };
+        let bias: Vec<f32> = (0..width).map(|_| rng.noise(0.5)).collect();
+        Ok(Weights {
+            dense: Some(dense),
+            wq: Some(wq),
+            gate_up,
+            down,
+            bias: Some(Tensor::from_vec(bias, width, &cpu)?.to_dtype(p.dtype)?),
+        })
+    }
+
+    fn on(&self, device: &Device) -> Result<Self> {
+        let q = |w: &Option<AffineQTensor>| w.as_ref().map(|w| w.to_device(device)).transpose();
+        Ok(Weights {
+            dense: self
+                .dense
+                .as_ref()
+                .map(|w| w.to_device(device))
+                .transpose()?,
+            wq: q(&self.wq)?,
+            gate_up: q(&self.gate_up)?,
+            down: q(&self.down)?,
+            bias: self
+                .bias
+                .as_ref()
+                .map(|b| b.to_device(device))
+                .transpose()?,
+        })
+    }
 }
 
 fn host(t: &Tensor) -> Result<Vec<f32>> {
@@ -274,7 +433,8 @@ fn host(t: &Tensor) -> Result<Vec<f32>> {
 
 /// Runs `p` on `device`. With `serialize` the device is synchronized after every operation, so
 /// that no two of them are in flight together.
-fn run(p: &Program, device: &Device, serialize: bool) -> Result<Outcome> {
+fn run(p: &Program, qw: &Weights, device: &Device, serialize: bool) -> Result<Outcome> {
+    let qw = qw.on(device)?;
     let sync = |_: &Tensor| -> Result<()> {
         if serialize {
             device.synchronize()?;
@@ -386,9 +546,45 @@ fn run(p: &Program, device: &Device, serialize: bool) -> Result<Outcome> {
             kept.push(flat);
             continue;
         }
-        let next = flat.matmul(&proj)?;
-        sync(&next)?;
-        let sum = (&next + &x)?;
+        let quantized = |w: &Option<AffineQTensor>| -> AffineQTensor {
+            w.clone().expect("the weights of the projection")
+        };
+        let wq = || quantized(&qw.wq);
+        let sum = match step.projection {
+            Projection::Dense => {
+                let next = flat.matmul(&proj)?;
+                sync(&next)?;
+                (&next + &x)?
+            }
+            Projection::DenseLinear => {
+                let w = qw.dense.as_ref().expect("the dense weights");
+                let next = flat.matmul(&w.t()?)?;
+                sync(&next)?;
+                (&next + &x)?
+            }
+            Projection::Quantized => {
+                let next = wq().matmul_t(&flat)?;
+                sync(&next)?;
+                (&next + &x)?
+            }
+            Projection::FusedResidual => wq().matmul_t_fused(&flat, &Fusion::new().residual(&x))?,
+            Projection::FusedBiasResidual => {
+                let bias = qw.bias.as_ref().expect("a bias");
+                wq().matmul_t_fused(&flat, &Fusion::new().bias(bias).residual(&x))?
+            }
+            Projection::FusedBlock => {
+                let next = wq().matmul_t(&flat)?;
+                sync(&next)?;
+                let y = (&next + &x)?;
+                sync(&y)?;
+                let norm_and_gate = Fusion::new()
+                    .rms_norm(&ones, EPS)
+                    .activation(Activation::GatedSilu);
+                let h = quantized(&qw.gate_up).matmul_t_fused(&y, &norm_and_gate)?;
+                sync(&h)?;
+                quantized(&qw.down).matmul_t_fused(&h, &Fusion::new().residual(&y))?
+            }
+        };
         sync(&sum)?;
         x = rms_norm(&sum, &ones, EPS)?;
         sync(&x)?;
@@ -407,8 +603,9 @@ fn run(p: &Program, device: &Device, serialize: bool) -> Result<Outcome> {
 
 fn describe(p: &Program) -> String {
     let kinds: Vec<_> = p.steps.iter().map(|s| s.attention).collect();
+    let projections: Vec<_> = p.steps.iter().map(|s| s.projection).collect();
     format!(
-        "seed {} {}{:?} rows {} heads {}/{} d {} old {} steps {} norms {} {:?}",
+        "seed {} {}{:?} rows {} heads {}/{} d {} old {} steps {} norms {} {:?} bits {} ff {} {:?}",
         p.seed,
         if p.independent { "independent " } else { "" },
         p.dtype,
@@ -419,7 +616,10 @@ fn describe(p: &Program) -> String {
         p.old,
         p.steps.len(),
         p.norms,
-        kinds
+        kinds,
+        p.bits,
+        p.ff,
+        projections
     )
 }
 
@@ -446,6 +646,16 @@ fn first_difference(a: &Outcome, b: &Outcome) -> Option<String> {
 }
 
 fn chains(label: &str, select: impl Fn(&Program) -> bool) -> Result<()> {
+    chains_of(label, Program::random, select)
+}
+
+/// The programs of `make` that `select` accepts, as many as `CANDLE_CHAINS` says, from the seeds
+/// that the environment says.
+fn chains_of(
+    label: &str,
+    make: fn(u64) -> Program,
+    select: impl Fn(&Program) -> bool,
+) -> Result<()> {
     let gpu = Device::new_metal(0)?;
     let count = env_usize("CANDLE_CHAINS", 6);
     let first = env_usize("CANDLE_CHAINS_SEED", 1) as u64;
@@ -456,13 +666,14 @@ fn chains(label: &str, select: impl Fn(&Program) -> bool) -> Result<()> {
     while tried < count {
         seed += 1;
         // `CANDLE_CHAINS_ONLY=<seed>` repeats the program of a failure message.
-        let p = Program::random(if only != 0 { only } else { seed });
+        let p = make(if only != 0 { only } else { seed });
         if only == 0 && !select(&p) {
             continue;
         }
         tried += 1;
-        let serial = run(&p, &gpu, true)?;
-        let again = run(&p, &gpu, true)?;
+        let weights = Weights::new(&p)?;
+        let serial = run(&p, &weights, &gpu, true)?;
+        let again = run(&p, &weights, &gpu, true)?;
         // The kernels are deterministic: two runs that nothing overlaps are the same bits.
         if let Some(diff) = first_difference(&serial, &again) {
             failures.push(format!(
@@ -480,7 +691,7 @@ fn chains(label: &str, select: impl Fn(&Program) -> bool) -> Result<()> {
         }
         // The same program without a synchronization between the operations, twice.
         for attempt in 0..2 {
-            let free = run(&p, &gpu, false)?;
+            let free = run(&p, &weights, &gpu, false)?;
             if let Some(diff) = first_difference(&serial, &free) {
                 failures.push(format!(
                     "{}: run {attempt} without synchronization differs from the serialized one: {diff}",
@@ -523,23 +734,90 @@ fn the_attention_of_a_split_step_waits_for_the_cache_write() -> Result<()> {
     })
 }
 
+/// Chains whose products between the attentions are quantized (on the GPUs with neural
+/// accelerators from 4 rows on the kernels of the accelerators), with the fused work of every kind.
+#[test]
+fn quantized_products_see_the_writes_of_the_dispatches_before_them() -> Result<()> {
+    chains_of("products", Program::products, |_| true)
+}
+
+/// Chains of `f16` programs with enough rows for the matrix-vector kernel of the accelerators
+/// (4 and more, the tile kernel from a few dozen), the products of every kind.
+#[test]
+fn products_on_the_accelerators_are_ordered_with_the_attention() -> Result<()> {
+    chains_of("products f16", Program::products, |p| {
+        p.dtype == DType::F16 && (4..32).contains(&p.rows)
+    })
+}
+
+/// Chains of `f16` programs with so many rows that the products take the tile kernel of the
+/// accelerators (where it is the faster one) and the dense kernel of `Tensor::matmul` the tall
+/// tile.
+#[test]
+fn products_of_many_rows_are_ordered_with_the_attention() -> Result<()> {
+    chains_of("products f16 many rows", Program::products, |p| {
+        p.dtype == DType::F16 && p.rows >= 32
+    })
+}
+
+/// Chains of programs that all multiply the output of the attention with a dense weight in the
+/// layout of a linear layer (the dense kernel of the accelerators for `f16` and `bf16`).
+#[test]
+fn dense_linear_products_are_ordered_with_the_attention() -> Result<()> {
+    chains_of("dense linear", Program::products, |p| {
+        p.dtype != DType::F32
+            && p.steps
+                .iter()
+                .all(|s| matches!(s.projection, Projection::DenseLinear | Projection::Dense))
+            && p.steps
+                .iter()
+                .any(|s| s.projection == Projection::DenseLinear)
+    })
+}
+
+/// Chains whose steps all fuse work into the product (a residual, a bias, a feed-forward block):
+/// the fused kernels read the state of the chain through their own bindings.
+#[test]
+fn fused_products_read_what_the_dispatches_before_them_wrote() -> Result<()> {
+    chains_of("fused products", Program::products, |p| {
+        p.steps.iter().all(|s| {
+            matches!(
+                s.projection,
+                Projection::FusedResidual | Projection::FusedBiasResidual | Projection::FusedBlock
+            )
+        })
+    })
+}
+
 /// The chains compute what they should: a program in `f32` on the GPU is what the composition
 /// of plain tensor ops gives on the CPU.
 #[test]
 fn chains_on_the_gpu_are_the_chains_of_the_cpu() -> Result<()> {
+    chains_against_the_cpu(Program::random, 7_000_003)
+}
+
+/// The same for the programs with quantized products (the fused products against the separate
+/// operations of the CPU, which is what `matmul_t_fused` is defined to be).
+#[test]
+fn chains_with_quantized_products_on_the_gpu_are_the_chains_of_the_cpu() -> Result<()> {
+    chains_against_the_cpu(Program::products, 9_000_011)
+}
+
+fn chains_against_the_cpu(make: fn(u64) -> Program, seed_stride: u64) -> Result<()> {
     let gpu = Device::new_metal(0)?;
     let count = env_usize("CANDLE_CHAINS", 6);
-    let mut seed = env_usize("CANDLE_CHAINS_SEED", 1) as u64 * 7_000_003;
+    let mut seed = env_usize("CANDLE_CHAINS_SEED", 1) as u64 * seed_stride;
     let mut tried = 0;
     while tried < count {
         seed += 1;
-        let p = Program::random(seed);
+        let p = make(seed);
         if p.dtype != DType::F32 {
             continue;
         }
         tried += 1;
-        let on_gpu = run(&p, &gpu, true)?;
-        let on_cpu = run(&p, &Device::Cpu, false)?;
+        let weights = Weights::new(&p)?;
+        let on_gpu = run(&p, &weights, &gpu, true)?;
+        let on_cpu = run(&p, &weights, &Device::Cpu, false)?;
         assert_eq!(on_gpu.x.len(), on_cpu.x.len());
         for (name, g, c) in [
             ("x", &on_gpu.x, &on_cpu.x),
