@@ -561,16 +561,20 @@ AFFINE_UNROLL
       const float scale = (fuse_norm && !norm_first) ? rsqrt(sq[r] / float(K) + norm_eps) : 1.0f;
       const int64_t out_row = (fm + 8 * r) * static_cast<int64_t>(n_out);
       if (gated) {
-        vec<T, 4> v;
+        // (Two fragments of columns, the gate rows and the up rows: the host runs the gated activation with BN = 32
+        // only. With 16 columns per threadgroup there is no second fragment, `D[1]` does not exist.)
+        if constexpr (TN >= 2) {
+          vec<T, 4> v;
 AFFINE_UNROLL
-        for (short j = 0; j < 4; j++) {
-          float out = affine_silu(D[0][4 * r + j] * scale) * (D[1][4 * r + j] * scale);
-          if (fuse_res) {
-            out += float(res[16 * static_cast<int64_t>(tid.y) * n_out + out_row + y_col + coord.x + j]);
+          for (short j = 0; j < 4; j++) {
+            float out = affine_silu(D[0][4 * r + j] * scale) * (D[1][4 * r + j] * scale);
+            if (fuse_res) {
+              out += float(res[16 * static_cast<int64_t>(tid.y) * n_out + out_row + y_col + coord.x + j]);
+            }
+            v[j] = static_cast<T>(out);
           }
-          v[j] = static_cast<T>(out);
+          *(device vec<T, 4>*)(y + out_row + y_col + coord.x) = v;
         }
-        *(device vec<T, 4>*)(y + out_row + y_col + coord.x) = v;
       } else {
 AFFINE_UNROLL
         for (short t = 0; t < TN; t++) {
