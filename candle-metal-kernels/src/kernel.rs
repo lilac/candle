@@ -247,8 +247,10 @@ pub struct PrewarmReport {
     pub requested: usize,
     /// The pipelines that did not exist yet and were created.
     pub created: usize,
-    /// The pipelines that could not be created (a function that the library does not have, for
-    /// instance, in a manifest of another version of the crate).
+    /// The pipelines that could not be created: a function that the library does not have, or a
+    /// line that gives no value to a function constant that the function needs (see
+    /// [`Kernels::check_pipeline_spec`]), for instance, in a manifest of another version of the
+    /// crate or one that was written by hand.
     pub failed: usize,
     /// The pipelines of the sources for the neural accelerators (`affine_quantized_nax`, `gemm_nax`)
     /// that were not created because this GPU or system cannot use them (a manifest that was
@@ -810,13 +812,71 @@ impl Kernels {
         write_manifest(&self.used_pipelines())
     }
 
+    /// Whether the pipeline that `spec` names can be created, without creating it: the library
+    /// loads (or compiles), the function is in it, the line gives a value to every function
+    /// constant that the function declares and needs (`MTLFunctionConstant.required`: the
+    /// kernel uses it without asking whether it is defined), and the values have the types that
+    /// the kernel declares. A line that does not is stale (the kernel changed after the manifest
+    /// was recorded: it has a constant more now) or was written by hand, and the pipeline that it
+    /// would make is not the one that anything asks for. (More values than the function declares
+    /// are not a mistake: Metal ignores them.)
+    ///
+    /// A line without any value for a function that declares constants would not be a failure
+    /// of the call that creates the pipeline but the end of the process: Metal aborts when it
+    /// is asked to make a pipeline of a function that was not specialized. [`Kernels::prewarm`]
+    /// checks every line first, and counts the ones that do not pass as failed.
+    pub fn check_pipeline_spec(
+        &self,
+        device: &Device,
+        spec: &PipelineSpec,
+    ) -> Result<(), MetalKernelError> {
+        let defines = spec.defines.as_deref().map(intern);
+        let library = self.load_library_with_defines(device, spec.source, defines)?;
+        let declared = library
+            .declared_constants(&spec.name)
+            .ok_or_else(|| MetalKernelError::LoadFunctionError(spec.name.clone()))?;
+        let missing: Vec<_> = declared
+            .iter()
+            .filter(|c| c.required && !spec.constants.iter().any(|(index, _)| *index == c.index))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(MetalKernelError::LoadFunctionError(format!(
+                "{} declares function constants ({}) that the line gives no value, so it is not a \
+                 pipeline of the kernel as it is now (a manifest that was recorded for another \
+                 version of the kernels, or written by hand: record it again)",
+                spec.name,
+                crate::metal::library::describe_constants(&missing)
+            )));
+        }
+        // (a value of another type than the one that the kernel declares is refused when the function
+        // is specialized, with a message that does not say which constant)
+        for (index, value) in &spec.constants {
+            if let Some(c) = declared.iter().find(|c| c.index == *index) {
+                if c.data_type != value.data_type() {
+                    return Err(MetalKernelError::LoadFunctionError(format!(
+                        "{} declares the function constant {} {} as {} and the line gives a {}",
+                        spec.name,
+                        c.index,
+                        c.name,
+                        crate::metal::library::data_type_name(c.data_type),
+                        crate::metal::library::data_type_name(value.data_type())
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Creates the pipelines of `specs` that do not exist yet, on `threads` threads at the same
     /// time. A program that knows which kernels it is going to use (it recorded them with
     /// [`Kernels::manifest`] in an earlier run) can do this on a background thread while it
     /// loads its weights: the Metal compiler works for all the threads at once, and what takes a
     /// second when the kernels are created one by one as the model needs them takes the time of
     /// the slowest one. Pipelines that cannot be created are counted in the report and skipped;
-    /// they are tried again, and fail again, when something uses them.
+    /// they are tried again, and fail again, when something uses them. Every line is checked
+    /// first with [`Kernels::check_pipeline_spec`], so a stale or hand written line is a counted
+    /// failure and never ends the process.
     pub fn prewarm(
         &self,
         device: &Device,
@@ -850,6 +910,10 @@ impl Kernels {
                             constants: spec.constant_values(),
                         };
                         let existed = self.pipelines.get(&key).ok().flatten().is_some();
+                        if !existed && self.check_pipeline_spec(device, spec).is_err() {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         match self.create_pipeline(device, key) {
                             Ok(_) if !existed => created.fetch_add(1, Ordering::Relaxed),
                             Ok(_) => 0,
@@ -1170,6 +1234,206 @@ pub(crate) mod tests {
         let stats = kernels.stats();
         assert_eq!(stats.pipelines, 1);
         assert_eq!(stats.source_libraries + stats.aot_libraries, 1);
+    }
+
+    /// The specialization of a source that the tests below use (the sources that have none: `None`).
+    fn test_defines(source: Source) -> Defines {
+        match source {
+            Source::AffineQuantized | Source::AffineQuantizedNax => Some(
+                "#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n",
+            ),
+            Source::GemmNax => Some("#define GEMM_T half\n"),
+            _ => None,
+        }
+    }
+
+    /// Whether the sources for the neural accelerators build and run here (and no failure of their
+    /// kernels is being faked, which turns them off for the rest of the process).
+    fn accelerators_in_use(device: &Device) -> bool {
+        nax_supported(device) && crate::kernels::injected_nax_build_failure().is_none()
+    }
+
+    /// The libraries of every source that this system can build (the sources for the
+    /// accelerators need Metal 4 and are left out where they do not build or are not used).
+    fn libraries_of_all_sources(
+        kernels: &Kernels,
+        device: &Device,
+    ) -> Vec<(Source, Defines, crate::metal::Library)> {
+        let mut libraries = Vec::new();
+        for source in Source::ALL {
+            if crate::aot_spec::needs_metal4(source.file_stem()) && !accelerators_in_use(device) {
+                continue;
+            }
+            let defines = test_defines(source);
+            let library = kernels
+                .load_library_with_defines(device, source, defines)
+                .unwrap_or_else(|e| panic!("{source:?}: {e}"));
+            libraries.push((source, defines, library));
+        }
+        libraries
+    }
+
+    /// A kernel that declares function constants is not a pipeline until it is given values, and
+    /// Metal does not fail when it is asked for one without them: it aborts the process (`Compute
+    /// Pipeline Descriptor Validation: function ... cannot be used to build a pipeline state`).
+    /// For every function of every source that declares constants, asking for the pipeline without
+    /// values is an error, which says which constants are missing, and creates nothing; the plain
+    /// functions are not touched by this. (An abort here is a crash of the whole test binary.)
+    #[test]
+    fn a_function_with_function_constants_is_an_error_and_not_an_abort_without_values() {
+        let device = Device::system_default().unwrap();
+        let kernels = Kernels::new();
+        let mut with_constants = std::collections::BTreeSet::new();
+        let (mut plain, mut declaring) = (0, 0);
+        for (source, defines, library) in libraries_of_all_sources(&kernels, &device) {
+            for name in library.function_names() {
+                let declared = library.declared_constants(&name).unwrap();
+                if declared.is_empty() {
+                    plain += 1;
+                    assert!(
+                        library.get_function(&name, None).is_ok(),
+                        "{source:?} {name}"
+                    );
+                    continue;
+                }
+                declaring += 1;
+                with_constants.insert(source.name());
+                let error = kernels
+                    .load_pipeline_with_defines(&device, source, defines, name.clone(), None)
+                    .err()
+                    .unwrap_or_else(|| panic!("{source:?} {name}: a pipeline without values"))
+                    .to_string();
+                assert!(
+                    error.contains(&name) && error.contains(&declared[0].name),
+                    "{error}"
+                );
+                assert!(library.get_function(&name, None).is_err());
+            }
+        }
+        eprintln!("{declaring} functions declare constants and {plain} do not; sources: {with_constants:?}");
+        // the sources whose kernels are specialized by function constants (the ones of the
+        // accelerators only where this system builds them)
+        for source in [
+            Source::AffineQuantized,
+            Source::Gemm,
+            Source::Sdpa,
+            Source::Ternary,
+            Source::QkNormRope,
+            Source::QkRopeSdpaRagged,
+        ] {
+            assert!(with_constants.contains(source.name()), "{source:?}");
+        }
+        if accelerators_in_use(&device) {
+            assert!(with_constants.contains(Source::AffineQuantizedNax.name()));
+            assert!(with_constants.contains(Source::GemmNax.name()));
+        }
+        assert!(plain > 100);
+        assert_eq!(kernels.stats().pipelines, 0);
+    }
+
+    /// A manifest line that gives no value to a function constant that its function needs (a
+    /// stale line, one that was written by hand) is a failed pipeline in the report of the prewarm
+    /// and in the check of the line, with the constants named, and never the end of the process;
+    /// the complete line of the same function is created. For the first function that declares
+    /// constants of every source that has some, and for all the kernels of the accelerators: no
+    /// constants, a value of the wrong type, all but one (the kernel was changed after the line
+    /// was recorded), all.
+    #[test]
+    fn a_manifest_line_without_the_function_constants_of_its_function_is_a_failed_pipeline() {
+        let device = Device::system_default().unwrap();
+        let kernels = Kernels::new();
+        let value = |c: &crate::metal::library::DeclaredConstant| match c.data_type {
+            objc2_metal::MTLDataType::Bool => crate::Value::Bool(false),
+            objc2_metal::MTLDataType::UShort => crate::Value::U16(0),
+            other => panic!(
+                "{}: a function constant of type {other:?}: extend this test",
+                c.name
+            ),
+        };
+        let (mut good, mut bad) = (Vec::new(), Vec::new());
+        for (source, defines, library) in libraries_of_all_sources(&kernels, &device) {
+            let mut names = library.function_names();
+            names.sort();
+            let wanted = if source == Source::AffineQuantizedNax {
+                6
+            } else {
+                1
+            };
+            let mut picked = 0;
+            for name in names {
+                let declared = library.declared_constants(&name).unwrap();
+                if declared.is_empty() || picked == wanted {
+                    continue;
+                }
+                picked += 1;
+                let spec = |constants: Vec<(usize, crate::Value)>| PipelineSpec {
+                    source,
+                    defines: defines.map(str::to_string),
+                    name: name.clone(),
+                    constants,
+                };
+                let all: Vec<_> = declared.iter().map(|c| (c.index, value(c))).collect();
+                bad.push(spec(Vec::new()));
+                // the value of the first constant has another type than the one that is declared
+                let mut typed = all.clone();
+                typed[0].1 = match typed[0].1 {
+                    crate::Value::Bool(_) => crate::Value::U16(0),
+                    _ => crate::Value::Bool(false),
+                };
+                bad.push(spec(typed));
+                if all.len() > 1 {
+                    // the last constant is the one that the kernel gained after the line was recorded
+                    bad.push(spec(all[..all.len() - 1].to_vec()));
+                }
+                good.push(spec(all));
+            }
+        }
+        eprintln!(
+            "{} complete lines and {} lines that lack constants",
+            good.len(),
+            bad.len()
+        );
+        assert!(
+            good.len() >= 8 && bad.len() >= 2 * good.len(),
+            "{} {}",
+            good.len(),
+            bad.len()
+        );
+        for line in &good {
+            kernels
+                .check_pipeline_spec(&device, line)
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        for line in &bad {
+            let error = kernels
+                .check_pipeline_spec(&device, line)
+                .expect_err(&line.to_string())
+                .to_string();
+            assert!(
+                error.contains(&line.name) && error.contains("function constant"),
+                "{error}"
+            );
+        }
+        // everything in one manifest, in an order that mixes them
+        let mut manifest = Vec::new();
+        let (mut goods, mut bads) = (good.iter(), bad.iter());
+        loop {
+            let (first, line, second) = (bads.next(), goods.next(), bads.next());
+            if first.is_none() && line.is_none() {
+                break;
+            }
+            manifest.extend(first.cloned());
+            manifest.extend(line.cloned());
+            manifest.extend(second.cloned());
+        }
+        let report = kernels.prewarm(&device, &manifest, 4);
+        assert_eq!(report.requested, good.len() + bad.len());
+        assert_eq!(report.skipped, 0);
+        assert_eq!((report.created, report.failed), (good.len(), bad.len()));
+        assert_eq!(kernels.stats().pipelines, good.len() as u64);
+        // asking again: the pipelines exist, the stale lines fail again
+        let again = kernels.prewarm(&device, &manifest, 2);
+        assert_eq!((again.created, again.failed), (0, bad.len()));
     }
 
     #[test]

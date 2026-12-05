@@ -140,6 +140,18 @@ cargo run --release --example pipeline_manifest -- merge run1.txt run2.txt > man
 cargo run --release --example pipeline_manifest -- check manifest.txt --threads 8
 ```
 
+**Record a manifest, do not write one.** A kernel that is specialized by function constants
+(`Sdpa`, the affine and the accelerator kernels, the dense `Gemm`, ...) is only a pipeline once
+every constant that it needs has a value, and a line has to say them all: `GemmNax gemm_nax_nt_32x64_w1x2
+0=b:1,1=b:1` and not the name of the kernel alone. (Metal does not report a function without
+values as an error, it aborts the process when a pipeline is made of it.) `prewarm` and `check` look
+at every line first with `Kernels::check_pipeline_spec`: a line that gives no value to a function constant
+that its function declares and needs (a manifest that was recorded before the kernel gained one, or
+that was written by hand) is counted in `PrewarmReport::failed`, the tool names the line and the
+constants, nothing is built from it and nothing ends. The same holds for `Kernels::load_pipeline`
+without constants for such a function: an error. A line that gives more than the function declares is
+harmless and is created as before.
+
 ### Keep the GPU code between runs: `CANDLE_METAL_PIPELINE_CACHE`
 
 `Kernels::enable_pipeline_cache(device, directory)` (or `CANDLE_METAL_PIPELINE_CACHE=1`, or a

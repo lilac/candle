@@ -13,8 +13,10 @@
 
 use anyhow::{bail, Context, Result};
 use candle_metal_kernels::metal::Device;
-use candle_metal_kernels::{merge_manifests, parse_manifest, Kernels};
+use candle_metal_kernels::source::Source;
+use candle_metal_kernels::{merge_manifests, nax_supported, parse_manifest, Kernels};
 use clap::{Parser, Subcommand};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -73,6 +75,24 @@ fn main() -> Result<()> {
                 stats.aot_library_time.as_secs_f64() * 1e3,
                 stats.pipeline_time.as_secs_f64() * 1e3,
             );
+            if report.failed > 0 {
+                // which lines, and why: a kernel that was renamed or removed, a line that gives no
+                // value to a function constant that its function needs (a manifest that was
+                // recorded for another version of the kernels, or written by hand: record it again)
+                let made: HashSet<_> = kernels.used_pipelines().into_iter().collect();
+                for spec in &specs {
+                    let accelerators =
+                        matches!(spec.source, Source::AffineQuantizedNax | Source::GemmNax);
+                    if made.contains(spec) || (accelerators && !nax_supported(&device)) {
+                        continue;
+                    }
+                    let reason = match kernels.check_pipeline_spec(&device, spec) {
+                        Err(e) => e.to_string(),
+                        Ok(()) => "the pipeline could not be created".to_string(),
+                    };
+                    eprintln!("failed: {spec}: {reason}");
+                }
+            }
             if report.failed > 0 || !rejected.is_empty() {
                 bail!("the manifest is not current");
             }

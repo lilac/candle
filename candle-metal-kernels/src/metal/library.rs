@@ -25,6 +25,13 @@ impl Library {
             .collect()
     }
 
+    /// The function `name`, specialized by `constant_values` if there are any.
+    ///
+    /// A function that declares function constants (see [`Function::declared_constants`]) is only
+    /// complete once values were given to them: a pipeline cannot be made of the function that
+    /// the library gives for its plain name, and Metal does not fail when one is tried, it aborts
+    /// the process (`Compute Pipeline Descriptor Validation: function ... cannot be used to
+    /// build a pipeline state`). So asking for such a function without values is an error here.
     pub fn get_function(
         &self,
         name: &str,
@@ -43,13 +50,92 @@ impl Library {
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or(MetalKernelError::LoadFunctionError(name.to_string()))?,
         };
-
-        Ok(Function { raw: function })
+        let function = Function { raw: function };
+        if constant_values.is_none() {
+            let declared = function.declared_constants();
+            if !declared.is_empty() {
+                return Err(MetalKernelError::LoadFunctionError(format!(
+                    "{name} declares function constants ({}) and no values were given for them: a \
+                     pipeline cannot be made of it",
+                    describe_constants(&declared)
+                )));
+            }
+        }
+        Ok(function)
     }
+
+    /// The function constants that the function `name` declares, without making a function that
+    /// has to be specialized (see [`Function::declared_constants`]); `None` when the library has
+    /// no such function.
+    pub fn declared_constants(&self, name: &str) -> Option<Vec<DeclaredConstant>> {
+        let function = self.raw.newFunctionWithName(&NSString::from_str(name))?;
+        Some(Function { raw: function }.declared_constants())
+    }
+}
+
+/// A function constant that a function declares (`constant bool x [[function_constant(3)]];`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredConstant {
+    pub index: usize,
+    pub name: String,
+    /// Whether the function uses the constant without checking that it is defined
+    /// (`is_function_constant_defined`): a pipeline of a specialization that does not give it a
+    /// value is not the one that the kernel was written for.
+    pub required: bool,
+    /// The type that the kernel declares (`bool`, `ushort`, ...): a value of another type is
+    /// refused when the function is specialized.
+    pub data_type: MTLDataType,
+}
+
+/// The name of the type of a function constant, as the kernels write it.
+pub(crate) fn data_type_name(data_type: MTLDataType) -> String {
+    let name = match data_type {
+        MTLDataType::Bool => "bool",
+        MTLDataType::UShort => "ushort",
+        MTLDataType::ULong => "ulong",
+        MTLDataType::UInt => "uint",
+        MTLDataType::Int => "int",
+        MTLDataType::Float => "float",
+        MTLDataType::Half => "half",
+        other => return format!("{other:?}"),
+    };
+    name.to_string()
+}
+
+/// `3 fuse_bias, 4 fuse_res` for the messages about function constants.
+pub(crate) fn describe_constants(constants: &[DeclaredConstant]) -> String {
+    constants
+        .iter()
+        .map(|c| format!("{} {}", c.index, c.name))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub struct Function {
     raw: Retained<ProtocolObject<dyn MTLFunction>>,
+}
+
+impl Function {
+    /// The function constants that the function declares, by index; none for a function that is
+    /// complete as it is.
+    pub fn declared_constants(&self) -> Vec<DeclaredConstant> {
+        let dictionary = self.raw.functionConstantsDictionary();
+        let mut constants: Vec<DeclaredConstant> = dictionary
+            .allKeys()
+            .iter()
+            .filter_map(|key| {
+                let constant = dictionary.objectForKey(&key)?;
+                Some(DeclaredConstant {
+                    index: constant.index(),
+                    name: constant.name().to_string(),
+                    required: constant.required(),
+                    data_type: constant.r#type(),
+                })
+            })
+            .collect();
+        constants.sort_by_key(|c| c.index);
+        constants
+    }
 }
 
 impl AsRef<ProtocolObject<dyn MTLFunction>> for Function {
@@ -101,7 +187,7 @@ impl std::hash::Hash for Value {
 }
 
 impl Value {
-    fn data_type(&self) -> MTLDataType {
+    pub(crate) fn data_type(&self) -> MTLDataType {
         match self {
             // usize is usually u64 aka ulong, but can be u32 on 32-bit systems.
             // https://developer.apple.com/documentation/objectivec/nsuinteger
