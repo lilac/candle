@@ -80,10 +80,11 @@ impl<'a> Fusion<'a> {
         Self::default()
     }
 
-    /// Normalizes the rows of `x` first: `x / sqrt(mean(x^2) + eps) * weight` (`weight`: `[k]`). Rows of any
-    /// size are fine (see the [module documentation](self)); with up to 16 rows on the neural accelerators the
-    /// quantized weights times `weight` must be finite in the dtype of `x`, which they are for the weights of a
-    /// model.
+    /// Normalizes the rows of `x` first: `x / sqrt(mean(x^2) + eps) * weight` (`weight`: `[k]`). The size of the
+    /// rows does not matter, whatever kernel runs the product: none rounds `x * weight` to the dtype of `x`, which
+    /// leaves the range of `f16` for the large values that a model's residual stream carries. With up to 16 rows on
+    /// the neural accelerators the quantized weights times `weight` must be finite in the dtype of `x`, which they
+    /// are for the weights of a model.
     pub fn rms_norm(mut self, weight: &'a Tensor, eps: f32) -> Self {
         self.rms_norm = Some((weight, eps));
         self
