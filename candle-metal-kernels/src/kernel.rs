@@ -632,7 +632,7 @@ impl Kernels {
     }
 
     /// The pipelines that were created so far as the text of a manifest (see
-    /// [`PipelineSpec`]), to be given to [`parse_manifest`] and [`Kernels::prewarm`] by the next
+    /// [`PipelineSpec`]), to be given to [`crate::parse_manifest`] and [`Kernels::prewarm`] by the next
     /// run of the program.
     pub fn manifest(&self) -> String {
         write_manifest(&self.used_pipelines())
