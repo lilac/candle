@@ -24,6 +24,7 @@ struct QkRopeSdpa {
     keys: RaggedKeys,
     scale: f32,
     simdgroups: Option<usize>,
+    heads_per_group: Option<usize>,
 }
 
 impl candle::CustomOp3 for QkRopeSdpa {
@@ -127,7 +128,7 @@ impl candle::CustomOp3 for QkRopeSdpa {
             .build()?;
         let encoder = device.command_encoder()?;
         encoder.set_label("qk_rope_sdpa_ragged");
-        candle_metal_kernels::call_qk_rope_sdpa_ragged(
+        candle_metal_kernels::call_qk_rope_sdpa_ragged_with_heads(
             device.device(),
             &encoder,
             device.kernels(),
@@ -159,6 +160,7 @@ impl candle::CustomOp3 for QkRopeSdpa {
             &output,
             self.scale,
             self.simdgroups,
+            self.heads_per_group,
         )
         .map_err(candle::Error::wrap)?;
         let storage = candle::MetalStorage::new(output, device.clone(), elem_count, q.dtype());
@@ -237,12 +239,37 @@ pub fn qk_norm_rope_sdpa_ragged_with_simdgroups(
     q_norm: Option<&Tensor>,
     k_norm: Option<&Tensor>,
     eps: f32,
+    tables: (&Tensor, &Tensor, &Tensor),
+    caches: (&Tensor, &Tensor, &Tensor),
+    first_slot: usize,
+    keys: &RaggedKeys,
+    scale: f32,
+    simdgroups: Option<usize>,
+) -> Result<Tensor> {
+    qk_norm_rope_sdpa_ragged_with_launch(
+        q, k, v, q_norm, k_norm, eps, tables, caches, first_slot, keys, scale, simdgroups, None,
+    )
+}
+
+/// [`qk_norm_rope_sdpa_ragged`] with an explicit number of simdgroups per threadgroup and of query heads per
+/// threadgroup (1, 2 or 4, a divisor of the heads per key / value head: the kernel then runs
+/// `heads / that` threadgroups per row instead of the number that the planner picks). For tests and tuning.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope_sdpa_ragged_with_launch(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    q_norm: Option<&Tensor>,
+    k_norm: Option<&Tensor>,
+    eps: f32,
     (cos, sin, pos): (&Tensor, &Tensor, &Tensor),
     (k_cache, v_cache, offset): (&Tensor, &Tensor, &Tensor),
     first_slot: usize,
     keys: &RaggedKeys,
     scale: f32,
     simdgroups: Option<usize>,
+    heads_per_group: Option<usize>,
 ) -> Result<Tensor> {
     let (rows, seq, n_q, n_kv, d) = check(
         q,
@@ -309,6 +336,7 @@ pub fn qk_norm_rope_sdpa_ragged_with_simdgroups(
             keys: keys.clone(),
             scale,
             simdgroups,
+            heads_per_group,
         },
     )
 }

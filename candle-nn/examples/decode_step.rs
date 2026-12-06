@@ -23,7 +23,9 @@
 //! * `fused`: the products of [`AffineQTensor::matmul_t_fused`] (the norms, the gated activation
 //!   and the residual adds run inside the product kernels where there is one for the shape);
 //! * `ragged`: the whole attention of the layer (q / k norm, RoPE, KV append and the attention)
-//!   in one dispatch ([`candle_nn::attention::qk_norm_rope_sdpa_ragged`]);
+//!   in one dispatch ([`candle_nn::attention::qk_norm_rope_sdpa_ragged`]), with `g1`, `g2`, `g4` the number
+//!   of query heads of a threadgroup (the planner's choice without: one threadgroup per query head for a
+//!   step of one row);
 //! * `async`: the token never leaves the device: the next step is encoded and committed before the
 //!   host has seen the token of the previous one (see `--loop`).
 //!
@@ -39,7 +41,9 @@
 use anyhow::{bail, Result};
 use candle::{DType, Device, Tensor, D};
 use candle_nn::affine::{Activation, AffineQTensor, Fusion};
-use candle_nn::attention::{qk_norm_rope_kv_append, qk_norm_rope_sdpa_ragged, RaggedKeys};
+use candle_nn::attention::{
+    decode::qk_norm_rope_sdpa_ragged_with_launch, qk_norm_rope_kv_append, RaggedKeys,
+};
 use candle_nn::ops;
 use clap::Parser;
 use half::f16;
@@ -332,6 +336,8 @@ struct Variant {
     fused: bool,
     ragged: bool,
     asynchronous: bool,
+    /// Query heads per threadgroup of the fused attention (`g<N>`; the planner's choice if not given).
+    heads: Option<usize>,
 }
 
 fn parse_variant(s: &str) -> Result<Variant> {
@@ -342,6 +348,9 @@ fn parse_variant(s: &str) -> Result<Variant> {
             "fused" => v.fused = true,
             "ragged" => v.ragged = true,
             "async" => v.asynchronous = true,
+            other if other.starts_with('g') && other[1..].parse::<usize>().is_ok() => {
+                v.heads = Some(other[1..].parse()?)
+            }
             other => bail!("unknown switch {other} in variant {s}"),
         }
     }
@@ -422,7 +431,7 @@ impl Model {
         let k4 = all.narrow(2, nh, nkv)?;
         let v4 = all.narrow(2, nh + nkv, nkv)?;
         let attn = if v.ragged {
-            let a = qk_norm_rope_sdpa_ragged(
+            let a = qk_norm_rope_sdpa_ragged_with_launch(
                 &q4,
                 &k4,
                 &v4,
@@ -434,6 +443,8 @@ impl Model {
                 p,
                 &inputs.keys,
                 scale,
+                None,
+                v.heads,
             )?;
             mark("attention");
             a
