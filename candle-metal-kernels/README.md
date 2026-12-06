@@ -150,7 +150,14 @@ that its function declares and needs (a manifest that was recorded before the ke
 that was written by hand) is counted in `PrewarmReport::failed`, the tool names the line and the
 constants, nothing is built from it and nothing ends. The same holds for `Kernels::load_pipeline`
 without constants for such a function: an error. A line that gives more than the function declares is
-harmless and is created as before.
+harmless and is created as before, as long as its index is one that Metal has: Metal aborts the process
+for a function constant at an index above 65535 (`failed assertion: Constant index (N) must be smaller
+than 65536`) just as it does for a function without its values, so such a line cannot be read
+(`parse_manifest` lists it as unreadable, `pipeline_manifest check` names it and fails, and
+`MetalDevice::prewarm_kernels` counts it as failed), `Kernels::check_pipeline_spec` refuses a `PipelineSpec`
+that was made in code with one, and the creation of the function constant values (`Library::get_function`,
+so every `load_pipeline*` of this crate) is an error for one: every value that this crate gives a function
+constant goes through that check.
 
 ### Keep the GPU code between runs: `CANDLE_METAL_PIPELINE_CACHE`
 
@@ -180,8 +187,19 @@ directory in one process:
   written after every 3: 73 to 89 of them left after 42 writes), so the cache replaces its archive
   after every write by one that it loads from the file that was written. A write of an archive that
   has nothing new in it is not an error (Metal then moves its last file, which is gone: "no such file").
-* A write that was interrupted leaves a temporary file and a `<uuid>.metallib` in the directory;
-  they are deleted when a cache is opened and they are 10 minutes old.
+* A write works in a directory of its own, `pipelines-<...>.writing-<pid>-<n>` next to the archive: the temporary
+  file that is renamed to the archive when it is complete, and the `<uuid>.metallib` that Metal makes next to the file
+  it serializes (and deletes when it is done). A write that was interrupted leaves that directory; a cache that is
+  opened deletes the ones that are 10 minutes old, and nothing else: the cache only deletes what it made (the
+  archives `pipelines-*.metalar` beyond the 4 most recently used, and these directories), so the directory can be
+  shared with other files, a `<uuid>.metallib` of another program included.
+* A write that fails loses nothing. A directory that cannot be written (read-only, full) fails the write before Metal
+  is asked for anything, which matters because Metal clears the archive object of a serialization that fails (the
+  next one finds "Nothing to serialize" and a later one has only what was added after it: a later run found 10 of 20
+  pipelines). A write that fails after that (inside Metal, or when the finished file is moved to its place) makes the
+  archive again from the file and the descriptors of the pipelines that were not written, and the next write (`flush`,
+  the end of the cache, the exit of the program; not a timer: a failure that goes on would be tried again and again)
+  writes them.
 
 ### What it buys
 
@@ -298,9 +316,16 @@ same".
 ## The Metal validation layers and the neural-accelerator kernels
 
 **Do the kernels for the neural accelerators (`*_nax.metal`, the M5 and later) read or write outside of their
-buffers? No** (`NAX_BOUNDS.md` has the evidence and the commands to repeat it). What `MTL_SHADER_VALIDATION=1`
-reports about them is the layer's own build of the kernels, and it is not a reason to doubt them. But it means that
-**the accelerator kernels cannot be run under the layer**: with it on, their results differ from run to run.
+buffers? No access outside of a buffer was found** (`NAX_BOUNDS.md` has the evidence and the commands to repeat it):
+every access that the source of the kernels expresses is inside its buffer in 27,324 products of the formats, shapes
+and fusions that were tried, and the shipped kernels change no byte outside of their result in a 96 MB arena. What
+the tests cannot show stays with that answer: that the GPU code that the system compiles from the source has no
+load that the source does not have (a hoisted load would read zero or a neighbour here, and nothing reports it),
+that shapes and formats that were not tried are safe, and why the layer fails (the cause is not established). What
+`MTL_SHADER_VALIDATION=1` reports about the kernels is, as far as these tests can tell, the layer's own build of
+them: it is no more a proof that they are wrong than the tests are one that they are right. What follows does not
+depend on that: **the accelerator kernels cannot be run under the layer**, with it on their results differ from run
+to run.
 
 What the layer does:
 
@@ -311,23 +336,46 @@ What the layer does:
   regions of the result stay zero or are wrong. In every report that was examined bits 16 to 31 of the 48-bit address are
   wrong and the rest is right;
 * **the tile kernel** (`affine_qmm_t_nax`) **and the dense product `gemm_nax`** are affected as well, much more
-  rarely (the tile kernel: about 0.1 % of the values of a product, 8 bit, 513 or more rows; the dense product: one
-  product of 40 in one of 6 scans): the statement that only the matrix-vector kernel is affected was wrong. In the
-  random dependency chains (`candle-nn/tests/attention_dependency_chains.rs`) under the layer with the accelerators on
-  (20 iterations of the 10 tests, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_POISON=nan`: 15 pass, 5
-  fail) the test of programs made of nothing but dense products and attention failed with "two serialized runs
-  differ" (a program of four dense products, whose only matrix kernel is `gemm_nax`; run alone, with and without the
-  layer, it passed 40 of 40 times, like every program of the chains with the accelerators off). The kernels of every
-  GPU that use more than 16 KB of threadgroup memory (`affine_qmv_mma_wk8_tm5` / `tm6`, which have no accelerators
-  in them) are misreported the same way (29 reports and 17 of 580 products that differed with the default checks), so
-  the layer is not a trustworthy arbiter for them either; MLX's own accelerator kernels (99 shapes) were not
-  affected;
+  rarely (the tile kernel: about 0.1 % of the values of a product, 8 bit, 513 or more rows; the dense product: 1 or
+  2 products of 40 in 1 or 2 of 6 scans, in two measurements, and **without any "Invalid" report of the layer**: it
+  gives different results without naming an address, which suggests that it mis-executes the cooperative tensor
+  code rather than shows a wrong address, and that is not proven either): the statement that only the
+  matrix-vector kernel is affected was wrong. In the random dependency chains
+  (`candle-nn/tests/attention_dependency_chains.rs`) under the layer with the accelerators on (20 iterations of
+  the 10 tests, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_POISON=nan`: 15 to 17 pass, 3 to 5 fail in
+  two measurements) the test of programs made of nothing but dense products and attention failed with "two
+  serialized runs differ" (a program of four dense products, whose only matrix kernel is `gemm_nax`; run alone, with
+  and without the layer, it passed 40 of 40 times, like every program of the chains with the accelerators off). The simdgroup-matrix
+  kernels of every GPU (`affine_qmv_mma_*`, which have no accelerators in them) are misreported the same way: a scan
+  of 580 plain and fused products with the accelerators off (8 runs each, `layer_child_without_the_accelerators`)
+  finds 13 to 20 of them whose results differ from run to run with the default checks (four measurements, mostly with
+  33 to 48 rows, and `f32` with a norm), 18 and 19 after the arrays of their threadgroup memory were made smaller (see
+  the end of this section): the size is not the whole cause. Measured product by product (a scratch program, not in this
+  tree, that compiles the shader of the base `df6b4f4d` and the one of this tree side by side and compares every run bit
+  for bit with a run without the layers; plain `f16` products, N x K = 2048 x 1024, every format of 2 to 8 bits with
+  groups of 32, 64 and 128, 5 to 20 runs of each, `MTL_SHADER_VALIDATION=1` with or without `MTL_DEBUG_LAYER=1`): up to
+  32 rows (`tm1` to `tm4`) nothing differs, on either version. With 33 to 48 rows (`tm5` and `tm6`, which spill
+  registers in the system's own compile, 80 to 96 and 144 bytes per thread in a Metal System Trace without any layer) products
+  differ from run to run **on the base as well**: its 4 bit `tm6` (41 and 48 rows) in 19 to 20 of 20 runs for every group,
+  about 4 % of the threadgroups of a product being wrong in all of their rows (at N = 8192 its 2 bit one too; at N = 64
+  hardly any run differs: few threadgroups hide it). This tree's `tm5` with 3 bits (33 and 40 rows) differs in 12 to 20
+  of 20 runs for every group, where the base's does not (0 of 20): that depends on the epilogue that the fused work added
+  (the epilogue of the base on the rest of this tree is stable; other forms of it, the row pointer made once for
+  instance, are stable for the plain product and move the instability to other fusions and bit widths), so it is the
+  shape of the code and not an access. Not every kernel that spills is unstable (the base's 3 bit `tm5` and `tm6` are
+  not), so the layer is not a trustworthy arbiter for products of 33 or more rows, on this tree or on the base; MLX's
+  own accelerator kernels (99 shapes) were not affected;
 * it does not happen without the layer (48000 dispatches of 120 products, and every other test, and 27324 products
   with a check at every access), nor with `MTL_DEBUG_LAYER=1` alone; with the accelerators switched off
   (`CANDLE_METAL_DISABLE_NAX=1`) the same 120 products (three scans, 30 runs each, with
   `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0`, the setting with the highest rate) were stable and reported nothing, and
-  so were the random dependency chains (47 of 50 seeds in each of four settings, the 3 others abort on the debug
-  layer's own limit of threadgroup memory), apart from the large-threadgroup-memory kernels named above;
+  so were most of the random dependency chains: with both layers and the accelerators off 47 to 48 of 50 seeds pass in
+  each of four settings (50 of 50 in each of four settings without the layers). The 2 to 3 seeds that fail, "two
+  serialized runs differ", are the simdgroup-matrix kernels named above: a 48 rows 4 bit product (`tm6`, seed 23, in
+  all four settings) and `f32` products of 10 to 12 rows (seeds 1, 22, 24 and 48, one or two per setting); without the
+  layers all of them pass. Before the arrays of the threadgroup memory were made smaller 3 seeds (12, 23, 24)
+  aborted on the debug layer's own limit of it in every setting. An earlier measurement of the same tree gave 50 of 50
+  in each setting: the layers' results vary from run to run;
   the kernels as their author delivered them, before any merge, do the same;
 * how often depends on the layer's own checks, the number of threadgroups and the timing: 7 of 120 products
   differed with the default checks and 67 with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` in 8 scans of 30 runs each (3
@@ -339,7 +387,7 @@ What the layer does:
 What was settled without the layer (`candle-metal-kernels/NAX_BOUNDS.md`, the module `nax_bounds` of the tests):
 a check of every device and threadgroup access of the kernels as they run (32 sites; each one reports when it is
 displaced outside of its buffer, and no other does), 27324 products of every format, shape, fusion and buffer offset
-of the vector, tile and dense kernels: no access outside of a buffer; a 96 MB arena in which the products of the
+of the vector, tile and dense kernels: no access outside of a buffer was found; a 96 MB arena in which the products of the
 configurations that fail under the layer change no byte outside of their result; and the layer on a build of the same
 kernels without the accelerators' multiplies, where it reports no access of device memory outside of a buffer and
 reports every displaced one. On these systems the GPU does not fault for an access outside of every buffer (the load
@@ -353,6 +401,16 @@ are run under them do), and do not take a run of the accelerator kernels under `
 for or against them. The ignored test `nax_vector_kernel_under_shader_validation` shows the layer's behaviour and prints
 how many of 20 runs of one product differ from the first (`MTL_SHADER_VALIDATION=1
 MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 cargo test --lib -- --ignored --nocapture
-nax_vector_kernel_under_shader_validation`; without the layer none does). (`MTL_DEBUG_LAYER=1` also aborts on the kernels
-with more than 16 KB of static threadgroup memory, because it counts it twice: `affine_qmv_mma_wk8_tm5`, `tm6` and the
-f32 tile kernel of the accelerators; an artifact of the tool.)
+nax_vector_kernel_under_shader_validation`; without the layer none does). (`MTL_DEBUG_LAYER=1` and
+`MTL_SHADER_VALIDATION=1` together also abort on the kernels with more than 16 KB of static threadgroup memory: the
+shader validation doubles the memory that a pipeline reports and the debug layer checks the limit (`failed assertion:
+total used threadgroupMemoryLength(35840) must be <= 32768`); either of the two alone does not abort on them (tried with
+`affine_qmv_mma_wk8_tm5` of 17.9 KB). Of the affine kernels, that is today the f32 tile kernel of the accelerators
+(17,408 B, which the layers count as 34,816) only. The simdgroup-matrix kernels
+`affine_qmv_mma_wk8_tm5` and `tm6` were over it (17.9 and 21.5 KB) once the sums of squares of the fused RMS norm were
+kept in the array of the partial results of every kernel, the plain ones too. They have an array of their own now that
+only the kernels with a norm carry: a specialization without the norm does not have it (the plain `tm6` has the 10.8 KB
+that it had before the norm was fused, the one with a norm 12.1 KB, and the lanes that hold the same sums hand over one
+value instead of eight), and
+`the_matrix_vector_kernels_of_the_simdgroup_matrices_stay_under_16_kb_of_threadgroup_memory` keeps every one of them
+under 16 KB, as the pipelines report their `staticThreadgroupMemoryLength`.)

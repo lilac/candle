@@ -22,6 +22,11 @@
 //! the machine is never read, files that were not used for a while are deleted (the 4 most
 //! recently used are kept), and a file that cannot be read is replaced.
 //!
+//! The cache only ever deletes what it made: the archives (`pipelines-*.metalar`) and the
+//! directories of its writes (`pipelines-*.writing-*`, see below). Anything else in the directory is
+//! not touched, whatever its name and age, so the directory can be one that is shared with other
+//! files.
+//!
 //! # When it is written
 //!
 //! The archive is written (to a temporary file that replaces the old one) by one background
@@ -30,6 +35,16 @@
 //! Writing needs the libraries that the pipelines came from to be alive (Metal reads them while it
 //! serializes), which is why the last write is made by [`PipelineCache::close`], before the
 //! libraries go, and nothing is written after it.
+//!
+//! A write works in a directory of its own (`pipelines-<...>.writing-<pid>-<n>`, next to the
+//! archive): the temporary file that is renamed to the archive when it is complete, and the
+//! `<uuid>.metallib` that Metal makes next to the file it serializes and deletes when it is done.
+//! The directory is removed when the write is over; one that a dead process left is removed when a
+//! cache is opened and it is 10 minutes old. A directory that cannot be made (the caches directory
+//! is read-only, the disk is full) fails the write before Metal is asked for anything, which matters:
+//! Metal clears the archive object of a serialization that fails (the next one finds "Nothing to
+//! serialize"), so a write that fails after that point rebuilds the archive from the file and the
+//! pipelines that were added since the last write (see `recover`), and loses nothing.
 //!
 //! Metal loses pipelines from an archive object that it serializes again and again (see
 //! `write_locked`), so the cache serializes an archive object once: it replaces it by one that it
@@ -82,7 +97,8 @@ const KEEP_FILES: usize = 4;
 const QUIET_BEFORE_WRITE: Duration = Duration::from_millis(300);
 /// ...but never later than this after the first one that is not in the file yet.
 const LONGEST_WAIT_BEFORE_WRITE: Duration = Duration::from_secs(3);
-/// The temporary files that a write leaves behind when the process dies are deleted after this.
+/// The directories (and the temporary files of an earlier form of this code) that a write leaves behind when
+/// the process dies are deleted after this.
 const STALE_TEMPORARY_FILE: Duration = Duration::from_secs(600);
 
 /// The caches that exist: the writer thread looks at them, and the exit hook writes what they have
@@ -99,7 +115,7 @@ static WAKE: Wake = Wake {
 /// The lock for the whole process that every call to the archive functions of Metal takes, see the
 /// module documentation.
 static ARCHIVE_GATE: Mutex<()> = Mutex::new(());
-/// Numbers the temporary files, so that no two writes of a process use the same one.
+/// Numbers the directories of the writes, so that no two writes of a process use the same one.
 static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
 /// How many writer threads were started (one per process).
 static WRITER_THREADS: AtomicU64 = AtomicU64::new(0);
@@ -202,12 +218,23 @@ pub struct PipelineCacheStats {
     pub writes: u64,
 }
 
+/// What a pipeline was added to an archive with, kept until an archive that has it has been written: the
+/// archive is made again from these when a write fails (see `PipelineCache::recover`).
+struct Descriptor(Retained<MTLComputePipelineDescriptor>);
+
+// SAFETY: like `Archive`: a descriptor is only used, to add its pipeline to an archive, with the gate of the
+// process and the lock of that archive held exclusively, and it is not changed after it was made.
+unsafe impl Send for Descriptor {}
+unsafe impl Sync for Descriptor {}
+
 #[derive(Default)]
 struct Pending {
     /// Pipelines that were added since the archive was last written.
     unwritten: u64,
     first_unwritten: Option<Instant>,
     last_added: Option<Instant>,
+    /// What they were added with.
+    descriptors: Vec<Descriptor>,
 }
 
 struct Inner {
@@ -402,6 +429,7 @@ impl PipelineCache {
                 pending.unwritten += 1;
                 pending.first_unwritten.get_or_insert(now);
                 pending.last_added = Some(now);
+                pending.descriptors.push(Descriptor(descriptor));
             }
             added
         };
@@ -465,52 +493,39 @@ impl Inner {
         if lock(&self.pending).unwritten == 0 {
             return Ok(false);
         }
-        let tmp = self.path.with_extension(format!(
-            "tmp{}-{}",
-            std::process::id(),
-            TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed)
-        ));
+        // The directory of this write (see the module documentation). It is made first because it is
+        // what fails for the usual reasons (a directory that is read-only, a disk that is full), and then
+        // nothing has been asked of Metal yet: the archive is as it was.
+        let directory = WriteDirectory::new(&self.path)?;
+        let tmp = directory.file(&self.path);
         let url = NSURL::from_file_path(&tmp).ok_or_else(|| error("bad path", &tmp.display()))?;
-        if let Some(directory) = self.path.parent() {
-            // (somebody may have emptied the caches directory since the cache was opened)
-            let _ = std::fs::create_dir_all(directory);
-        }
-        let (serialized, unwritten) = {
+        let (serialized, taken) = {
             let gate = gate();
             let mut archive = self.archive.write().unwrap_or_else(|e| e.into_inner());
-            // Counted under the lock of the archive, which nothing changes while it is held: the
-            // count is exactly what the file will have that the last one did not. A count that
-            // runs ahead of the archive (a pipeline that is in this write and was counted for
-            // the next) makes the next write one of an archive that has nothing new in it, and
-            // Metal does not write that (see `nothing_to_write`).
-            let unwritten = {
-                let mut pending = lock(&self.pending);
-                let unwritten = pending.unwritten;
-                *pending = Pending::default();
-                unwritten
-            };
-            if unwritten == 0 {
+            // Taken under the lock of the archive, which nothing changes while it is held: the count is
+            // exactly what the file will have that the last one did not. A count that runs ahead of the
+            // archive (a pipeline that is in this write and was counted for the next) makes the next write
+            // one of an archive that has nothing new in it, and Metal does not write that (see
+            // `nothing_to_write`).
+            let taken = std::mem::take(&mut *lock(&self.pending));
+            if taken.unwritten == 0 {
                 return Ok(false);
             }
+            #[cfg(test)]
+            tests::before_serialize(directory.path());
             let serialized = archive.serialize(&gate, &url);
             if serialized.is_ok() && tmp.exists() {
                 if let Ok(fresh) = Archive::load(&gate, &self.device, &tmp) {
                     *archive = fresh;
                 }
             }
-            (serialized, unwritten)
+            (serialized, taken)
         };
-        // Nothing is lost when this fails: the next attempt writes what was counted now.
-        let give_back = || lock(&self.pending).unwritten += unwritten;
         match serialized {
             Ok(()) => {}
-            Err(e) if nothing_to_write(&e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Ok(false);
-            }
+            Err(e) if nothing_to_write(&e) => return Ok(false),
             Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                give_back();
+                self.recover(taken);
                 return Err(error("cannot write the archive", &e));
             }
         }
@@ -518,12 +533,44 @@ impl Inner {
             return Ok(false);
         }
         if let Err(e) = std::fs::rename(&tmp, &self.path) {
-            let _ = std::fs::remove_file(&tmp);
-            give_back();
+            self.recover(taken);
             return Err(error("cannot replace the archive file", &e));
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(true)
+    }
+
+    /// Makes the archive again after a write that did not reach the file, so that nothing is lost by it:
+    /// Metal clears the archive object of a serialization that fails (measured: the next write finds
+    /// "Nothing to serialize" and a later one has only what was added after the failure), and an archive
+    /// that was serialized and has not changed since writes nothing the next time (Metal moves the file of
+    /// its last write, which is not there any more), so the pipelines of a write that failed at the rename
+    /// would never reach the file. The new archive has what is in the file now (earlier writes, earlier
+    /// runs) and, added again from their descriptors, the pipelines that the failed write was to write and
+    /// those that were added since: all of them are unwritten again, and the next write (the next
+    /// `flush`, the end of the cache, or the exit of the program: not on a timer, a failure that goes on
+    /// would then be tried again and again) writes them.
+    fn recover(&self, taken: Pending) {
+        let gate = gate();
+        let mut archive = self.archive.write().unwrap_or_else(|e| e.into_inner());
+        let mut pending = lock(&self.pending);
+        let mut descriptors = taken.descriptors;
+        descriptors.append(&mut pending.descriptors);
+        let from_file = if self.path.exists() {
+            Archive::load(&gate, &self.device, &self.path).ok()
+        } else {
+            None
+        };
+        let Some(fresh) = from_file.or_else(|| Archive::new(&gate, &self.device).ok()) else {
+            // (no archive can be made: what there is stays, with the pipelines counted)
+            pending.unwritten += taken.unwritten;
+            pending.descriptors = descriptors;
+            return;
+        };
+        descriptors.retain(|d| fresh.add(&gate, &d.0));
+        *archive = fresh;
+        pending.unwritten = descriptors.len() as u64;
+        pending.descriptors = descriptors;
     }
 
     /// The last write; none follows it.
@@ -536,6 +583,43 @@ impl Inner {
         *closed = true;
         self.closed.store(true, Ordering::Release);
         written
+    }
+}
+
+/// The directory that one write of the archive works in, removed with whatever is in it (the temporary
+/// file, the `<uuid>.metallib` that Metal makes next to it) when the write is over, however it ends.
+struct WriteDirectory(PathBuf);
+
+impl WriteDirectory {
+    /// Makes the directory `<file without its extension>.writing-<pid>-<n>`, next to `file` (and the
+    /// directory of `file` if it is not there any more: somebody may have emptied the caches directory
+    /// since the cache was opened).
+    fn new(file: &Path) -> Result<Self, MetalKernelError> {
+        let name = format!(
+            "writing-{}-{}",
+            std::process::id(),
+            TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = file.with_extension(name);
+        std::fs::create_dir_all(&path)
+            .map_err(|e| error(&format!("cannot make {}", path.display()), &e))?;
+        Ok(Self(path))
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The temporary file of the archive `file`.
+    fn file(&self, file: &Path) -> PathBuf {
+        self.0.join(file.file_name().unwrap_or_default())
+    }
+}
+
+impl Drop for WriteDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -645,20 +729,12 @@ fn open_archive(device: &Device, path: &Path) -> Result<Archive, MetalKernelErro
     Archive::new(&gate, device).map_err(|e| error("cannot create an archive", &e))
 }
 
-/// What a write that was interrupted leaves in the directory: the temporary file of the cache and
-/// the library that Metal makes next to it (`<uuid>.metallib`).
+/// What a write that was interrupted leaves in the directory: its own directory (see [`WriteDirectory`]: the
+/// temporary file and the `<uuid>.metallib` that Metal makes in it) or, from an earlier form of this code,
+/// the temporary file. Only names that this cache gives to what it makes: a file of somebody else in a
+/// directory that is shared (a `<uuid>.metallib` of another program, say) is never one.
 fn is_leftover(name: &str) -> bool {
-    if name.starts_with("pipelines-") && name.contains(".tmp") {
-        return true;
-    }
-    let Some(stem) = name.strip_suffix(".metallib") else {
-        return false;
-    };
-    stem.len() == 36
-        && stem.char_indices().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => c == '-',
-            _ => c.is_ascii_hexdigit(),
-        })
+    name.starts_with("pipelines-") && (name.contains(".writing-") || name.contains(".tmp"))
 }
 
 /// Deletes the archives in `directory` that were used least recently, keeping [`KEEP_FILES`] and
@@ -679,7 +755,11 @@ fn prune(directory: &Path, current: &Path) {
         };
         if is_leftover(&name) {
             if now.duration_since(modified).unwrap_or_default() > STALE_TEMPORARY_FILE {
-                let _ = std::fs::remove_file(&path);
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         } else if path != current
             && path.extension().is_some_and(|e| e == "metalar")
@@ -759,6 +839,20 @@ mod tests {
         /// Replaces the value of `CANDLE_METAL_PIPELINE_CACHE` for the kernels created on this
         /// thread (the process environment is shared by all the tests).
         pub(super) static ENV_OVERRIDE: RefCell<Option<OsString>> = const { RefCell::new(None) };
+    }
+
+    /// The directory under which the writes are made to fail inside Metal: every write directory below
+    /// it is made read-only right before Metal serializes into it (what a disk that fills up or a
+    /// directory that is taken away while the write goes on do to a write that started well).
+    static FAIL_WRITES_UNDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    pub(super) fn before_serialize(write_directory: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let under = lock(&FAIL_WRITES_UNDER).clone();
+        if under.is_some_and(|dir| write_directory.starts_with(dir)) {
+            let _ =
+                std::fs::set_permissions(write_directory, std::fs::Permissions::from_mode(0o555));
+        }
     }
 
     /// A directory that is removed when it goes out of scope.
@@ -1394,44 +1488,210 @@ mod tests {
         lock(&cache.inner.pending).unwritten = 1;
         assert!(!cache.flush().unwrap());
         assert_eq!(cache.stats().writes, 1);
-        assert!(std::fs::read_dir(&dir.0).unwrap().all(|e| !e
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .contains(".tmp")));
+        assert!(std::fs::read_dir(&dir.0).unwrap().all(|e| {
+            let name = e.unwrap().file_name().to_string_lossy().into_owned();
+            !name.contains(".tmp") && !name.contains(".writing")
+        }));
         cache.close().unwrap();
     }
 
-    /// What an interrupted write left behind is removed when it is old, and nothing else is.
+    /// What an interrupted write left behind is removed when it is old, and nothing else is: only names
+    /// that this cache gives to what it makes, never a file or a directory of anybody else in a directory
+    /// that is shared (a `<uuid>.metallib` of another program, say), however old.
     #[test]
-    fn leftovers_of_interrupted_writes_are_deleted_when_they_are_old() {
+    fn leftovers_of_interrupted_writes_are_deleted_when_they_are_old_and_nothing_else_is() {
         let dir = TempDir::new("leftovers");
         std::fs::create_dir_all(&dir.0).unwrap();
         let now = SystemTime::now();
         let old = now - Duration::from_secs(3600);
         let uuid = "3F2504E0-4F89-11D3-9A0C-0305E82C3301";
-        let files = [
-            ("pipelines-gpu-os-id.tmp123-4", old, false),
-            ("pipelines-gpu-os-id.tmp123-5", now, true),
-            (&format!("{uuid}.metallib"), old, false),
-            ("4F89-11D3.metallib", old, true),
-            ("quantized.metallib", old, true),
-            ("other.txt", old, true),
+        let metallib = format!("{uuid}.metallib");
+        // (name, a directory with files in it, modified, kept)
+        let entries = [
+            // what a write that was interrupted left: its directory, with the temporary file and the
+            // library that Metal makes in it, and the temporary file of an earlier form of the code
+            ("pipelines-gpu-os-id.writing-123-4", true, old, false),
+            ("pipelines-gpu-os-id.writing-123-5", true, now, true),
+            ("pipelines-gpu-os-id.tmp123-4", false, old, false),
+            ("pipelines-gpu-os-id.tmp123-5", false, now, true),
+            // what is not this cache's, old as it is: a library with a name like the ones that Metal makes
+            // (the cache used to delete these: a directory chosen by the user can hold anybody's)
+            (metallib.as_str(), false, old, true),
+            ("4F89-11D3.metallib", false, old, true),
+            ("quantized.metallib", false, old, true),
+            ("other.txt", false, old, true),
+            ("writing-123-4", true, old, true),
+            ("other.writing-123-4", true, old, true),
+            ("other.tmp123-4", false, old, true),
         ];
-        for (name, modified, _) in &files {
+        let set_age = |path: &Path, modified: SystemTime| {
+            // (a directory is opened to read: setting the time needs no more)
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        for (name, is_dir, modified, _) in &entries {
             let path = dir.0.join(name);
-            std::fs::write(&path, b"x").unwrap();
-            let file = std::fs::File::options().write(true).open(&path).unwrap();
-            file.set_modified(*modified).unwrap();
+            if *is_dir {
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join("archive.metalar"), b"x").unwrap();
+                std::fs::write(path.join(&metallib), b"x").unwrap();
+            } else {
+                std::fs::write(&path, b"x").unwrap();
+            }
+            set_age(&path, *modified);
         }
         let kernels = Kernels::new();
         kernels
             .enable_pipeline_cache(&device(), Some(&dir.0))
             .unwrap();
-        for (name, _, kept) in &files {
+        for (name, _, _, kept) in &entries {
             assert_eq!(dir.0.join(name).exists(), *kept, "{name}");
         }
-        assert!(is_leftover(&format!("{uuid}.metallib")));
-        assert!(!is_leftover("pipelines-gpu-os-id.metalar"));
+        // a kept directory has what it had in it
+        assert!(dir
+            .0
+            .join("pipelines-gpu-os-id.writing-123-5")
+            .join(&metallib)
+            .exists());
+        assert!(dir.0.join("writing-123-4").join(&metallib).exists());
+        // the names that are the cache's
+        assert!(is_leftover("pipelines-gpu-os-id.writing-123-4"));
+        assert!(is_leftover("pipelines-gpu-os-id.tmp123-4"));
+        for foreign in [
+            metallib.as_str(),
+            "other.writing-1-1",
+            "pipelines-gpu-os-id.metalar",
+        ] {
+            assert!(!is_leftover(foreign), "{foreign}");
+        }
+    }
+
+    /// The names of the first and the second batch of pipelines of the tests that make a write fail.
+    fn two_batches() -> (Vec<String>, Vec<String>) {
+        let names = unary_names();
+        (names[..10].to_vec(), names[10..20].to_vec())
+    }
+
+    fn load_all(kernels: &Kernels, device: &Device, names: &[String]) {
+        for name in names {
+            kernels
+                .load_pipeline(device, Source::Unary, name.clone())
+                .unwrap();
+        }
+    }
+
+    /// What a later run finds in the file: `(hits, misses)` for the pipelines `names`.
+    fn later_run(dir: &Path, device: &Device, names: &[String]) -> (u64, u64) {
+        let later = Kernels::new();
+        later.enable_pipeline_cache(device, Some(dir)).unwrap();
+        load_all(&later, device, names);
+        let stats = later.pipeline_cache_stats().unwrap();
+        (stats.hits, stats.misses)
+    }
+
+    /// A write to a directory that cannot be written fails without touching the archive (the write
+    /// directory cannot be made, so Metal is not asked for anything), and loses nothing: Metal clears the
+    /// archive object of a serialization that fails, so the code that asked it to write into a directory
+    /// that is read-only (which was the case that was measured) lost the pipelines that were counted for
+    /// that write and, at the next write, the ones of the file as well: a later run found 10 of 20.
+    #[test]
+    fn a_write_to_a_directory_that_cannot_be_written_loses_nothing() {
+        skip_under_validation!();
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("read-only");
+        let device = device();
+        let (first, second) = two_batches();
+        let kernels = Kernels::new();
+        let file = kernels
+            .enable_pipeline_cache(&device, Some(&dir.0))
+            .unwrap();
+        let mode = |mode| std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(mode));
+        mode(0o555).unwrap();
+        if std::fs::write(dir.0.join("probe"), b"x").is_ok() {
+            // (a process that may write anywhere has nothing to test)
+            mode(0o755).unwrap();
+            eprintln!("skipped: this process can write to a read-only directory");
+            return;
+        }
+        load_all(&kernels, &device, &first);
+        assert!(kernels.flush_pipeline_cache().is_err());
+        assert!(!file.exists());
+        mode(0o755).unwrap();
+        load_all(&kernels, &device, &second);
+        assert!(kernels.flush_pipeline_cache().is_ok());
+        assert!(file.exists());
+        drop(kernels);
+        let all: Vec<String> = first.iter().chain(&second).cloned().collect();
+        assert_eq!(later_run(&dir.0, &device, &all), (20, 0));
+    }
+
+    /// A write that fails inside Metal, after the directory of the write was made (here: the write
+    /// directory becomes read-only before Metal serializes into it, which is what a full disk or a
+    /// directory that is taken away does to a write that started well), loses nothing either: the archive
+    /// is made again from the file and the descriptors of the pipelines that were not written.
+    #[test]
+    fn a_write_that_fails_inside_metal_loses_nothing() {
+        skip_under_validation!();
+        let dir = TempDir::new("fails-in-metal");
+        let device = device();
+        let (first, second) = two_batches();
+        let kernels = Kernels::new();
+        kernels
+            .enable_pipeline_cache(&device, Some(&dir.0))
+            .unwrap();
+        // the first batch is written, a second one is not: the file has the first
+        load_all(&kernels, &device, &first);
+        assert!(kernels.flush_pipeline_cache().is_ok());
+        let written = kernels.pipeline_cache_stats().unwrap().writes;
+        assert!(written >= 1);
+        *lock(&FAIL_WRITES_UNDER) = Some(dir.0.clone());
+        load_all(&kernels, &device, &second);
+        // (the writer thread tries too, and fails the same way)
+        assert!(kernels.flush_pipeline_cache().is_err());
+        assert!(kernels.flush_pipeline_cache().is_err());
+        assert_eq!(kernels.pipeline_cache_stats().unwrap().writes, written);
+        *lock(&FAIL_WRITES_UNDER) = None;
+        assert!(kernels.flush_pipeline_cache().is_ok());
+        drop(kernels);
+        let all: Vec<String> = first.iter().chain(&second).cloned().collect();
+        assert_eq!(later_run(&dir.0, &device, &all), (20, 0));
+        // no write directory is left behind by the failures
+        assert!(std::fs::read_dir(&dir.0).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".writing")));
+    }
+
+    /// A write that fails when the finished file is moved to its place (here: something that is not a file
+    /// is in the way) loses nothing: the pipelines that it was to write are written by the next one. The
+    /// archive object that was serialized and has not changed since writes nothing the next time (Metal
+    /// moves the file of its last write, which was deleted), so without the new archive they never arrive.
+    #[test]
+    fn a_write_that_cannot_replace_the_file_loses_nothing() {
+        skip_under_validation!();
+        let dir = TempDir::new("cannot-replace");
+        let device = device();
+        let (first, second) = two_batches();
+        let kernels = Kernels::new();
+        let file = kernels
+            .enable_pipeline_cache(&device, Some(&dir.0))
+            .unwrap();
+        load_all(&kernels, &device, &first);
+        assert!(kernels.flush_pipeline_cache().is_ok());
+        // the file is taken away and a directory with something in it is put in its place
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        std::fs::write(file.join("in the way"), b"x").unwrap();
+        load_all(&kernels, &device, &second);
+        assert!(kernels.flush_pipeline_cache().is_err());
+        assert!(kernels.flush_pipeline_cache().is_err());
+        std::fs::remove_dir_all(&file).unwrap();
+        assert!(kernels.flush_pipeline_cache().is_ok());
+        drop(kernels);
+        // (the first batch went with the file that was taken away)
+        assert_eq!(later_run(&dir.0, &device, &second), (10, 0));
     }
 }

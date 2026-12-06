@@ -39,8 +39,11 @@ mod patches;
 
 use patches::{affine_source, gemm_source, Build, NaxBounds, CHECKED, NO_MUTANT, SHIPPED};
 
+/// Whether the accelerators are in use here and the tests of this module apply: they compare the shipped
+/// kernels with builds of their own, which are compiled with the fast math that the libraries of the host have
+/// by default (`CANDLE_METAL_ENABLE_FAST_MATH=0` makes the host compile without it and the results differ).
 fn nax_here(device: &Device) -> bool {
-    nax_supported(device)
+    nax_supported(device) && crate::utils::get_env_bool("CANDLE_METAL_ENABLE_FAST_MATH", true)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -669,7 +672,7 @@ fn f16_spec(bits: usize, group_size: usize) -> AffineQuantSpec {
 fn checked_kernels_smoke() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let kernels = Kernels::new();
@@ -721,7 +724,7 @@ fn checked_kernels_smoke() {
             got == want,
             "{plan:?} {mnk:?}: the checked kernel gives other results"
         );
-        eprintln!("[naxv] {plan:?} {mnk:?}: ok");
+        eprintln!("[nax_bounds] {plan:?} {mnk:?}: ok");
     }
 }
 
@@ -738,7 +741,7 @@ const FAR: i64 = 1 << 40;
 fn the_planner_gives_the_kernels_of_the_accelerators_only_shapes_they_cover() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let mut rng = Rng(0x4A80);
@@ -773,7 +776,7 @@ fn the_planner_gives_the_kernels_of_the_accelerators_only_shapes_they_cover() {
             1 => AffineFusion { norm: true, ..none },
             2 => AffineFusion {
                 act: AffineAct::GatedSilu,
-                residual: rng.next_u64() % 2 == 0,
+                residual: rng.next_u64().is_multiple_of(2),
                 ..none
             },
             3 => AffineFusion {
@@ -823,7 +826,7 @@ fn the_planner_gives_the_kernels_of_the_accelerators_only_shapes_they_cover() {
             assert!(spec.dtype != DType::BF16, "{what}");
         }
     }
-    eprintln!("[naxv] planner: {vectors} matrix-vector and {tiles} tile products, every one covered by its kernel");
+    eprintln!("[nax_bounds] planner: {vectors} matrix-vector and {tiles} tile products, every one covered by its kernel");
     assert!(vectors > 1000 && tiles > 1000);
 }
 
@@ -834,7 +837,7 @@ fn the_planner_gives_the_kernels_of_the_accelerators_only_shapes_they_cover() {
 fn a_read_of_unwritten_threadgroup_memory_shows_in_the_result() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let mut rng = Rng(0x4A90);
@@ -877,7 +880,7 @@ fn a_read_of_unwritten_threadgroup_memory_shows_in_the_result() {
             Some((site, displacement)),
         );
         let count = nans(&mutated);
-        eprintln!("[naxv] {plan:?}: {count} NaN in the result with the read of site {site} displaced by {displacement} bytes");
+        eprintln!("[nax_bounds] {plan:?}: {count} NaN in the result with the read of site {site} displaced by {displacement} bytes");
         assert!(
             count > 0,
             "{plan:?}: a read of unwritten threadgroup memory does not show in the result"
@@ -980,7 +983,7 @@ fn every_access_of_the_kernels_is_checked() {
             if line.starts_with("//") || !touches_memory(line, pointers) {
                 continue;
             }
-            let checked = ["NAXV(", "NAXT(", "nax_probe("]
+            let checked = ["NAXD(", "NAXT(", "nax_probe("]
                 .iter()
                 .any(|c| line.contains(c))
                 || CHECKED_BY_THE_CALLER.contains(&line);
@@ -1010,7 +1013,7 @@ fn every_access_of_the_kernels_is_checked() {
             .count()
     })
     .sum();
-    eprintln!("[naxv] audit: {in_shipped} lines of the shipped sources access memory, none unchecked in the patched ones");
+    eprintln!("[nax_bounds] audit: {in_shipped} lines of the shipped sources access memory, none unchecked in the patched ones");
     assert!(
         in_shipped >= 40,
         "the detector sees only {in_shipped} accesses in the shipped sources"
@@ -1111,7 +1114,7 @@ fn mutant_case(site: u32) -> (AffineQuantSpec, (usize, usize, usize), Plan, Affi
 fn displaced_access_sites_are_reported() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let mut rng = Rng(0x4A12);
@@ -1155,7 +1158,7 @@ fn displaced_access_sites_are_reported() {
             describe(&report)
         );
         eprintln!(
-            "[naxv] site {site:2} {:28} reported at {FAR:+} and {:+}; displaced by 2 bytes: {}",
+            "[nax_bounds] site {site:2} {:28} reported at {FAR:+} and {:+}; displaced by 2 bytes: {}",
             SITES[site as usize],
             -FAR,
             report
@@ -1504,12 +1507,12 @@ fn run_affine_matrix(seed: u64, full: bool, per_pipeline: usize) -> MatrixReport
 fn affine_kernels_stay_in_bounds_quick() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let report = run_affine_matrix(0x4A20, false, 2);
     eprintln!(
-        "[naxv] quick matrix: {} products ({} matrix-vector, {} tile), {} problems, {} with a rounding difference",
+        "[nax_bounds] quick matrix: {} products ({} matrix-vector, {} tile), {} problems, {} with a rounding difference",
         report.products,
         report.vector,
         report.tile,
@@ -1531,26 +1534,26 @@ fn affine_kernels_stay_in_bounds_quick() {
 }
 
 /// The whole matrix (every width and group of 2 to 8 bits and 32 to 128, the dtypes, every fusion, 12 products for each
-/// combination: over 30000 products). `NAXV_SEED` and `NAXV_PER_PIPELINE` change the seed and the number.
+/// combination: over 30000 products). `CANDLE_METAL_NAX_BOUNDS_SEED` and `CANDLE_METAL_NAX_BOUNDS_PER_PIPELINE` change the seed and the number.
 #[test]
 #[ignore = "takes several minutes: the whole matrix of the bounds check"]
 fn affine_kernels_stay_in_bounds_full() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
-    let seed = std::env::var("NAXV_SEED")
+    let seed = std::env::var("CANDLE_METAL_NAX_BOUNDS_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0x4A21);
-    let per = std::env::var("NAXV_PER_PIPELINE")
+    let per = std::env::var("CANDLE_METAL_NAX_BOUNDS_PER_PIPELINE")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(12);
     let report = run_affine_matrix(seed, true, per);
     eprintln!(
-        "[naxv] full matrix (seed {seed}): {} products ({} matrix-vector, {} tile), {} problems, {} with a rounding difference",
+        "[nax_bounds] full matrix (seed {seed}): {} products ({} matrix-vector, {} tile), {} problems, {} with a rounding difference",
         report.products,
         report.vector,
         report.tile,
@@ -1558,7 +1561,7 @@ fn affine_kernels_stay_in_bounds_full() {
         report.rounding_flips
     );
     for p in report.problems.iter().take(30) {
-        eprintln!("[naxv] PROBLEM {p}");
+        eprintln!("[nax_bounds] PROBLEM {p}");
     }
     assert!(
         report.problems.is_empty(),
@@ -1777,7 +1780,7 @@ struct GemmShape {
 fn displaced_gemm_sites_are_reported() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let mut rng = Rng(0x4A30);
@@ -1821,7 +1824,7 @@ fn displaced_gemm_sites_are_reported() {
                 );
             }
         }
-        eprintln!("[naxv] gemm sites 20..=25 are reported when displaced ({dtype:?})");
+        eprintln!("[nax_bounds] gemm sites 20..=25 are reported when displaced ({dtype:?})");
     }
 }
 
@@ -1933,12 +1936,12 @@ fn run_gemm_matrix(seed: u64, per_tile: usize) -> MatrixReport {
 fn gemm_nax_stays_in_bounds_quick() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let report = run_gemm_matrix(0x4A31, 40);
     eprintln!(
-        "[naxv] gemm quick matrix: {} products, {} problems, {} with a rounding difference",
+        "[nax_bounds] gemm quick matrix: {} products, {} problems, {} with a rounding difference",
         report.products,
         report.problems.len(),
         report.rounding_flips
@@ -1962,26 +1965,26 @@ fn gemm_nax_stays_in_bounds_quick() {
 fn gemm_nax_stays_in_bounds_full() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
-    let seed = std::env::var("NAXV_SEED")
+    let seed = std::env::var("CANDLE_METAL_NAX_BOUNDS_SEED")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0x4A32);
-    let per = std::env::var("NAXV_PER_TILE")
+    let per = std::env::var("CANDLE_METAL_NAX_BOUNDS_PER_TILE")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1500);
     let report = run_gemm_matrix(seed, per);
     eprintln!(
-        "[naxv] gemm full matrix (seed {seed}): {} products, {} problems, {} with a rounding difference",
+        "[nax_bounds] gemm full matrix (seed {seed}): {} products, {} problems, {} with a rounding difference",
         report.products,
         report.problems.len(),
         report.rounding_flips
     );
     for p in report.problems.iter().take(30) {
-        eprintln!("[naxv] PROBLEM {p}");
+        eprintln!("[nax_bounds] PROBLEM {p}");
     }
     assert!(
         report.problems.is_empty(),
@@ -2104,12 +2107,12 @@ fn run_sweeps(max: usize) -> MatrixReport {
 fn every_row_and_column_count_stays_in_bounds_quick() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let report = run_sweeps(70);
     eprintln!(
-        "[naxv] sweeps up to 70: {} products, {} problems, {} with a rounding difference",
+        "[nax_bounds] sweeps up to 70: {} products, {} problems, {} with a rounding difference",
         report.products,
         report.problems.len(),
         report.rounding_flips
@@ -2128,28 +2131,28 @@ fn every_row_and_column_count_stays_in_bounds_quick() {
     );
 }
 
-/// Every number of rows and columns up to `NAXV_SWEEP` (300).
+/// Every number of rows and columns up to `CANDLE_METAL_NAX_BOUNDS_SWEEP` (300).
 #[test]
 #[ignore = "takes a few minutes: the sweeps up to 300 rows and columns"]
 fn every_row_and_column_count_stays_in_bounds_full() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
-    let max = std::env::var("NAXV_SWEEP")
+    let max = std::env::var("CANDLE_METAL_NAX_BOUNDS_SWEEP")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
     let report = run_sweeps(max);
     eprintln!(
-        "[naxv] sweeps up to {max}: {} products, {} problems, {} with a rounding difference",
+        "[nax_bounds] sweeps up to {max}: {} products, {} problems, {} with a rounding difference",
         report.products,
         report.problems.len(),
         report.rounding_flips
     );
     for p in report.problems.iter().take(30) {
-        eprintln!("[naxv] PROBLEM {p}");
+        eprintln!("[nax_bounds] PROBLEM {p}");
     }
     assert!(
         report.problems.is_empty(),
@@ -2296,7 +2299,7 @@ fn under_validation() -> bool {
 fn layer_child_no_mma() {
     let device = device();
     if !nax_here(&device) || !under_validation() {
-        eprintln!("[naxv child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
+        eprintln!("[nax_bounds child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
         return;
     }
     let n = run_validation_products(
@@ -2306,7 +2309,7 @@ fn layer_child_no_mma() {
         },
         3,
     );
-    eprintln!("[naxv child] no-mma: {n} products done");
+    eprintln!("[nax_bounds child] no-mma: {n} products done");
 }
 
 /// Child: the same products on the shipped kernels (the multiplies of the accelerators included).
@@ -2315,11 +2318,11 @@ fn layer_child_no_mma() {
 fn layer_child_shipped() {
     let device = device();
     if !nax_here(&device) || !under_validation() {
-        eprintln!("[naxv child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
+        eprintln!("[nax_bounds child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
         return;
     }
     let n = run_validation_products(SHIPPED, 3);
-    eprintln!("[naxv child] shipped: {n} products done");
+    eprintln!("[nax_bounds child] shipped: {n} products done");
 }
 
 /// Child: the negative control of the runs under the layer: one access site displaced outside of its buffer, on the
@@ -2329,7 +2332,7 @@ fn layer_child_shipped() {
 fn layer_child_displaced() {
     let device = device();
     if !nax_here(&device) || !under_validation() {
-        eprintln!("[naxv child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
+        eprintln!("[nax_bounds child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
         return;
     }
     let mut rng = Rng(0x4A51);
@@ -2346,7 +2349,7 @@ fn layer_child_displaced() {
         let product = AffineProduct::random(&mut rng, spec, mnk, fusion, plan, mnk.0 > 16);
         let (_, _, own) = product.run_checked(&device, kernels, [PAD; 8], 0xFF, Some((site, FAR)));
         eprintln!(
-            "[naxv child] site {site} ({}) displaced by 2^40 bytes: the own check reports {}",
+            "[nax_bounds child] site {site} ({}) displaced by 2^40 bytes: the own check reports {}",
             SITES[site as usize],
             own.get(&site).map_or(0, |v| v.count)
         );
@@ -2366,7 +2369,7 @@ fn layer_child_displaced() {
 fn nax_vector_kernel_under_shader_validation() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let kernels = Kernels::new();
@@ -2385,7 +2388,7 @@ fn nax_vector_kernel_under_shader_validation() {
         .filter(|_| product.run_unchecked(&device, &kernels, [PAD; 8], 0xFF).0 != first)
         .count();
     eprintln!(
-        "[naxv] {differing} of 19 runs differ from the first (validation layer {}; 0 expected without it)",
+        "[nax_bounds] {differing} of 19 runs differ from the first (validation layer {}; 0 expected without it)",
         if under_validation() { "ON" } else { "off" }
     );
 }
@@ -2398,7 +2401,7 @@ fn nax_vector_kernel_under_shader_validation() {
 fn layer_child_gemm() {
     let device = device();
     if !nax_here(&device) || !under_validation() {
-        eprintln!("[naxv child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
+        eprintln!("[nax_bounds child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
         return;
     }
     let mut rng = Rng(0x4A53);
@@ -2451,11 +2454,11 @@ fn layer_child_gemm() {
         }
     }
     eprintln!(
-        "[naxv child] gemm_nax: {products} products, {} unstable",
+        "[nax_bounds child] gemm_nax: {products} products, {} unstable",
         unstable.len()
     );
     for u in &unstable {
-        eprintln!("[naxv child] UNSTABLE {u}");
+        eprintln!("[nax_bounds child] UNSTABLE {u}");
     }
 }
 
@@ -2466,7 +2469,7 @@ fn layer_child_gemm() {
 fn layer_child_without_the_accelerators() {
     let device = device();
     if !nax_here(&device) || !under_validation() {
-        eprintln!("[naxv child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
+        eprintln!("[nax_bounds child] skipped: needs the accelerators and MTL_SHADER_VALIDATION=1");
         return;
     }
     set_nax_override(Some(false));
@@ -2547,11 +2550,11 @@ fn layer_child_without_the_accelerators() {
         }
     }
     eprintln!(
-        "[naxv child] without the accelerators: {products} products, {} unstable",
+        "[nax_bounds child] without the accelerators: {products} products, {} unstable",
         unstable.len()
     );
     for u in &unstable {
-        eprintln!("[naxv child] UNSTABLE {u}");
+        eprintln!("[nax_bounds child] UNSTABLE {u}");
     }
 }
 
@@ -2627,7 +2630,7 @@ fn summarize_reports(text: &str) -> String {
 fn nax_kernels_under_shader_validation() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     for (what, env) in [
@@ -2643,7 +2646,7 @@ fn nax_kernels_under_shader_validation() {
             .filter(|l| l.starts_with("Invalid device"))
             .count();
         eprintln!(
-            "[naxv] build without the multiplies, layer with {what}: child ok={ok}, {device} reports of device memory, {} of other memory\n{}",
+            "[nax_bounds] build without the multiplies, layer with {what}: child ok={ok}, {device} reports of device memory, {} of other memory\n{}",
             count_reports(&text) - device,
             summarize_reports(&text)
         );
@@ -2659,7 +2662,7 @@ fn nax_kernels_under_shader_validation() {
         );
         let (ok, text) = run_child("layer_child_shipped", &env);
         eprintln!(
-            "[naxv] shipped kernels, layer with {what}: child ok={ok}, {} reports\n{}",
+            "[nax_bounds] shipped kernels, layer with {what}: child ok={ok}, {} reports\n{}",
             count_reports(&text),
             summarize_reports(&text)
         );
@@ -2673,11 +2676,11 @@ fn nax_kernels_under_shader_validation() {
     ] {
         let (ok, text) = run_child("layer_child_without_the_accelerators", &env);
         eprintln!(
-            "[naxv] kernels of every GPU (accelerators off), layer with {what}: child ok={ok}, {} reports\n{}\n{}",
+            "[nax_bounds] kernels of every GPU (accelerators off), layer with {what}: child ok={ok}, {} reports\n{}\n{}",
             count_reports(&text),
             summarize_reports(&text),
             text.lines()
-                .filter(|l| l.contains("[naxv child]"))
+                .filter(|l| l.contains("[nax_bounds child]"))
                 .collect::<Vec<_>>()
                 .join("\n")
         );
@@ -2691,11 +2694,11 @@ fn nax_kernels_under_shader_validation() {
     ] {
         let (ok, text) = run_child("layer_child_gemm", &env);
         eprintln!(
-            "[naxv] gemm_nax (shipped), layer with {what}: child ok={ok}, {} reports\n{}\n{}",
+            "[nax_bounds] gemm_nax (shipped), layer with {what}: child ok={ok}, {} reports\n{}\n{}",
             count_reports(&text),
             summarize_reports(&text),
             text.lines()
-                .filter(|l| l.contains("[naxv child]"))
+                .filter(|l| l.contains("[nax_bounds child]"))
                 .collect::<Vec<_>>()
                 .join("\n")
         );
@@ -2703,7 +2706,7 @@ fn nax_kernels_under_shader_validation() {
     let (ok, text) = run_child("layer_child_displaced", &[]);
     let reports = count_reports(&text);
     eprintln!(
-        "[naxv] displaced sites, layer with default checks: child ok={ok}, {reports} reports"
+        "[nax_bounds] displaced sites, layer with default checks: child ok={ok}, {reports} reports"
     );
     assert!(ok, "the child failed:\n{text}");
     assert!(
@@ -2770,7 +2773,7 @@ kernel void load_absolute(device uint* out [[buffer(1)]], constant ulong& addr [
         }
         let value = read::<u32>(&out, 1)[0];
         eprintln!(
-            "[naxv platform] {what}: {}, value read {value:#x}",
+            "[nax_bounds platform] {what}: {}, value read {value:#x}",
             if result.is_ok() { "no error" } else { "ERROR" }
         );
         Some(value)
@@ -2946,7 +2949,7 @@ fn wild_stores_in_arena(
 fn shipped_kernels_store_only_in_the_result() {
     let device = device();
     if !nax_here(&device) {
-        eprintln!("[naxv] skipped: no neural accelerators here");
+        eprintln!("[nax_bounds] skipped: no neural accelerators here");
         return;
     }
     let kernels = Kernels::new();
@@ -3035,7 +3038,7 @@ fn shipped_kernels_store_only_in_the_result() {
         let (reference, intact) = product.run_unchecked(&device, &kernels, [PAD; 8], 0xFF);
         assert!(intact);
         eprintln!(
-            "[naxv] arena: {spec:?} {plan:?} {mnk:?} {fusion:?}: {changed} bytes outside of the result changed, result {} the one in its own buffers",
+            "[nax_bounds] arena: {spec:?} {plan:?} {mnk:?} {fusion:?}: {changed} bytes outside of the result changed, result {} the one in its own buffers",
             if result == reference { "equals" } else { "DIFFERS from" }
         );
         assert_eq!(

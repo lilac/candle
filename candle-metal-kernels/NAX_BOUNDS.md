@@ -8,15 +8,21 @@ results are wrong. This document says what was found out and how to check it aga
 
 ## The answer
 
-**No kernel reads or writes outside of its buffers.** What the layer reports is the layer's own build of the kernel doing
-that: the same source, without the check of the layer, never does, in any shape, format or fusion that was tried, and
-the layer gives the same wrong results for kernels that do not use the accelerators at all.
+**No access outside of a buffer was found.** In 27,324 products of every format, shape and fusion that was tried, every
+access that the source of the kernels expresses (all 32 of them, instrumented in copies of the shipped kernels) is inside
+its buffer, and the shipped kernels change no byte outside of their result in a 96 MB arena. The reports of the layer are,
+as far as these tests can tell, the layer's own build of the kernel doing that (the same source never does, without the
+layer), and the layer gives wrong results for kernels that do not use the accelerators at all. What the tests cannot
+show stays with this answer: that the GPU code that the compiler makes from the source has no load that the source does
+not have (a hoisted load reads zero or a neighbour here, and nothing reports it), that shapes and formats that were not
+tried are safe, and why the layer fails (its cause is not established, and the report for Apple was not sent). So this is
+no proof that the kernels are right, as the reports of the layer are none that they are wrong.
 
 | kernel | what the layer reports | verdict |
 |---|---|---|
-| `affine_qmv_nax` (matrix-vector) | "Invalid device store" at the store of the result and "Invalid device load" at the read of the residual of the gated activation, at offsets of 37 MB to 5.3 GB in buffers of 300 KB to 2.6 MB; results that differ from run to run | the layer's instrumented build forms wrong addresses; **no access outside of a buffer in the kernel** |
-| `affine_qmm_t_nax` (tile) | wrong values (about 0.1 % of the result, 8 bit, 32 rows per tile, 513 or more rows and N = 1000: 12 different results in 12 runs), once "Invalid device store" at an offset of 6.6 MB in a buffer of 270 KB | same: **no access outside of a buffer in the kernel** |
-| `gemm_nax_nt` (dense) | no report in 6 scans of 40 products (up to 2048 rows and 16384 columns, 8 runs each, the default checks and `RESOURCE_USAGE=0`); in one of the scans one product (257 rows, N = 1000, K = 192) gave a different result in 1 run of 8 | same: **no access outside of a buffer** |
+| `affine_qmv_nax` (matrix-vector) | "Invalid device store" at the store of the result and "Invalid device load" at the read of the residual of the gated activation, at offsets of 37 MB to 5.3 GB in buffers of 300 KB to 2.6 MB; results that differ from run to run | the layer's instrumented build forms wrong addresses; **no access outside of a buffer was found in the kernel** |
+| `affine_qmm_t_nax` (tile) | wrong values (about 0.1 % of the result, 8 bit, 32 rows per tile, 513 or more rows and N = 1000: 12 different results in 12 runs), once "Invalid device store" at an offset of 6.6 MB in a buffer of 270 KB | same: **no access outside of a buffer was found in the kernel** |
+| `gemm_nax_nt` (dense) | no "Invalid" report in 6 scans of 40 products (up to 2048 rows and 16384 columns, 8 runs each, the default checks and `RESOURCE_USAGE=0`); yet 1 to 2 products of 40 gave a different result in some of the runs of 1 to 2 of the 6 scans (257 rows, N = 1000, K = 192 among them): results that differ **without any report** | not an address that the layer names; the layer seems to mis-execute the cooperative tensor code here, which is not proven either: **no access outside of a buffer was found** |
 
 (Apple M5 Max `applegpu_g17s`, macOS 26.7.1 (25G241), Xcode 27.2, Metal toolchain 27B47, Metal 4.0 sources compiled at
 run time as the crate does; the same with the sources compiled ahead of time with `xcrun metal -std=metal4.0
@@ -153,9 +159,24 @@ multiplies. And only the grids that were tried: up to 49152 columns and 1500 row
 * The kernels that do not use the accelerators (`affine_qmv_mma_*`, the code of MLX's `qmv_mma`) fail under the layer in the
   same way: "Invalid threadgroup store" at offsets such as 4294964244 and 24215556 in `affine_qmv_mma_wk8_tm5/tm6`
   (17.9 and 21.5 KB of threadgroup memory, doubled by the layer past the 32 KB that a threadgroup may have), and
-  "Invalid device load" at `program_source:0:0`; of 580 products, 13 give different results from run to run with
-  the default checks (28 reports) and 8 with `RESOURCE_USAGE=0` (7 reports), the plain product of 48 rows among them
-  (`layer_child_without_the_accelerators`; a review of the matrix kernels found the same for the fused norm with `f32`).
+  "Invalid device load" at `program_source:0:0`; of 580 products, 13 to 20 give different results from run to run with
+  the default checks (four measurements: 13 with 28 reports, 15, 17, 20) and 8 to 20 with `RESOURCE_USAGE=0`, the
+  plain product of 48 rows among them (`layer_child_without_the_accelerators`; a review of the matrix kernels found
+  the same for the fused norm with `f32`). Those two kernels have 9.0 and 10.8 KB (10.1 and 12.1 KB with a norm) since
+  the sums of squares of the norm got an array of their own, which a kernel without the norm does not carry (it was
+  in the array of the partial results of every kernel); that ends the abort of `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` (the second doubles
+  the memory, the first ends the process above 32 KB; neither alone aborts) and not the instability: the same scan finds 18 (default checks)
+  and 19 (`RESOURCE_USAGE=0`) of 580 unstable products, 20 and 20 before the change in the same session. Product by
+  product, with a scratch program that runs the shader of the base `df6b4f4d` and the one of this tree side by side
+  (plain `f16` products of 2048 x 1024, every format of 2 to 8 bits with groups of 32 to 128, each run compared bit for
+  bit with one without the layers): up to 32 rows nothing differs under `MTL_SHADER_VALIDATION=1` on either version, and
+  with 33 to 48 rows (the `tm5` and `tm6` kernels, which spill 80 to 96 and 144 bytes of registers per thread in the
+  system's own compile) products differ from run to run on the base as well (its 4 bit `tm6`, 41 and 48 rows: 19 to 20 of 20
+  runs for every group; about 4 % of the threadgroups are wrong in all their rows; the more threadgroups the more runs
+  differ). On this tree the 3 bit `tm5` (33 and 40 rows) also differs, in 12 to 20 of 20 runs, which the base's does not
+  (0 of 20): it is the new epilogue of the kernel, the shape of the code (the base's epilogue on the rest of this tree
+  is stable; other forms of the epilogue move the instability to other fusions and bit widths). Not every kernel that
+  spills is unstable (the base's 3 bit `tm5` and `tm6` are not); the cause is not established.
 * MLX 0.32.5's own neural-accelerator kernels (`affine_qmv_nax` with 4 to 16 rows and N up to 32768, `qmm_t_nax`, 99
   shapes, 3, 4, 6 and 8 bits, up to 1500 rows) are not reported and are stable under the layer: 10 runs of
   `mx.quantized_matmul` per shape, equal bits, no "Invalid" line, with `mlx==0.32.5` (whose NAX kernels the M5 uses
@@ -197,7 +218,8 @@ use this module for the accelerators.
 cd candle-metal-kernels
 cargo test --lib nax_bounds                                       # the checks, 10 tests, about a minute
 cargo test --lib -- --ignored --nocapture affine_kernels_stay_in_bounds_full gemm_nax_stays_in_bounds_full
-                                                                  # NAXV_SEED / NAXV_PER_PIPELINE / NAXV_PER_TILE change the matrix
+                                                                  # (CANDLE_METAL_NAX_BOUNDS_SEED, _PER_PIPELINE and
+                                                                  # _PER_TILE change the matrix; _SWEEP the sweeps)
 cargo test --lib -- --ignored --nocapture nax_kernels_under_shader_validation   # children under the layer, ten minutes
 cargo test --lib -- --ignored --nocapture gpu_does_not_fault_on_invalid_addresses
 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \

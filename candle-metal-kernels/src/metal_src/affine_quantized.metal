@@ -1226,10 +1226,16 @@ AFFINE_UNROLL
 
   // Add up the partial results of the simdgroups.
   constexpr int tile_elems = TN * TM * 2;
-  constexpr int part_elems = tile_elems + TM * 2;
-  threadgroup float Ps[(WK - 1) * part_elems * 32];
+  threadgroup float Ps[(WK - 1) * tile_elems * 32];
+  // The sums of squares of the RMS norm go through an array of their own, and a small one: after the
+  // shuffles above the 8 lanes that differ only in `fm` (bits 1, 2 and 4) hold the same sums, so a
+  // simdgroup hands over the sums of the 4 lanes with `fm == 0` (one per `fn`), not those of all 32.
+  // The code that uses the array is the code of `fuse_norm`: a kernel without the norm does not carry
+  // it, and with it the kernels with 5 and 6 tiles of vectors stay under the 16 KB of static
+  // threadgroup memory that Metal's debug layer (which counts it twice) can run.
+  threadgroup float Qs[(WK - 1) * TM * 2 * 4];
   if (simd_gid > 0) {
-    threadgroup float* p = Ps + (simd_gid - 1) * part_elems * 32 + simd_lid;
+    threadgroup float* p = Ps + (simd_gid - 1) * tile_elems * 32 + simd_lid;
 AFFINE_UNROLL
     for (short t = 0; t < TN; t++) {
 AFFINE_UNROLL
@@ -1240,12 +1246,13 @@ AFFINE_UNROLL
         }
       }
     }
-    if (fuse_norm) {
+    if (fuse_norm && fm == 0) {
+      threadgroup float* q = Qs + (simd_gid - 1) * TM * 2 * 4 + fn / 2;
 AFFINE_UNROLL
       for (short mt = 0; mt < TM; mt++) {
 AFFINE_UNROLL
         for (short j = 0; j < 2; j++) {
-          p[(tile_elems + mt * 2 + j) * 32] = sq[mt][j];
+          q[(mt * 2 + j) * 4] = sq[mt][j];
         }
       }
     }
@@ -1253,7 +1260,7 @@ AFFINE_UNROLL
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (simd_gid == 0) {
     for (int s = 0; s < WK - 1; s++) {
-      const threadgroup float* p = Ps + s * part_elems * 32 + simd_lid;
+      const threadgroup float* p = Ps + s * tile_elems * 32 + simd_lid;
 AFFINE_UNROLL
       for (short t = 0; t < TN; t++) {
 AFFINE_UNROLL
@@ -1265,11 +1272,12 @@ AFFINE_UNROLL
         }
       }
       if (fuse_norm) {
+        const threadgroup float* q = Qs + s * TM * 2 * 4 + fn / 2;
 AFFINE_UNROLL
         for (short mt = 0; mt < TM; mt++) {
 AFFINE_UNROLL
           for (short j = 0; j < 2; j++) {
-            sq[mt][j] += p[(tile_elems + mt * 2 + j) * 32];
+            sq[mt][j] += q[(mt * 2 + j) * 4];
           }
         }
       }
