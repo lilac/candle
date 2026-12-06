@@ -34,7 +34,8 @@
 //!   the other kernels from 5 rows to about 40 rows (what MLX does with the tile kernel from its
 //!   batch limit on).
 //! * `affine_qmv_few_m*_r*_s*` (`Plan::Few`): the matrix-vector kernel of the decode step of one to three
-//!   rows with the fused work of [`AffineFusion`] (see below for what the host gives it). A simdgroup
+//!   rows with the fused work of [`AffineFusion`] (see below for what the host gives it; the instance for three rows
+//!   is chosen only where nothing else fuses). A simdgroup
 //!   produces `r` consecutive columns of the result for all the rows (with the gated activation the gate
 //!   row and the up row of each), its 32 lanes take consecutive chunks of 32 values of K (K can be any
 //!   multiple of 32 and of the group size), and `nsg` simdgroups make a threadgroup. Nothing is staged in
@@ -70,9 +71,9 @@
 //!   3 to 4 times the 32 x 32 tile kernel (which MLX's `qmm_t` equals).
 //!
 //! The kernels that run the fused work around the product (norm, bias, activation, residual, see
-//! [`AffineFusion`]) are the few-vector kernel (one row with any fusion; two and three rows with a bias, an
-//! activation or a residual, not with a norm or the gated activation, where it is slower than the other
-//! kernels), the simdgroup-matrix kernel and the NAX ones. The norm of the NAX kernels never
+//! [`AffineFusion`]) are the few-vector kernel (one row with any fusion; two rows with a bias, an activation or a
+//! residual, not with a norm or the gated activation, where it is slower than the other kernels; three of them
+//! where the simdgroup-matrix kernel cannot take the product), the simdgroup-matrix kernel and the NAX ones. The norm of the NAX kernels never
 //! rounds `x * norm_weight`, so that its result does not depend on the size of the activations (see
 //! [`AffineFusion`]).
 //!
@@ -389,10 +390,20 @@ pub(crate) enum Plan {
 const FEW_MAX_ROWS_NORM: usize = 1;
 
 /// Most activation rows of the few-vector kernel when it has no norm and no gated activation (a bias, an
-/// activation or a residual): there it reads the weights once for all the rows at the speed of the matrix, 2
-/// rows 4.96 against 6.8 for the simdgroup-matrix kernel and 7.7 for the separate kernels (1024 x 2048, 4
-/// bits), 3 rows 5.6 against 6.4 and 7.9; with 4 rows the accelerators of the M5 are faster (6.1 against 7.2).
-const FEW_MAX_ROWS: usize = 3;
+/// activation or a residual) and the simdgroup-matrix kernel can take the product as well. With 2 rows the kernel
+/// is ahead of it: 5.6 microseconds against 6.2 for 1024 x 2048 and 4 bits, 7.1 against 8.1 for 1024 x 3072, 8.1
+/// against 9.0 for 2048 x 2048 and 17.3 against 21.2 for 2048 x 6144 with 3 bits (M5 Max, GPU time of a dependent
+/// product in a chain of 48; a bias and the GELU of 4096 x 1024: 9.2 and 9.2). With 3 rows it is not (7.0 against
+/// 6.4, 8.5 against 8.3, 9.6 against 9.2, 21.2 against 21.5): from 2 rows on the kernel keeps the loop over the
+/// steps of a chunk a loop (see `affine_qmv_few`), which costs it the lead it had unrolled (2 rows 4.5 and 5.7,
+/// 3 rows 5.5 and 6.9 for the first two), and the unrolled kernel does not give the same bits twice under Metal's
+/// validation layer. With 4 rows the accelerators of the M5 are faster.
+const FEW_MAX_ROWS: usize = 2;
+
+/// Most activation rows of the few-vector kernel for the products that the simdgroup-matrix kernel cannot take (a
+/// `k` that is not a multiple of 128, a number of columns that is not a multiple of 8, one bit): the kernel is the
+/// only fused one there, for as many rows as it is instantiated for.
+const FEW_MAX_ROWS_ALONE: usize = 3;
 
 /// What [`set_few_override`] says: 0 follows the planner, 1 switches the few-vector kernels off, else
 /// `(r << 8) | nsg` for every product that runs them.
@@ -437,8 +448,9 @@ fn few_config(_spec: AffineQuantSpec, _n_out: usize, _k: usize, _gated: bool) ->
 }
 
 /// The plan of the few-vector kernel for this product (`None` when it does not run it: more than
-/// [`FEW_MAX_ROWS_NORM`] rows with a norm or a gated activation, more than [`FEW_MAX_ROWS`] rows, a `k` that is
-/// not a multiple of 32 and of the group size, an odd number of rows or a bias with the gated activation).
+/// [`FEW_MAX_ROWS_NORM`] rows with a norm or a gated activation, more than [`FEW_MAX_ROWS`] rows (more than
+/// [`FEW_MAX_ROWS_ALONE`] where the simdgroup-matrix kernel cannot take the product), a `k` that is not a
+/// multiple of 32 and of the group size, an odd number of rows or a bias with the gated activation).
 fn few_plan(
     spec: AffineQuantSpec,
     (m, n, k): (usize, usize, usize),
@@ -450,8 +462,10 @@ fn few_plan(
     }
     let max_rows = if fusion.norm || gated {
         FEW_MAX_ROWS_NORM
-    } else {
+    } else if mma_takes(spec, fusion.out_columns(n), k) {
         FEW_MAX_ROWS
+    } else {
+        FEW_MAX_ROWS_ALONE
     };
     if !(1..=max_rows).contains(&m)
         || k == 0
@@ -987,10 +1001,10 @@ pub struct AffineFusionArgs<'a> {
 
 /// The kernel that runs a product with fused work, `None` if there is none (the caller then
 /// composes the product from the plain kernels and operations of its own). The few-vector kernel
-/// (`Plan::Few`, every bit width and GPU generation) takes one row, and two or three without a norm
-/// and without the gated activation, with `k` a multiple of 32 (and of the group size) and any number
-/// of result columns (with the gated activation `n` is even and there is no bias); its limits are
-/// where the other kernels are faster. The rest of the fused work lives in the simdgroup-matrix
+/// (`Plan::Few`, every bit width and GPU generation) takes one row, two without a norm and without the
+/// gated activation, and three of them where the simdgroup-matrix kernel cannot take the product, with `k` a
+/// multiple of 32 (and of the group size) and any number of result columns (with the gated activation `n` is
+/// even and there is no bias); its limits are where the other kernels are faster. The rest of the fused work lives in the simdgroup-matrix
 /// kernel (`Plan::Mma`, which every GPU generation can run): it needs 2 to 8 bits, `k` a multiple
 /// of 128, 1 to 48 activation rows and a number of result columns that is a multiple of 8 (with the
 /// gated activation `n` is a multiple of 16, there are up to 24 rows and no bias), and in the NAX kernels.
@@ -1007,6 +1021,12 @@ fn fused_plan(
         (m, n, k),
         fusion,
     )
+}
+
+/// Whether the simdgroup-matrix kernel can take a product with `n_out` columns of the result and `k` values per
+/// row, whatever the number of rows and the fusion: 2 to 8 bits, `k` a multiple of 128 and `n_out` of 8.
+fn mma_takes(spec: AffineQuantSpec, n_out: usize, k: usize) -> bool {
+    spec.bits >= 2 && k.is_multiple_of(128) && n_out.is_multiple_of(8)
 }
 
 /// [`fused_plan`] without or with the NAX kernels (which take the fusions from 4 rows, 48 at most, and are
@@ -1043,10 +1063,8 @@ fn fused_plan_with(
             }
         }
     }
-    let ok = spec.bits >= 2
-        && k.is_multiple_of(128)
+    let ok = mma_takes(spec, n_out, k)
         && (1..=MMA_MAX_ROWS).contains(&m)
-        && n_out.is_multiple_of(8)
         && (!gated || (n.is_multiple_of(2) && m <= 24 && !fusion.bias));
     if !ok {
         return None;
