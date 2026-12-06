@@ -715,6 +715,18 @@ impl candle::CustomOp2 for SiluMul {
 /// (the two halves of a fused gate/up projection). On the CPU one kernel does it row by row in
 /// the arithmetic of the dtype (the exponential, the sum, the quotient and the product are each
 /// rounded to the dtype, like `gate.silu()?.mul(up)`); other devices run those two operations.
+///
+/// # Rounding of `bf16` on the CPU
+///
+/// The kernel rounds every operation to nearest, ties to even, which is what the scalar
+/// arithmetic of the `half` crate does. The vectorized multiplication of two `bf16` tensors of
+/// candle-core on aarch64 (NEON, `vec_mul_bf16`) does not: it narrows the `f32` product by
+/// dropping its low 16 bits, which is a truncation, so for `bf16` `gate.silu()?.mul(up)?` and
+/// `silu_mul` differ by one unit in the last place in about half of the elements (1987 of 4096
+/// random values on an Apple M5 Max; the truncated product matched all of them, `silu_mul` the
+/// round-to-nearest one in all). `f32` and `f16` are not affected. A caller whose results were
+/// calibrated with the truncating multiplication, and who needs them unchanged, runs the two
+/// operations instead of this function for `bf16`.
 pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     let fused = gate.device().is_cpu()
         && gate.dims() == up.dims()

@@ -403,6 +403,30 @@ fn silu_mul(device: &Device) -> Result<()> {
     Ok(())
 }
 
+/// On the CPU the `bf16` product of `silu_mul` is rounded to nearest, ties to even, like the scalar
+/// arithmetic of the `half` crate (`silu_mul` above only checks a tolerance, wide enough for the
+/// truncating vector multiplication that `gate.silu()?.mul(up)` uses for `bf16` on aarch64; see
+/// the documentation of `silu_mul`).
+#[test]
+fn silu_mul_rounds_the_bf16_product_to_nearest() -> Result<()> {
+    use half::bf16;
+    let device = Device::Cpu;
+    for (rows, n) in [(1usize, 7usize), (5, 100), (64, 1000)] {
+        let gate = Tensor::randn(0f32, 3f32, (rows, n), &device)?.to_dtype(DType::BF16)?;
+        let up = Tensor::randn(0f32, 3f32, (rows, n), &device)?.to_dtype(DType::BF16)?;
+        let got = candle_nn::ops::silu_mul(&gate, &up)?.to_vec2::<bf16>()?;
+        let silu = gate.silu()?.to_vec2::<bf16>()?;
+        let up = up.to_vec2::<bf16>()?;
+        for r in 0..rows {
+            for i in 0..n {
+                let want = silu[r][i] * up[r][i];
+                assert_eq!(got[r][i].to_bits(), want.to_bits(), "row {r}, column {i}");
+            }
+        }
+    }
+    Ok(())
+}
+
 test_device!(ropei, ropei_cpu, ropei_gpu, ropei_metal);
 test_device!(rope, rope_cpu, rope_gpu, rope_metal);
 test_device!(rope_thd, rope_thd_cpu, rope_thd_gpu, rope_thd_metal);
