@@ -18,12 +18,15 @@
 //! times as many multiply-accumulates per second as with one dot product per query and key; the
 //! softmax is a vectorized loop. Fewer queries (a decode step, the rows of a beam search with a
 //! tree mask, a short prefill) keep the kernel above, whose results are not changed by that.
+//! A tiled call that takes milliseconds for one core also goes to every core of the rayon pool
+//! where that has more threads than the barrier pool, like the big quantized products
+//! (`par::wide_limit_ns`); the tasks are the same on every plan, so are the results.
 
 use super::simd::Isa;
 #[cfg(not(target_arch = "aarch64"))]
 use super::simd::Portable;
 use super::{exp1, Elem};
-use crate::par::{parallel_for, threads, SharedMut};
+use crate::par::{parallel_for, rayon_ranges, threads, wide_limit_ns, wide_threads, SharedMut};
 use half::{bf16, f16};
 use std::cell::RefCell;
 
@@ -39,6 +42,25 @@ const MAX_QUERIES_TILED: usize = 32;
 /// Keys (or values) converted to `f32` and used together by the tiled kernel (a block of 128-wide
 /// keys is 16 KB, which stays in the first level of the cache).
 const KEY_BLOCK: usize = 32;
+/// Time of one multiply-accumulate (of the scores and of the values) of the tiled kernel on one
+/// core, in nanoseconds: the attention of 512 tokens (1.07 G of them) takes 31 ms on one thread of
+/// an Apple M5 Max.
+const NS_PER_MAC_TILED: f64 = 0.03;
+/// Tasks per thread of a call on the wide pool: the cores are not all alike, and the tasks that the
+/// slower ones are late with must be small.
+const WIDE_TASKS_PER_THREAD: usize = 4;
+
+/// How the tasks of a call are spread over the threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Plan {
+    /// On the calling thread.
+    Inline,
+    /// On the barrier pool.
+    Pool,
+    /// On the rayon pool of the caller (every core of a CPU with cores of two kinds, where the
+    /// barrier pool has the fast ones only).
+    Wide,
+}
 
 /// The additive mask of an attention, any float dtype.
 #[derive(Clone, Copy)]
@@ -544,8 +566,32 @@ fn run_task<E: Elem>(
     }
 }
 
+/// The plan of a call that does `work` multiply-accumulates (the scores and the values together).
+/// A call of many milliseconds for one core is worth every core of the rayon pool, when that has
+/// more threads than the barrier pool (a CPU with cores of two kinds): the same rule and the same
+/// limit as for the quantized products (`affine::qmm`, `CANDLE_AFFINE_WIDE_NS`). Only the tiled
+/// kernel goes wide: a call of fewer queries is a decode step, whose threads must answer within
+/// microseconds.
+fn plan(work: usize, tiled: bool) -> Plan {
+    if work < WORK_PER_THREAD * threads() {
+        Plan::Inline
+    } else if tiled
+        && work as f64 * NS_PER_MAC_TILED >= wide_limit_ns()
+        && wide_threads() > threads()
+    {
+        Plan::Wide
+    } else {
+        Plan::Pool
+    }
+}
+
 /// Runs the attention; `out` is `[batch, heads, q_len, d]`, contiguous.
 pub(crate) fn sdpa<E: Elem>(p: &Problem<E>, out: &mut [E]) {
+    run(p, out, None)
+}
+
+/// [`sdpa`] with the plan given when it is `Some` (every plan computes the same bits).
+fn run<E: Elem>(p: &Problem<E>, out: &mut [E], forced: Option<Plan>) {
     debug_assert_eq!(out.len(), p.batch * p.heads * p.q_len * p.d);
     let g = p.heads / p.kv_heads;
     let tiled = p.q_len >= TILED_FROM;
@@ -571,10 +617,17 @@ pub(crate) fn sdpa<E: Elem>(p: &Problem<E>, out: &mut [E]) {
         (bi, hk, blk * qb, ((blk + 1) * qb).min(p.q_len))
     };
     let work = p.batch * p.heads * p.q_len * p.kv_len * p.d * 2;
-    if work < WORK_PER_THREAD * threads() {
-        (0..tasks).for_each(|i| run_task(p, &out, task_of(i), tiled));
-    } else {
-        parallel_for(tasks, |i| run_task(p, &out, task_of(i), tiled));
+    match forced.unwrap_or_else(|| plan(work, tiled)) {
+        Plan::Inline => (0..tasks).for_each(|i| run_task(p, &out, task_of(i), tiled)),
+        Plan::Pool => parallel_for(tasks, |i| run_task(p, &out, task_of(i), tiled)),
+        Plan::Wide => {
+            let chunk = tasks
+                .div_ceil(wide_threads() * WIDE_TASKS_PER_THREAD)
+                .max(1);
+            rayon_ranges(tasks, chunk, |r| {
+                r.for_each(|i| run_task(p, &out, task_of(i), tiled))
+            });
+        }
     }
 }
 
@@ -860,6 +913,95 @@ mod tests {
         let mut out = vec![0f32; h * tq * d];
         sdpa(&p, &mut out);
         out
+    }
+
+    /// Inline, on the barrier pool and on the wide pool give the same bits, for the kernel for few
+    /// queries and for the tiled one, with a mask and with a causal limit. The plans are forced, so
+    /// that the wide one (which a machine of this size may not choose) is tested everywhere.
+    #[test]
+    fn every_plan_gives_the_same_bits() {
+        let small = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        for (h, hk, tq, tk, d) in [
+            (4usize, 2usize, 9usize, 40usize, 32usize),
+            (4, 2, 100, 100, 64),
+            (6, 2, 70, 90, 72),
+            (16, 8, 64, 200, 128),
+        ] {
+            let q = noise(h * tq * d, 7, 1.0);
+            let k = noise(hk * tk * d, 8, 1.0);
+            let v = noise(hk * tk * d, 9, 1.0);
+            let mut mask = vec![0f32; tq * tk];
+            for (i, m) in mask.iter_mut().enumerate() {
+                if i % 7 == 3 && i % tk != 0 {
+                    *m = f32::NEG_INFINITY;
+                }
+            }
+            for (causal, masked) in [(false, false), (tk >= tq, false), (false, true)] {
+                let view = masked.then(|| MaskView {
+                    data: MaskData::F32(&mask),
+                    dims: [1, 1, tq, tk],
+                    strides: [0, 0, tk],
+                });
+                let p = Problem {
+                    q: &q,
+                    k: &k,
+                    v: &v,
+                    q_strides: [h * tq * d, tq * d, d],
+                    k_strides: [hk * tk * d, tk * d, d],
+                    v_strides: [hk * tk * d, tk * d, d],
+                    batch: 1,
+                    heads: h,
+                    kv_heads: hk,
+                    q_len: tq,
+                    kv_len: tk,
+                    d,
+                    scale: 0.11,
+                    softcap: 1.0,
+                    causal: causal && !masked,
+                    mask: view,
+                };
+                let run_with = |plan: Plan| {
+                    let mut out = vec![0f32; h * tq * d];
+                    run(&p, &mut out, Some(plan));
+                    out
+                };
+                let want = run_with(Plan::Inline);
+                assert_eq!(run_with(Plan::Pool), want, "{tq}x{tk} d={d} pool");
+                assert_eq!(run_with(Plan::Wide), want, "{tq}x{tk} d={d} wide");
+                // (the wide plan runs on the rayon pool that the caller is in)
+                let got = small.install(|| run_with(Plan::Wide));
+                assert_eq!(got, want, "{tq}x{tk} d={d} wide on a pool of 3");
+            }
+        }
+    }
+
+    /// The plan follows the size of the call: small ones inline, a call of the kernel for few
+    /// queries never wide, a tiled call of milliseconds wide where rayon has more threads.
+    #[test]
+    fn the_plan_follows_the_size_of_the_call() {
+        assert_eq!(plan(1000, true), Plan::Inline);
+        assert_eq!(plan(1000, false), Plan::Inline);
+        let huge = 4_000_000_000usize;
+        assert_ne!(plan(huge, false), Plan::Wide);
+        let wide_possible = wide_threads() > threads() && wide_limit_ns() <= 1e8;
+        if threads() > 1 || wide_possible {
+            assert_eq!(
+                plan(huge, true),
+                if wide_possible {
+                    Plan::Wide
+                } else {
+                    Plan::Pool
+                }
+            );
+        }
+        // a tiled call of 1 ms for one core is for the pool
+        let work = (1_000_000.0 / NS_PER_MAC_TILED) as usize;
+        if threads() > 1 && wide_limit_ns() > 1.5e6 {
+            assert_eq!(plan(work, true), Plan::Pool);
+        }
     }
 
     /// The rows of a key that no query sees may hold anything (the tiled kernel packs the visible
