@@ -1662,9 +1662,9 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
     );
 }
 
-/// Metal's debug layer (`MTL_DEBUG_LAYER=1`) counts the static threadgroup memory of a kernel twice and
-/// ends the process for one that has more than 16 KB of it, so the validation of a product that uses
-/// such a kernel is impossible. The matrix-vector kernels of the simdgroup matrices (`affine_qmv_mma_*`,
+/// Metal's validation layers together (`MTL_SHADER_VALIDATION=1` doubles the static threadgroup memory that a
+/// pipeline reports, `MTL_DEBUG_LAYER=1` ends the process above 32 KB: neither does it alone) end the process for
+/// a kernel that has more than 16 KB of it, so the validation of a product that uses such a kernel is impossible. The matrix-vector kernels of the simdgroup matrices (`affine_qmv_mma_*`,
 /// the ones that every GPU runs) have to stay under that, however they are specialized: the arrays for
 /// the sums of squares of the fused RMS norm were once as large as the partial results of every kernel
 /// (a kernel that does not even have the norm), which made `tm5` and `tm6` 17.9 and 21.5 KB where
@@ -1672,8 +1672,8 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
 #[test]
 fn the_matrix_vector_kernels_of_the_simdgroup_matrices_stay_under_16_kb_of_threadgroup_memory() {
     use objc2_metal::MTLComputePipelineState as _;
-    // (Under the validation layers the pipelines report the memory that the layers count, which is twice the kernel's: the
-    // bound is then what the debug layer ends the process above.)
+    // (Under `MTL_SHADER_VALIDATION=1` the pipelines report the memory that the layer counts, which is twice the kernel's:
+    // the bound is then what the debug layer ends the process above.)
     let layers = ["MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION"]
         .iter()
         .any(|name| crate::utils::get_env_bool(name, false));
@@ -1726,8 +1726,9 @@ fn the_matrix_vector_kernels_of_the_simdgroup_matrices_stay_under_16_kb_of_threa
                 let bytes = pipeline.as_ref().staticThreadgroupMemoryLength();
                 assert!(
                     bytes <= limit,
-                    "{name} {label} has {bytes} bytes of static threadgroup memory: Metal's debug layer \
-                     counts it twice and ends the process above 32 KB (the limit here is {limit}, layers: {layers})"
+                    "{name} {label} has {bytes} bytes of static threadgroup memory: with `MTL_SHADER_VALIDATION=1` \
+                     Metal counts it twice and with `MTL_DEBUG_LAYER=1` as well it ends the process above 32 KB (the \
+                     limit here is {limit}, layers: {layers})"
                 );
                 sizes.push(format!("{label} {bytes}"));
             }
