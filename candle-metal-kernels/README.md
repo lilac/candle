@@ -192,9 +192,13 @@ directory in one process:
 * A write works in a directory of its own, `pipelines-<...>.writing-<pid>-<n>` next to the archive: the temporary
   file that is renamed to the archive when it is complete, and the `<uuid>.metallib` that Metal makes next to the file
   it serializes (and deletes when it is done). A write that was interrupted leaves that directory; a cache that is
-  opened deletes the ones that are 10 minutes old, and nothing else: the cache only deletes what it made (the
-  archives `pipelines-*.metalar` beyond the 4 most recently used, and these directories), so the directory can be
-  shared with other files, a `<uuid>.metallib` of another program included.
+  opened deletes the ones that are 10 minutes old, and nothing else: the cache only deletes what it made, recognized
+  by the exact form of the name and by the kind: the archives `pipelines-*.metalar` beyond the 4 most recently used,
+  the directories `pipelines-<...>.writing-<pid>-<n>` (with what is in them: the only thing that is removed
+  recursively) and, from an earlier form of the code, the files `pipelines-<...>.tmp<pid>-<n>`, the last two when they
+  are 10 minutes old and with digits for the pid and the number. The directory can be shared with other files: a
+  `<uuid>.metallib` of another program, a directory `pipelines-ci.tmp-cache` or a file `pipelines-deploy.tmpl` of
+  somebody else are never touched, whatever their age.
 * A write that fails loses nothing. A directory that cannot be written (read-only, full) fails the write before Metal
   is asked for anything, which matters because Metal clears the archive object of a serialization that fails (the
   next one finds "Nothing to serialize" and a later one has only what was added after it: a later run found 10 of 20

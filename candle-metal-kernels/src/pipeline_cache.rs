@@ -22,10 +22,14 @@
 //! the machine is never read, files that were not used for a while are deleted (the 4 most
 //! recently used are kept), and a file that cannot be read is replaced.
 //!
-//! The cache only ever deletes what it made: the archives (`pipelines-*.metalar`) and the
-//! directories of its writes (`pipelines-*.writing-*`, see below). Anything else in the directory is
-//! not touched, whatever its name and age, so the directory can be one that is shared with other
-//! files.
+//! The cache only ever deletes what it made, recognized by the exact form of the name and by the kind:
+//! the archives (`pipelines-*.metalar`, beyond the 4 most recently used), the directories of its writes
+//! (`pipelines-<...>.writing-<pid>-<n>`, see below; removed with what is in them) and, from an earlier
+//! form of this code, the temporary files `pipelines-<...>.tmp<pid>-<n>` (files only), the last two when
+//! they are 10 minutes old and with digits for `<pid>` and `<n>`. Anything else in the directory is not
+//! touched, whatever its name and age (a `<uuid>.metallib` of another program, a directory
+//! `pipelines-ci.tmp-cache`, a file `pipelines-deploy.tmpl`), so the directory can be one that is shared
+//! with other files.
 //!
 //! # When it is written
 //!
@@ -803,16 +807,30 @@ fn open_archive(device: &Device, path: &Path) -> Result<Archive, MetalKernelErro
     Archive::new(&gate, device).map_err(|e| error("cannot create an archive", &e))
 }
 
-/// What a write that was interrupted leaves in the directory: its own directory (see [`WriteDirectory`]: the
-/// temporary file and the `<uuid>.metallib` that Metal makes in it) or, from an earlier form of this code,
-/// the temporary file. Only names that this cache gives to what it makes: a file of somebody else in a
-/// directory that is shared (a `<uuid>.metallib` of another program, say) is never one.
-fn is_leftover(name: &str) -> bool {
-    name.starts_with("pipelines-") && (name.contains(".writing-") || name.contains(".tmp"))
+/// What a write that was interrupted leaves in the directory, recognized by the exact form of its name and by
+/// its kind: a directory `pipelines-<...>.writing-<pid>-<n>` (see [`WriteDirectory`]: the temporary file and the
+/// `<uuid>.metallib` that Metal makes in it) or, from an earlier form of this code, a file
+/// `pipelines-<...>.tmp<pid>-<n>` (the temporary file). The pid and the number are digits, the extension is the
+/// part of the name after its last dot (`<...>` has dots of its own: the version of the system). Nothing else is
+/// one, in a directory that is shared and chosen by the user: not a `<uuid>.metallib` of another program, nor
+/// `pipelines-ci.tmp-cache` or `pipelines-deploy.tmpl` of somebody else, nor a file that has the name of a write
+/// directory or a directory that has the name of a temporary file.
+fn is_leftover(name: &str, is_directory: bool) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let kind = if is_directory { "writing-" } else { "tmp" };
+    stem.starts_with("pipelines-")
+        && extension
+            .strip_prefix(kind)
+            .and_then(|numbers| numbers.split_once('-'))
+            .is_some_and(|(pid, n)| digits(pid) && digits(n))
 }
 
 /// Deletes the archives in `directory` that were used least recently, keeping [`KEEP_FILES`] and
-/// `current`, and the leftovers of writes that were interrupted long ago.
+/// `current`, and the leftovers of writes that were interrupted long ago (see `is_leftover`: a directory is
+/// removed with what is in it only when its name is the one of a write directory).
 fn prune(directory: &Path, current: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -827,9 +845,11 @@ fn prune(directory: &Path, current: &Path) {
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
-        if is_leftover(&name) {
+        // (the kind of the entry itself: a symbolic link is not a directory here, and is never followed)
+        let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_leftover(&name, is_directory) {
             if now.duration_since(modified).unwrap_or_default() > STALE_TEMPORARY_FILE {
-                if path.is_dir() {
+                if is_directory {
                     let _ = std::fs::remove_dir_all(&path);
                 } else {
                     let _ = std::fs::remove_file(&path);
@@ -1588,6 +1608,19 @@ mod tests {
             ("pipelines-gpu-os-id.writing-123-5", true, now, true),
             ("pipelines-gpu-os-id.tmp123-4", false, old, false),
             ("pipelines-gpu-os-id.tmp123-5", false, now, true),
+            // (the names of a real cache have dots of their own: the version of the system)
+            (
+                "pipelines-applegpu_g17s-Version-26.7.1--Build-25G241--abc.writing-4242-17",
+                true,
+                old,
+                false,
+            ),
+            (
+                "pipelines-applegpu_g17s-Version-26.7.1--Build-25G241--abc.tmp4242-17",
+                false,
+                old,
+                false,
+            ),
             // what is not this cache's, old as it is: a library with a name like the ones that Metal makes
             // (the cache used to delete these: a directory chosen by the user can hold anybody's)
             (metallib.as_str(), false, old, true),
@@ -1597,6 +1630,21 @@ mod tests {
             ("writing-123-4", true, old, true),
             ("other.writing-123-4", true, old, true),
             ("other.tmp123-4", false, old, true),
+            // what has our prefix and a name that merely contains ours (a directory of somebody's CI, a
+            // deployment file: the cache deleted both once, the directory with what was in it)
+            ("pipelines-ci.tmp-cache", true, old, true),
+            ("pipelines-deploy.tmpl", false, old, true),
+            // the right name and the wrong kind: a file where a write directory would be, a directory where a
+            // temporary file would be
+            ("pipelines-gpu-os-id.writing-123-6", false, old, true),
+            ("pipelines-gpu-os-id.tmp123-6", true, old, true),
+            // the numbers missing, or not numbers, or more than there are
+            ("pipelines-gpu-os-id.writing-123", true, old, true),
+            ("pipelines-gpu-os-id.writing-x-4", true, old, true),
+            ("pipelines-gpu-os-id.writing-123-4-5", true, old, true),
+            ("pipelines-gpu-os-id.tmp123", false, old, true),
+            ("pipelines-gpu-os-id.tmp-4", false, old, true),
+            ("pipelines-gpu-os-id.tmp123-4.bak", false, old, true),
         ];
         let set_age = |path: &Path, modified: SystemTime| {
             // (a directory is opened to read: setting the time needs no more)
@@ -1630,16 +1678,39 @@ mod tests {
             .join(&metallib)
             .exists());
         assert!(dir.0.join("writing-123-4").join(&metallib).exists());
-        // the names that are the cache's
-        assert!(is_leftover("pipelines-gpu-os-id.writing-123-4"));
-        assert!(is_leftover("pipelines-gpu-os-id.tmp123-4"));
-        for foreign in [
-            metallib.as_str(),
-            "other.writing-1-1",
-            "pipelines-gpu-os-id.metalar",
-        ] {
-            assert!(!is_leftover(foreign), "{foreign}");
+        // (a foreign directory keeps what it has: it is not removed with its content)
+        for foreign in ["pipelines-ci.tmp-cache", "pipelines-gpu-os-id.tmp123-6"] {
+            assert!(
+                dir.0.join(foreign).join("archive.metalar").exists(),
+                "{foreign}"
+            );
+            assert!(dir.0.join(foreign).join(&metallib).exists(), "{foreign}");
         }
+        // the names that are the cache's, by kind
+        assert!(is_leftover("pipelines-gpu-os-id.writing-123-4", true));
+        assert!(is_leftover("pipelines-gpu-os-id.tmp123-4", false));
+        assert!(is_leftover("pipelines-a.b.c.writing-1-2", true));
+        for (foreign, is_directory) in [
+            (metallib.as_str(), false),
+            ("other.writing-1-1", true),
+            ("pipelines-gpu-os-id.metalar", false),
+            ("pipelines-gpu-os-id.writing-123-4", false),
+            ("pipelines-gpu-os-id.tmp123-4", true),
+            ("pipelines-ci.tmp-cache", true),
+            ("pipelines-ci.tmp-cache", false),
+            ("pipelines-deploy.tmpl", false),
+            ("pipelines-", true),
+            ("pipelines-.writing-1-", true),
+            ("pipelines-.writing--2", true),
+            ("pipelines-.tmp1-2", true),
+        ] {
+            assert!(
+                !is_leftover(foreign, is_directory),
+                "{foreign} {is_directory}"
+            );
+        }
+        assert!(is_leftover("pipelines-.writing-1-2", true));
+        assert!(is_leftover("pipelines-.tmp1-2", false));
     }
 
     /// The names of the first and the second batch of pipelines of the tests that make a write fail.
