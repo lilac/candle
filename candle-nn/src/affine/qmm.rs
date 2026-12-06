@@ -12,6 +12,40 @@
 //!
 //! Parts of the design (factored dot product, group-wise processing) follow the MLX CPU and Metal
 //! quantized kernels (MIT License, Copyright (c) 2023-2026 Apple Inc.).
+//!
+//! # What the products gained, measured
+//!
+//! On an Apple M5 Max (6 performance + 12 efficiency cores, AC power) against the code before the
+//! series (df6b4f4d: the same function on the 18 threads of rayon). "In-process" means the
+//! versions ran alternately in one process, so that whatever else the machine did hit them alike;
+//! a ratio of the best numbers of separate runs, or of numbers from rounds that the machine
+//! loaded differently, is not one (the figures of the first message of the wide plan were, and
+//! are withdrawn: a kernel sum 1.5 times faster, an audio tower 1.4 times faster, a tagger 1.5
+//! times faster).
+//! * The steps of the Pinyin model (half precision, 1 to 12 rows) on 6 threads, best p10 of
+//!   several runs (independent re-review): one row 5.36 -> 1.98 ms, 8 rows with different parents
+//!   15.1 -> 8.35 ms, 12 rows 22.7 -> 12.3 ms; a sentence of the beam search p50 566 -> 293 ms on
+//!   6 threads and 812 -> 292 ms on the default threads.
+//! * The big f32 products of a prefill, a tagger and an audio encoder (the 11 shapes of the
+//!   rewrite, tagger and encoder models at 64, 128 and 208 rows, 33 cells, the sum of the p10 of
+//!   the cells, in-process): 1.19, 1.23 and 1.21 times faster than before in the three sessions of
+//!   the re-review, 1.23 times (160.8 -> 130.6 ms) in a session of this branch's author (quiet,
+//!   AC power; load 3 at the start); the series without the wide plan was 1.5 to 1.65 times
+//!   *slower* than before at these sizes (1.6 times, 258.1 ms, in that session), which the wide
+//!   plan fixes.
+//! * The products of one row of the heads of the language models (151936 x 2048 with 4 bits,
+//!   51648 x 2048 with 6, 51648 x 1024 with 8), in-process: equal to before the series (1.0 times,
+//!   plus or minus 0.05), against 1.2 to 2.9 times slower without the wide plan.
+//! * The time to the first token of the rewrite model (prompts of 128 tokens, f32, p50), a
+//!   quiet-machine pair of the re-review: 834 -> 646 ms (1.29 times); two further rounds at a
+//!   load of about 20: 0.95 and 0.89 of the time before. A decode step of that model: 44.7 ->
+//!   26.7 ms per token in the quiet pair.
+//! * The edit tagger (f32, p50 per call, the best of several rounds at a load of 15 to 35, the
+//!   re-review): 128 tokens 83.5 -> 71.9 ms (1.16 times), 47 tokens 36.5 -> 29.5 ms (1.24
+//!   times), 256 tokens the same as before (0.9 to 1.05 times the time).
+//! * The audio tower on a clip of 15 s: the same as before. Medians of 5 or 6 runs each on a
+//!   loaded machine (the re-review): the 0.6B voice pack 378 ms before the series and 388 ms now,
+//!   the 1.7B pack 637 and 639 ms.
 
 use super::cpu::CpuQ;
 use super::format::{dispatch_bits, unpack32, FloatElem, CHUNK};

@@ -14,10 +14,11 @@
 //! From [`TILED_FROM`] query positions per call (a long prefill, an encoder over a long text) the
 //! queries of a task are handled by a tiled kernel instead: the visible keys and values are
 //! converted in blocks, four queries at a time meet four keys (the scores) or sixteen columns of
-//! the values (the weighted sum) with the accumulators in registers, so that a core does several
-//! times as many multiply-accumulates per second as with one dot product per query and key; the
-//! softmax is a vectorized loop. Fewer queries (a decode step, the rows of a beam search with a
-//! tree mask, a short prefill) keep the kernel above, whose results are not changed by that.
+//! the values (the weighted sum) with the accumulators in registers, so that a core does 3.3 to
+//! 3.6 times as many multiply-accumulates per second as with one dot product per query and key
+//! (attention of 128 to 512 tokens, `f32`, one thread of an Apple M5 Max); the softmax is a
+//! vectorized loop. Fewer queries (a decode step, the rows of a beam search with a tree mask, a
+//! short prefill) keep the kernel above, whose results are not changed by that.
 //! A tiled call that takes milliseconds for one core also goes to every core of the rayon pool
 //! where that has more threads than the barrier pool, like the big quantized products
 //! (`par::wide_limit_ns`); the tasks are the same on every plan, so are the results.
@@ -43,8 +44,9 @@ const MAX_QUERIES_TILED: usize = 32;
 /// keys is 16 KB, which stays in the first level of the cache).
 const KEY_BLOCK: usize = 32;
 /// Time of one multiply-accumulate (of the scores and of the values) of the tiled kernel on one
-/// core, in nanoseconds: the attention of 512 tokens (1.07 G of them) takes 31 ms on one thread of
-/// an Apple M5 Max.
+/// core, in nanoseconds: the attention of 512 tokens (1.07 G of them) took 31 ms on one thread of
+/// an Apple M5 Max in one session and 47 ms in another (the machine was not in the same state),
+/// which is 0.03 to 0.044. Only the size from which a call goes wide depends on it.
 const NS_PER_MAC_TILED: f64 = 0.03;
 /// Tasks per thread of a call on the wide pool: the cores are not all alike, and the tasks that the
 /// slower ones are late with must be small.
