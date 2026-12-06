@@ -4873,3 +4873,104 @@ fn dispatching_argmax_row_allocates_nothing() {
         assert_eq!(allocated, 0, "{dtype:?} rows={rows} n={n}");
     }
 }
+
+/// The fused decode attention allocates nothing once its pipeline exists, for every number of query heads that a
+/// threadgroup can attend (the planner's choice, one, two, four) and every element type and head size: the name
+/// of the kernel is a literal and the function constants are built once, so the lookup that every dispatch makes
+/// takes nothing from the allocator. (Not in a debug build, where the Objective-C bindings allocate for every
+/// message they send: `cargo test --release -- --ignored dispatching_`.)
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the Objective-C bindings allocate in debug builds: run with --release"
+)]
+fn dispatching_the_fused_attention_allocates_nothing() {
+    let device = device();
+    let kernels = Kernels::new();
+    let (cap, max_pos, old) = (64usize, 32usize, 10usize);
+    for (dtype, n_q, n_kv, d, rows) in [
+        // one row of the production layout: the planner takes one query head per threadgroup
+        (DType::F16, 16usize, 8usize, 128usize, 1usize),
+        // many rows: two heads per threadgroup
+        (DType::F16, 16, 8, 128, 8),
+        (DType::BF16, 8, 2, 64, 3),
+        (DType::F32, 4, 4, 64, 1),
+        (DType::F32, 8, 2, 128, 2),
+    ] {
+        let total = n_q + 2 * n_kv;
+        let size = dtype.size_in_bytes();
+        let zeros = |n: usize| device.new_buffer(n * size, RESOURCE_OPTIONS).unwrap();
+        let qkv = zeros(rows * total * d);
+        let weight = zeros(d);
+        let (cos, sin) = (zeros(max_pos * d / 2), zeros(max_pos * d / 2));
+        let pos = new_buffer(&device, &vec![1u32; rows]);
+        let offset = new_buffer(&device, &[old as u32]);
+        let plan_stride = 5;
+        let plan: Vec<u32> = (0..rows as u32)
+            .flat_map(|r| [0, old as u32, 1, 0, old as u32 + r])
+            .collect();
+        let plan = new_buffer(&device, &plan);
+        let arena = zeros(2 * n_kv * cap * d);
+        let output = zeros(rows * n_q * d);
+        let input = |first_head: usize| QkRopeInput {
+            buffer: &qkv,
+            offset_in_bytes: first_head * d * size,
+            strides: [total * d, total * d, d],
+        };
+        let cache = |which: usize| QkRopeCache {
+            buffer: &arena,
+            offset_in_bytes: which * n_kv * cap * d * size,
+            strides: [cap * d, d],
+        };
+        let gqa = n_q / n_kv;
+        for heads in [None, Some(1usize), Some(2), Some(4)] {
+            if heads.is_some_and(|g| gqa % g != 0) {
+                continue;
+            }
+            let commands = commands(&device);
+            let encoder = commands.command_encoder().unwrap();
+            let call = || {
+                call_qk_rope_sdpa_ragged_with_heads(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    dtype,
+                    rows,
+                    (n_q, n_kv, d),
+                    input(0),
+                    input(n_q),
+                    input(n_q + n_kv),
+                    Some((&weight, 0)),
+                    Some((&weight, 0)),
+                    1e-6,
+                    ((&cos, 0), (&sin, 0), max_pos),
+                    (&pos, 0),
+                    (&offset, 0),
+                    ((&plan, 0), plan_stride, old + 1, cap),
+                    cache(0),
+                    cache(1),
+                    cap,
+                    &output,
+                    (d as f32).sqrt().recip(),
+                    None,
+                    heads,
+                )
+                .unwrap()
+            };
+            for _ in 0..8 {
+                call();
+            }
+            let ((), allocated) = crate::kernel::tests::counting::allocations(|| {
+                for _ in 0..100 {
+                    call();
+                }
+            });
+            drop(encoder);
+            commands.wait_until_completed().unwrap();
+            assert_eq!(
+                allocated, 0,
+                "{dtype:?} {n_q}/{n_kv} heads of {d}, {rows} rows, {heads:?} heads per threadgroup"
+            );
+        }
+    }
+}
