@@ -128,6 +128,9 @@ fn row_kernel_digests(rng: &mut Rng, out: &mut Vec<(String, u64)>) -> Result<()>
             (16, 8, 1, 300),
             (8, 8, 12, 300),
             (16, 8, 8, 1500),
+            // many queries: the tiled kernel
+            (16, 8, 96, 200),
+            (6, 2, 70, 70),
         ] {
             let d = 128;
             let q = rng.tensor(&[2, heads, q_len, d], dtype, 1.0)?;
