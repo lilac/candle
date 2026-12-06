@@ -207,7 +207,9 @@ directory in one process:
   3 s after the first of them). A program that goes on creating pipelines therefore tries again once per burst of
   additions, and one that has everything it needs does not wake up, also when its directory stays read-only for as
   long as it runs (a failed write used to be due again at once, so the writer thread spun on a directory that could
-  not be made: 0.9 of a core and 14,500 lines of messages a second).
+  not be made: 0.9 of a core and 14,500 lines of messages a second). The writer thread prints the message of a
+  failure once for a cache, and again only after a write of that cache worked; `flush` and `close` return it every
+  time.
 
 ### What it buys
 

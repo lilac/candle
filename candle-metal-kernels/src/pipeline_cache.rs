@@ -53,7 +53,9 @@
 //! [`PipelineCache::close`] (when the [`crate::Kernels`] is dropped), the exit of the program, or the
 //! writer thread once a pipeline has been added after the failure and the additions pause (so a program
 //! that goes on creating pipelines tries again after each pause in the additions, or 3 seconds after the
-//! first of them, once per burst, and a program that has everything it needs does not wake up).
+//! first of them, once per burst, and a program that has everything it needs does not wake up). The
+//! writer thread prints the message of a failure once for a cache, and again only after a write of that
+//! cache worked; `flush` and `close` return it every time.
 //!
 //! Metal loses pipelines from an archive object that it serializes again and again (see
 //! `write_locked`), so the cache serializes an archive object once: it replaces it by one that it
@@ -261,6 +263,9 @@ struct Inner {
     writing: Mutex<bool>,
     /// The same, readable without waiting for a write that is going on.
     closed: AtomicBool,
+    /// The line that the writer thread printed for a failed write of this cache, until a write of the cache
+    /// works: the same line is not printed again (see `write_in_background`).
+    reported: Mutex<Option<String>>,
     hits: AtomicU64,
     misses: AtomicU64,
     added: AtomicU64,
@@ -363,6 +368,7 @@ impl PipelineCache {
             pending: Mutex::new(Pending::default()),
             writing: Mutex::new(false),
             closed: AtomicBool::new(false),
+            reported: Mutex::new(None),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             added: AtomicU64::new(0),
@@ -491,6 +497,20 @@ impl Inner {
         self.write_locked()
     }
 
+    /// What the writer thread does for a cache that is due: writes it, and returns the line to print if the
+    /// write failed with a message that the cache has not printed since its last write that worked. A failure
+    /// that goes on is told once, not at every try (`flush` and `close` return it every time).
+    fn write_in_background(&self) -> Option<String> {
+        let e = self.write_if_needed().err()?;
+        let line = format!("candle-metal: {e}");
+        let mut reported = lock(&self.reported);
+        if reported.as_deref() == Some(line.as_str()) {
+            return None;
+        }
+        *reported = Some(line.clone());
+        Some(line)
+    }
+
     /// Writes the archive if there is anything to write. The caller holds `writing`.
     ///
     /// Metal drops pipelines from an archive object that it serializes again and again: measured
@@ -561,6 +581,8 @@ impl Inner {
             return Err(error("cannot replace the archive file", &e));
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
+        // (a failure that comes back after this is told again)
+        *lock(&self.reported) = None;
         Ok(true)
     }
 
@@ -642,8 +664,17 @@ impl WriteDirectory {
             TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed)
         );
         let path = file.with_extension(name);
-        std::fs::create_dir_all(&path)
-            .map_err(|e| error(&format!("cannot make {}", path.display()), &e))?;
+        // (the message names `file` and not the directory of this write, which has a number of its own: the same
+        // cause gives the same message at every try, which is what `Inner::write_in_background` compares)
+        std::fs::create_dir_all(&path).map_err(|e| {
+            error(
+                &format!(
+                    "cannot make the directory for a write of {}",
+                    file.display()
+                ),
+                &e,
+            )
+        })?;
         Ok(Self(path))
     }
 
@@ -705,8 +736,8 @@ fn writer() {
             // (not holding the lock that a thread takes to wake this one while writing)
             drop(waiting);
             for cache in due_now {
-                if let Err(e) = cache.write_if_needed() {
-                    eprintln!("candle-metal: {e}");
+                if let Some(line) = cache.write_in_background() {
+                    eprintln!("{line}");
                 }
             }
             waiting = lock(&WAKE.lock);
@@ -1797,6 +1828,54 @@ mod tests {
         cache.flush().unwrap();
         assert_eq!(cache.stats().writes, 1);
         cache.close().unwrap();
+    }
+
+    /// The writer thread tells a failure that goes on once for a cache (the message of a write that cannot make
+    /// its directory is the same at every try), and tells it again when it comes back after a write that worked.
+    #[test]
+    fn the_writer_thread_tells_a_failure_that_goes_on_once() {
+        if !a_read_only_directory_stops_writes() {
+            return;
+        }
+        let dir = TempDir::new("told-once");
+        let device = device();
+        let library = Kernels::new().load_library(&device, Source::Unary).unwrap();
+        let function = library.get_function("cos_f32", None).unwrap();
+        let cache = PipelineCache::open(&device, &dir.0, "test").unwrap();
+        // (a pipeline that is counted and has no time of addition is not due: the writer thread leaves the cache
+        // alone, and the calls below are the only writes)
+        let count_one = || lock(&cache.inner.pending).unwritten = 1;
+        set_mode(&dir.0, 0o555);
+        count_one();
+        let line = cache
+            .inner
+            .write_in_background()
+            .expect("the first failure is told");
+        assert!(
+            line.starts_with("candle-metal: ") && line.contains("Permission denied"),
+            "{line}"
+        );
+        // the same failure again and again: not told, and nothing was written
+        for _ in 0..3 {
+            assert_eq!(cache.inner.write_in_background(), None);
+        }
+        assert_eq!(cache.stats().writes, 0);
+        // a message that is not the one that was told is told
+        *lock(&cache.inner.reported) = Some("candle-metal: another failure".to_string());
+        assert_eq!(cache.inner.write_in_background().as_deref(), Some(&*line));
+        assert_eq!(cache.inner.write_in_background(), None);
+        // a write that worked ends the failure (the pipeline is written by the flush, or by the writer thread
+        // when it comes for it first)
+        set_mode(&dir.0, 0o755);
+        cache.pipeline(&device, &function).unwrap();
+        cache.flush().unwrap();
+        assert_eq!(cache.stats().writes, 1);
+        // and the same failure is told again when it comes back
+        set_mode(&dir.0, 0o555);
+        count_one();
+        let again = cache.inner.write_in_background();
+        set_mode(&dir.0, 0o755);
+        assert_eq!(again.as_deref(), Some(&*line));
     }
 
     /// CPU time of this process in nanoseconds (`CLOCK_PROCESS_CPUTIME_ID`).
