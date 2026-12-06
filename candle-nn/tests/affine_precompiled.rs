@@ -6,6 +6,20 @@
 use candle::{DType, Device, Result, Tensor};
 use candle_nn::affine::AffineQTensor;
 
+/// Whether the precompiled libraries are used by this process: `CANDLE_METAL_ENABLE_AOT=0` and
+/// `CANDLE_METAL_ENABLE_FAST_MATH=0` (which the precompiled libraries do not have) make every library
+/// compile from source, whatever the build has, so what these tests check about the first use of a kernel
+/// does not apply.
+fn libraries_are_used() -> bool {
+    if candle_metal_kernels::kernel::aot_enabled_by_env() {
+        return true;
+    }
+    eprintln!(
+        "SKIP: CANDLE_METAL_ENABLE_AOT=0 or CANDLE_METAL_ENABLE_FAST_MATH=0: every library compiles from source"
+    );
+    false
+}
+
 /// `precompiled_metal_formats` says the truth: a product of a format that is in the list creates
 /// no library from source for its kernels, one of a format that is not in it compiles exactly
 /// one (its own specialization). Nothing to check in a build without precompiled kernels.
@@ -24,6 +38,9 @@ fn the_precompiled_metal_formats_are_the_ones_that_are_not_compiled_when_used() 
     .into_iter()
     .find(|f| !precompiled.contains(f))
     .expect("a format that is not precompiled");
+    if !libraries_are_used() {
+        return Ok(());
+    }
     let device = Device::new_metal(0)?;
     let metal = device.as_metal_device()?.clone();
     let product = |(bits, group, dtype, scale_dtype): (usize, usize, DType, DType)| -> Result<()> {
@@ -64,6 +81,9 @@ fn the_precompiled_nax_formats_are_the_ones_that_are_not_compiled_when_used() ->
             .all(|&(bits, _, dtype, _)| matches!(bits, 2..=6 | 8) && dtype != DType::BF16),
         "only what the accelerator kernels serve is compiled ahead of time: {precompiled:?}"
     );
+    if !libraries_are_used() {
+        return Ok(());
+    }
     let device = Device::new_metal(0)?;
     let metal = device.as_metal_device()?.clone();
     if !candle_metal_kernels::nax_supported(metal.metal_device())

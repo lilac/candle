@@ -348,7 +348,11 @@ fn record_pipeline(file: &Path, spec: &PipelineSpec) {
 /// `CANDLE_METAL_ENABLE_FAST_MATH=0` asks for others.
 const ENABLE_AOT_ENV: &str = "CANDLE_METAL_ENABLE_AOT";
 
-fn aot_enabled_by_env() -> bool {
+/// Whether a [`Kernels`] made by [`Kernels::new`] uses the libraries that were compiled when the crate was
+/// built (when there are any): `CANDLE_METAL_ENABLE_AOT` is not `0`, and neither is
+/// `CANDLE_METAL_ENABLE_FAST_MATH` (the precompiled libraries have the default floating point options). A
+/// program or a test that expects the first use of a kernel not to compile its library asks this first.
+pub fn aot_enabled_by_env() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         get_env_bool(ENABLE_AOT_ENV, true) && get_env_bool("CANDLE_METAL_ENABLE_FAST_MATH", true)
