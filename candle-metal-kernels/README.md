@@ -350,11 +350,21 @@ What the layer does:
   of 580 plain and fused products with the accelerators off (8 runs each, `layer_child_without_the_accelerators`)
   finds 13 to 20 of them whose results differ from run to run with the default checks (four measurements, mostly with
   33 to 48 rows, and `f32` with a norm), 18 and 19 after the arrays of their threadgroup memory were made smaller (see
-  the end of this section): the size is not the whole cause. The plain products alone (96 of them, `f16`, up to 48
-  rows) are stable under `MTL_SHADER_VALIDATION=1` after that change (10 runs: none; 15 of 960 before it, none on the
-  base), but not with `MTL_DEBUG_LAYER=1` on top (6 runs: 18 unstable products, all 3 bit with 33 or 40 rows; none on
-  the base), so the layer is not a trustworthy arbiter for them either; MLX's own accelerator kernels (99 shapes) were
-  not affected;
+  the end of this section): the size is not the whole cause. Measured product by product (a scratch program, not in this
+  tree, that compiles the shader of the base `df6b4f4d` and the one of this tree side by side and compares every run bit
+  for bit with a run without the layers; plain `f16` products, N x K = 2048 x 1024, every format of 2 to 8 bits with
+  groups of 32, 64 and 128, 5 to 20 runs of each, `MTL_SHADER_VALIDATION=1` with or without `MTL_DEBUG_LAYER=1`): up to
+  32 rows (`tm1` to `tm4`) nothing differs, on either version. With 33 to 48 rows (`tm5` and `tm6`, which spill
+  registers in the system's own compile, 80 to 96 and 144 bytes per thread in a Metal System Trace without any layer) products
+  differ from run to run **on the base as well**: its 4 bit `tm6` (41 and 48 rows) in 19 to 20 of 20 runs for every group,
+  about 4 % of the threadgroups of a product being wrong in all of their rows (at N = 8192 its 2 bit one too; at N = 64
+  hardly any run differs: few threadgroups hide it). This tree's `tm5` with 3 bits (33 and 40 rows) differs in 12 to 20
+  of 20 runs for every group, where the base's does not (0 of 20): that depends on the epilogue that the fused work added
+  (the epilogue of the base on the rest of this tree is stable; other forms of it, the row pointer made once for
+  instance, are stable for the plain product and move the instability to other fusions and bit widths), so it is the
+  shape of the code and not an access. Not every kernel that spills is unstable (the base's 3 bit `tm5` and `tm6` are
+  not), so the layer is not a trustworthy arbiter for products of 33 or more rows, on this tree or on the base; MLX's
+  own accelerator kernels (99 shapes) were not affected;
 * it does not happen without the layer (48000 dispatches of 120 products, and every other test, and 27324 products
   with a check at every access), nor with `MTL_DEBUG_LAYER=1` alone; with the accelerators switched off
   (`CANDLE_METAL_DISABLE_NAX=1`) the same 120 products (three scans, 30 runs each, with
@@ -387,10 +397,12 @@ are run under them do), and do not take a run of the accelerator kernels under `
 for or against them. The ignored test `nax_vector_kernel_under_shader_validation` shows the layer's behaviour and prints
 how many of 20 runs of one product differ from the first (`MTL_SHADER_VALIDATION=1
 MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 cargo test --lib -- --ignored --nocapture
-nax_vector_kernel_under_shader_validation`; without the layer none does). (`MTL_DEBUG_LAYER=1` also aborts on the
-kernels with more than 16 KB of static threadgroup memory, because it counts it twice (`failed assertion: total used
-threadgroupMemoryLength(35840) must be <= 32768`); of the affine kernels, that is today the f32 tile kernel of the
-accelerators (17,408 B, which the layer counts as 34,816) only. The simdgroup-matrix kernels
+nax_vector_kernel_under_shader_validation`; without the layer none does). (`MTL_DEBUG_LAYER=1` and
+`MTL_SHADER_VALIDATION=1` together also abort on the kernels with more than 16 KB of static threadgroup memory: the
+shader validation doubles the memory that a pipeline reports and the debug layer checks the limit (`failed assertion:
+total used threadgroupMemoryLength(35840) must be <= 32768`); either of the two alone does not abort on them (tried with
+`affine_qmv_mma_wk8_tm5` of 17.9 KB). Of the affine kernels, that is today the f32 tile kernel of the accelerators
+(17,408 B, which the layers count as 34,816) only. The simdgroup-matrix kernels
 `affine_qmv_mma_wk8_tm5` and `tm6` were over it (17.9 and 21.5 KB) once the sums of squares of the fused RMS norm were
 kept in the array of the partial results of every kernel, the plain ones too. They have an array of their own now that
 only the kernels with a norm carry: a specialization without the norm does not have it (the plain `tm6` has the 10.8 KB

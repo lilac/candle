@@ -164,13 +164,19 @@ multiplies. And only the grids that were tried: up to 49152 columns and 1500 row
   plain product of 48 rows among them (`layer_child_without_the_accelerators`; a review of the matrix kernels found
   the same for the fused norm with `f32`). Those two kernels have 9.0 and 10.8 KB (10.1 and 12.1 KB with a norm) since
   the sums of squares of the norm got an array of their own, which a kernel without the norm does not carry (it was
-  in the array of the partial results of every kernel); that ends the abort of `MTL_DEBUG_LAYER=1` (which counts the
-  memory twice and ends the process above 32 KB) and not the instability: the same scan finds 18 (default checks)
-  and 19 (`RESOURCE_USAGE=0`) of 580 unstable products, 20 and 20 before the change in the same session. The 96 plain
-  products of `f16` with up to 48 rows alone are stable under `MTL_SHADER_VALIDATION=1` (10 runs: none, 15 of 960
-  before the change, none of 960 on the base `df6b4f4d`) and, with `MTL_DEBUG_LAYER=1` as well, 3 per run are not (6
-  runs: 18 products, all 3 bit with group 32 and 33 or 40 rows; none on the base): the kernel of the base is stable
-  in these runs and the one that does the fused work is not, whatever its size; the cause is not established.
+  in the array of the partial results of every kernel); that ends the abort of `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` (the second doubles
+  the memory, the first ends the process above 32 KB; neither alone aborts) and not the instability: the same scan finds 18 (default checks)
+  and 19 (`RESOURCE_USAGE=0`) of 580 unstable products, 20 and 20 before the change in the same session. Product by
+  product, with a scratch program that runs the shader of the base `df6b4f4d` and the one of this tree side by side
+  (plain `f16` products of 2048 x 1024, every format of 2 to 8 bits with groups of 32 to 128, each run compared bit for
+  bit with one without the layers): up to 32 rows nothing differs under `MTL_SHADER_VALIDATION=1` on either version, and
+  with 33 to 48 rows (the `tm5` and `tm6` kernels, which spill 80 to 96 and 144 bytes of registers per thread in the
+  system's own compile) products differ from run to run on the base as well (its 4 bit `tm6`, 41 and 48 rows: 19 to 20 of 20
+  runs for every group; about 4 % of the threadgroups are wrong in all their rows; the more threadgroups the more runs
+  differ). On this tree the 3 bit `tm5` (33 and 40 rows) also differs, in 12 to 20 of 20 runs, which the base's does not
+  (0 of 20): it is the new epilogue of the kernel, the shape of the code (the base's epilogue on the rest of this tree
+  is stable; other forms of the epilogue move the instability to other fusions and bit widths). Not every kernel that
+  spills is unstable (the base's 3 bit `tm5` and `tm6` are not); the cause is not established.
 * MLX 0.32.5's own neural-accelerator kernels (`affine_qmv_nax` with 4 to 16 rows and N up to 32768, `qmm_t_nax`, 99
   shapes, 3, 4, 6 and 8 bits, up to 1500 rows) are not reported and are stable under the layer: 10 runs of
   `mx.quantized_matmul` per shape, equal bits, no "Invalid" line, with `mlx==0.32.5` (whose NAX kernels the M5 uses
