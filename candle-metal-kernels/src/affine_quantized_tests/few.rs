@@ -455,10 +455,10 @@ fn few_kernels_stay_in_bounds() {
     assert!(products > 400, "{products}");
 }
 
-/// Which products the host gives the kernel: one row with any fusion, two and three rows when the fused work
-/// is the bias, an activation or a residual (not the norm, not the gated activation, where the other kernels are
-/// faster), never four or more; a `k` that is a multiple of 32 and not of 128 only here; and the
-/// override that turns the kernel off, or gives it another shape.
+/// Which products the host gives the kernel: one row with any fusion, two rows when the fused work is the bias, an
+/// activation or a residual (not the norm, not the gated activation, where the other kernels are faster), three
+/// of them only where the simdgroup-matrix kernel cannot take the product, never four or more; a `k` that is a
+/// multiple of 32 and not of 128 only here; and the override that turns the kernel off, or gives it another shape.
 #[test]
 fn few_kernels_planner_choices() {
     // (the override is process-wide: a guard puts it back whatever happens, and nothing else sets it)
@@ -489,7 +489,7 @@ fn few_kernels_planner_choices() {
         for (m, few_expected) in [
             (1usize, true),
             (2, !norm_or_gated),
-            (3, !norm_or_gated),
+            (3, false),
             (4, false),
             (8, false),
             (48, false),
@@ -505,13 +505,29 @@ fn few_kernels_planner_choices() {
             }
         }
     }
-    // A k that the simdgroup-matrix kernels cannot take (not a multiple of 128): only the kernel has one row of it.
+    // A k that the simdgroup-matrix kernels cannot take (not a multiple of 128), or a number of columns that is not
+    // a multiple of 8: only the kernel has up to three rows of it (not with a norm, and not four).
     let residual = AffineFusion {
         residual: true,
         ..none
     };
     assert!(name((1, 64, 192), &residual).starts_with("affine_qmv_few_"));
     assert!(!name((8, 64, 192), &residual).starts_with("affine_qmv_few_"));
+    for odd in [(3, 64, 192), (3, 37, 1024), (3, 100, 3072 + 64)] {
+        assert_eq!(name(odd, &residual), "affine_qmv_few_m3_r1_s2", "{odd:?}");
+        assert_eq!(
+            name(
+                odd,
+                &AffineFusion {
+                    norm: true,
+                    ..residual
+                }
+            ),
+            "none",
+            "{odd:?} with a norm"
+        );
+    }
+    assert!(!name((4, 37, 1024), &residual).starts_with("affine_qmv_few_"));
     // k a multiple of the group size and of 32 only.
     let spec32 = AffineQuantSpec {
         group_size: 32,

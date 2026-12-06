@@ -53,6 +53,8 @@ typedef AFFINE_S S;
 #define AFFINE_CONST static constant constexpr const
 // Fully unroll a loop of constant length (so that arrays indexed by it stay in registers).
 #define AFFINE_UNROLL _Pragma("clang loop unroll(full)")
+// Keep a loop a loop (the few-vector kernel, see `affine_qmv_few`).
+#define AFFINE_NO_UNROLL _Pragma("clang loop unroll(disable)")
 
 AFFINE_CONST int BITS = AFFINE_BITS;
 AFFINE_CONST int GROUP_SIZE = AFFINE_GROUP;
@@ -1653,6 +1655,59 @@ AFFINE_UNROLL
   }
 }
 
+// One step of the work on a chunk of 32 values: the 8 values `I .. I + 8` (a literal: the decoding of the weights is
+// then a sequence of constant shifts) of the chunk that a lane takes. `x` points at the chunk of the first activation
+// row (the rows are `K` values apart, the rows beyond `M` repeat the last one) and `norm_w` at the chunk of the norm
+// weight (read with the norm). The squares of the activations (with the norm) go into `sq`, their sums (times the norm
+// weight) into `sumx` and their products with the 8 values of each of the `RW` rows of the weights (`wq`: BITS words
+// of each) into `part` (`[MT][RW]`, row by row).
+template <int I, int MT, int R>
+METAL_FUNC void few_step(
+    const device T* x,
+    const device T* norm_w,
+    int K,
+    int M,
+    const thread uint* wq,
+    thread float* sq,
+    thread float* sumx,
+    thread float* part) {
+  constexpr int RW = 2 * R;
+  const bool gated = fuse_act == 1;
+  vec<T, 8> nw;
+  if (fuse_norm) {
+    nw = *(const device vec<T, 8>*)(norm_w + I);
+  }
+  float xv[MT][8];
+AFFINE_UNROLL
+  for (int m = 0; m < MT; m++) {
+    const vec<T, 8> t = *(const device vec<T, 8>*)(x + (size_t)min(m, M - 1) * K + I);
+AFFINE_UNROLL
+    for (int j = 0; j < 8; j++) {
+      float v = float(t[j]);
+      if (fuse_norm) {
+        sq[m] = fma(v, v, sq[m]);
+        v *= float(nw[j]);
+      }
+      xv[m][j] = v;
+      sumx[m] += v;
+    }
+  }
+AFFINE_UNROLL
+  for (int rr = 0; rr < RW; rr++) {
+    if (rr < R || gated) {
+      float q[8];
+      chunk_values8(wq + rr * BITS, I, q);
+AFFINE_UNROLL
+      for (int j = 0; j < 8; j++) {
+AFFINE_UNROLL
+        for (int m = 0; m < MT; m++) {
+          part[m * RW + rr] = fma(q[j], xv[m][j], part[m * RW + rr]);
+        }
+      }
+    }
+  }
+}
+
 // y[m, c] for `MT` activation rows (`M <= MT` of them are used) and the output columns `c` of a
 // quantized matrix `W[N, K]`, with the work of `AffineFusion` around the product (the function constants
 // `fuse_norm`, `fuse_act`, `fuse_bias`, `fuse_res`, see `affine_qmv_mma`).
@@ -1667,6 +1722,19 @@ AFFINE_UNROLL
 // Everything is accumulated in float: the norm is not applied to the activations, the sum of their squares is
 // accumulated on the way next to the products with `x * norm_weight` and the sum of every output is scaled by
 // `rsqrt(sum / K + eps)` at the end, so that no rounded intermediate depends on the size of the activations.
+//
+// The four steps of a chunk (`few_step`, 8 values each) are unrolled for one row of activations without the gated
+// activation, the matrix-vector product of a decode step, whose time is the latency of its loads. With the gated
+// activation (two rows of the weights for every column of the result) the loop over the steps stays a loop of two
+// passes of two steps, and with two or more rows a loop of four passes of one step. The reason is Metal's shader
+// validation layer (`MTL_SHADER_VALIDATION=1`): it runs an instrumented build of the kernel, and its build of the
+// unrolled body gave wrong values from run to run for those products (zeros, or numbers like 6e-42 with the bits of
+// an address, in 8 percent of the products of 2 and 3 rows, 21 percent of `f32` with 3 rows, and in one of four
+// products of `f32` with 3 bits, a norm and the gated activation; none in 5400 products of one row without it). The
+// shorter bodies gave none in 7776 products of one row and 1296 of two and three rows, 6 to 8 runs of each. They are
+// faster for the gated activation (6144 x 1024, 4 bits: 9.2 microseconds against 10.6) and slower for two rows
+// (1024 x 2048: 5.6 against 4.5). The README ("The few-vector kernel under the validation layers") has the evidence,
+// and `few_kernels_give_the_same_bits_run_after_run` is the test.
 // grid = (ceil(N_OUT / (R * NSG)), 1, 1), threadgroup = (32 * NSG, 1, 1).
 template <int MT, int R, int NSG>
 [[kernel]] void affine_qmv_few(
@@ -1742,40 +1810,41 @@ AFFINE_UNROLL
         part[m][rr] = 0;
       }
     }
-AFFINE_UNROLL
-    for (int i = 0; i < 32; i += 8) {
-      vec<T, 8> nw;
-      if (fuse_norm) {
-        nw = *(const device vec<T, 8>*)(norm_w + c * 32 + i);
-      }
-      float xv[MT][8];
-AFFINE_UNROLL
-      for (int m = 0; m < MT; m++) {
-        const vec<T, 8> t =
-            *(const device vec<T, 8>*)(x + (size_t)min(m, M - 1) * K + c * 32 + i);
-AFFINE_UNROLL
-        for (int j = 0; j < 8; j++) {
-          float v = float(t[j]);
-          if (fuse_norm) {
-            sq[m] = fma(v, v, sq[m]);
-            v *= float(nw[j]);
-          }
-          xv[m][j] = v;
-          sumx[m] += v;
+    const device T* xc = x + c * 32;
+    // (the norm weight is only named where the function constant has it; without the norm `few_step` never reads it)
+    const device T* nwc = xc;
+    if (fuse_norm) {
+      nwc = norm_w + c * 32;
+    }
+    if (MT == 1 && !gated) {
+      few_step<0, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+      few_step<8, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+      few_step<16, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+      few_step<24, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+    } else if (MT == 1) {
+      // (the gated activation) two passes of two steps
+AFFINE_NO_UNROLL
+      for (int pass = 0; pass < 2; pass++) {
+        if (pass == 0) {
+          few_step<0, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+          few_step<8, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+        } else {
+          few_step<16, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+          few_step<24, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
         }
       }
-AFFINE_UNROLL
-      for (int rr = 0; rr < RW; rr++) {
-        if (rr < R || gated) {
-          float q[8];
-          chunk_values8(wq[rr], i, q);
-AFFINE_UNROLL
-          for (int j = 0; j < 8; j++) {
-AFFINE_UNROLL
-            for (int m = 0; m < MT; m++) {
-              part[m][rr] = fma(q[j], xv[m][j], part[m][rr]);
-            }
-          }
+    } else {
+      // (two rows or more) four passes of one step
+AFFINE_NO_UNROLL
+      for (int step = 0; step < 4; step++) {
+        if (step == 0) {
+          few_step<0, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+        } else if (step == 1) {
+          few_step<8, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+        } else if (step == 2) {
+          few_step<16, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
+        } else {
+          few_step<24, MT, R>(xc, nwc, K, M, &wq[0][0], sq, sumx, &part[0][0]);
         }
       }
     }
