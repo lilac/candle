@@ -4529,3 +4529,144 @@ fn precompiled_ragged_attention_kernels_give_bit_identical_results() {
         });
     }
 }
+
+/// What `argmax_row` returns for one row: the lowest index of the largest value, NaN is never the largest
+/// and a row without a value above -inf gives 0.
+fn argmax_row_reference(row: &[f32]) -> u32 {
+    let mut best = f32::NEG_INFINITY;
+    let mut index = 0;
+    for (i, &v) in row.iter().enumerate() {
+        if v > best {
+            best = v;
+            index = i as u32;
+        }
+    }
+    index
+}
+
+/// Runs `argmax_row` on `rows` rows of `n` values of `dtype` that start `skip` elements into their buffer.
+fn run_argmax_row(dtype: DType, values: &[f32], rows: usize, n: usize, skip: usize) -> Vec<u32> {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let mut padded = vec![0f32; skip];
+    padded.extend_from_slice(values);
+    assert_eq!(values.len(), rows * n);
+    let input = match dtype {
+        DType::F16 => new_buffer(
+            &device,
+            &padded.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>(),
+        ),
+        DType::BF16 => new_buffer(
+            &device,
+            &padded
+                .iter()
+                .map(|&v| bf16::from_f32(v))
+                .collect::<Vec<_>>(),
+        ),
+        _ => new_buffer(&device, &padded),
+    };
+    // 0xFF bytes everywhere: a row that is not written shows.
+    let output = new_buffer(&device, &vec![u32::MAX; rows]);
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_argmax_row(
+            &device,
+            &encoder,
+            &kernels,
+            dtype,
+            rows,
+            n,
+            BufferOffset {
+                buffer: &input,
+                offset_in_bytes: skip * dtype.size_in_bytes(),
+            },
+            &output,
+        )
+        .unwrap();
+    }
+    commands.wait_until_completed().unwrap();
+    read_to_vec(&output, rows)
+}
+
+#[test]
+fn argmax_row_matches_the_reference() {
+    let mut rng = rng();
+    for dtype in [DType::F16, DType::BF16, DType::F32] {
+        // Values that are exact in every dtype (small integers over 8), so that ties are real ties.
+        let round = |v: f32| match dtype {
+            DType::F16 => f16::from_f32(v).to_f32(),
+            DType::BF16 => bf16::from_f32(v).to_f32(),
+            _ => v,
+        };
+        for (rows, n) in [
+            (1usize, 1usize),
+            (1, 2),
+            (1, 3),
+            (1, 31),
+            (1, 32),
+            (1, 33),
+            (3, 100),
+            (2, 1025),
+            (1, 4097),
+            (1, 51648),
+            (1, 51651),
+            (2, 151936),
+        ] {
+            for skip in [0usize, 1, 2, 4] {
+                for pattern in 0..6 {
+                    let mut values: Vec<f32> = (0..rows * n)
+                        .map(|_| round((rng.random_range(0..64) as f32 - 32.0) / 8.0))
+                        .collect();
+                    match pattern {
+                        // all equal: the first one
+                        1 => values.iter_mut().for_each(|v| *v = 0.5),
+                        // one maximum at the end of every row, and a smaller one before it
+                        2 => {
+                            for r in 0..rows {
+                                values[r * n + n - 1] = 100.0;
+                                values[r * n + n / 2] = 99.0;
+                            }
+                        }
+                        // the maximum twice: the first one wins, wherever the threads that see them are
+                        3 => {
+                            for r in 0..rows {
+                                values[r * n + n / 3] = 100.0;
+                                values[r * n + n - 1] = 100.0;
+                            }
+                        }
+                        // NaNs and -inf: never the largest
+                        4 => {
+                            for (i, v) in values.iter_mut().enumerate() {
+                                match i % 7 {
+                                    0 => *v = f32::NAN,
+                                    3 => *v = f32::NEG_INFINITY,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        // rows without anything above -inf
+                        5 => {
+                            for (i, v) in values.iter_mut().enumerate() {
+                                *v = if i % 3 == 0 {
+                                    f32::NAN
+                                } else {
+                                    f32::NEG_INFINITY
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                    let got = run_argmax_row(dtype, &values, rows, n, skip);
+                    for r in 0..rows {
+                        let want = argmax_row_reference(&values[r * n..(r + 1) * n]);
+                        assert_eq!(
+                            got[r], want,
+                            "{dtype:?} rows={rows} n={n} skip={skip} pattern={pattern} row {r}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -499,3 +499,68 @@ pub fn call_rope_rows(
     encoder.dispatch_thread_groups(thread_group_count, thread_group_size);
     Ok(())
 }
+
+/// The index of the largest value of every row of a matrix of `rows` rows of `n` values (`argmax_row_*`, see
+/// `reduce.metal`): `dtype` is `"f32"`, `"f16"` or `"bf16"`; the lowest index wins ties and NaN is never the largest
+/// (a row without a value above -inf gives 0). One dispatch of one threadgroup per row, nothing is allocated. The
+/// indices are `u32` values in `output` (`rows` of them); `input` must be contiguous.
+///
+/// This is the argmax of a sampling step: the result stays on the device, where the embedding lookup of the next
+/// step reads it, and may be written to host-visible memory, which the host reads without a copy once the work
+/// has completed (see [`Commands::flush_async`](crate::metal::Commands::flush_async)).
+#[allow(clippy::too_many_arguments)]
+pub fn call_argmax_row(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: crate::DType,
+    rows: usize,
+    n: usize,
+    input: BufferOffset,
+    output: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let name = match dtype {
+        crate::DType::F32 => "argmax_row_f32",
+        crate::DType::F16 => "argmax_row_f16",
+        crate::DType::BF16 => "argmax_row_bf16",
+        other => {
+            return Err(MetalKernelError::InvalidInput(format!(
+                "argmax_row: unsupported dtype {other:?} (f32, f16 or bf16)"
+            )))
+        }
+    };
+    if rows == 0 || n == 0 || rows > u32::MAX as usize || n > u32::MAX as usize / 2 {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "argmax_row: {rows} rows of {n} values is not a valid size"
+        )));
+    }
+    let pipeline =
+        kernels.load_pipeline_with_defines_ref(device, Source::Reduce, None, name, None)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(encoder, "{name} rows={rows} n={n}");
+    // Wide loads (4 values) need every row to start at a multiple of 8 bytes.
+    let wide = u32::from(
+        (n * dtype.size_in_bytes()).is_multiple_of(8) && input.offset_in_bytes.is_multiple_of(8),
+    );
+    set_params!(encoder, (&input, Output::new(output), n as u32, wide));
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: rows,
+            height: 1,
+            depth: 1,
+        },
+        MTLSize {
+            // A thread takes 4 values of a row at a time: no more threads than there are quads, and
+            // whole simdgroups.
+            width: n
+                .div_ceil(4)
+                .next_multiple_of(32)
+                .clamp(32, 1024.min(pipeline.max_total_threads_per_threadgroup())),
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
