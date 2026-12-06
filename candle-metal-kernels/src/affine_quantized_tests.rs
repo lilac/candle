@@ -1690,6 +1690,105 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
     );
 }
 
+/// The row numbers of the embedding lookup and of the product with selected rows are read by their kernels, and the
+/// rows and the result are written: the row numbers of a decode step are the argmax of the step before, which
+/// writes them on the same encoder (the gather is the first dispatch of the next step), so a binding that the
+/// encoder is not told about is a race that no result shows unless the timing is unlucky (the chains of
+/// candle-nn catch it by timing only). Checks the roles of the buffers of both kernels directly.
+#[test]
+fn the_gather_and_the_rows_product_tell_the_encoder_about_their_buffers() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0x6A7);
+    for (bits, group_size, dtype) in [
+        (4usize, 64usize, DType::F16),
+        (8, 64, DType::F16),
+        (3, 32, DType::F32),
+        (6, 64, DType::BF16),
+    ] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        let (n, k, m) = (96usize, 256usize, 2usize);
+        let q = HostQ::random(&mut rng, spec, n, k);
+        let (w, s, b) = q.buffers(&device);
+        let ids = new_buffer(&device, &[3u32, 17, 95, 0]);
+        let gathered = zero_buffer(&device, 4 * k * dtype_size(dtype));
+        let mut untracked = Vec::new();
+        run(&device, |encoder| {
+            let raw: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+            raw.state.borrow_mut().clear_seen();
+            let result = call_affine_gather_dequantize(
+                &device,
+                encoder,
+                &kernels,
+                spec,
+                (n, k),
+                4,
+                bo(&w),
+                bo(&s),
+                bo(&b),
+                bo(&ids),
+                bo(&gathered),
+            );
+            untracked = untracked_buffers(
+                raw,
+                &[
+                    ("weights", &w, Use::Read),
+                    ("scales", &s, Use::Read),
+                    ("biases", &b, Use::Read),
+                    ("row numbers", &ids, Use::Read),
+                    ("rows", &gathered, Use::Write),
+                ],
+            );
+            result
+        });
+        assert!(
+            untracked.is_empty(),
+            "gather {bits} bits g{group_size} {dtype:?}: {untracked:?} bound without telling the encoder, or told in the wrong role"
+        );
+        let x = from_f64(dtype, &device, &vec![0.5; m * k]);
+        let product = zero_buffer(&device, m * 4 * dtype_size(dtype));
+        let mut untracked = Vec::new();
+        run(&device, |encoder| {
+            let raw: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+            raw.state.borrow_mut().clear_seen();
+            let result = call_affine_matmul_t_rows(
+                &device,
+                encoder,
+                &kernels,
+                spec,
+                (m, 4, k),
+                n,
+                bo(&x),
+                (bo(&w), bo(&s), bo(&b)),
+                bo(&ids),
+                bo(&product),
+                None,
+            );
+            untracked = untracked_buffers(
+                raw,
+                &[
+                    ("activations", &x, Use::Read),
+                    ("weights", &w, Use::Read),
+                    ("scales", &s, Use::Read),
+                    ("biases", &b, Use::Read),
+                    ("row numbers", &ids, Use::Read),
+                    ("result", &product, Use::Write),
+                ],
+            );
+            result
+        });
+        assert!(
+            untracked.is_empty(),
+            "rows product {bits} bits g{group_size} {dtype:?}: {untracked:?} bound without telling the encoder, or told in the wrong role"
+        );
+    }
+}
+
 /// Metal's validation layers together (`MTL_SHADER_VALIDATION=1` doubles the static threadgroup memory that a
 /// pipeline reports, `MTL_DEBUG_LAYER=1` ends the process above 32 KB: neither does it alone) end the process for
 /// a kernel that has more than 16 KB of it, so the validation of a product that uses such a kernel is impossible. The matrix-vector kernels of the simdgroup matrices (`affine_qmv_mma_*`,
