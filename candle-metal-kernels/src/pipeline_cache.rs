@@ -1708,6 +1708,10 @@ mod tests {
     #[test]
     fn a_write_that_fails_inside_metal_loses_nothing() {
         skip_under_validation!();
+        // (the failure is made by a read-only directory, which does not stop a process that may write anywhere)
+        if !a_read_only_directory_stops_writes() {
+            return;
+        }
         let dir = TempDir::new("fails-in-metal");
         let device = device();
         let (first, second) = two_batches();
@@ -1746,6 +1750,7 @@ mod tests {
     #[test]
     fn a_write_that_cannot_replace_the_file_loses_nothing() {
         skip_under_validation!();
+        // (no permission is involved: a directory with something in it cannot be replaced by a file, whoever asks)
         let dir = TempDir::new("cannot-replace");
         let device = device();
         let (first, second) = two_batches();
