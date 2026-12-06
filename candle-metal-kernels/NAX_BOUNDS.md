@@ -159,9 +159,18 @@ multiplies. And only the grids that were tried: up to 49152 columns and 1500 row
 * The kernels that do not use the accelerators (`affine_qmv_mma_*`, the code of MLX's `qmv_mma`) fail under the layer in the
   same way: "Invalid threadgroup store" at offsets such as 4294964244 and 24215556 in `affine_qmv_mma_wk8_tm5/tm6`
   (17.9 and 21.5 KB of threadgroup memory, doubled by the layer past the 32 KB that a threadgroup may have), and
-  "Invalid device load" at `program_source:0:0`; of 580 products, 13 give different results from run to run with
-  the default checks (28 reports) and 8 with `RESOURCE_USAGE=0` (7 reports), the plain product of 48 rows among them
-  (`layer_child_without_the_accelerators`; a review of the matrix kernels found the same for the fused norm with `f32`).
+  "Invalid device load" at `program_source:0:0`; of 580 products, 13 to 20 give different results from run to run with
+  the default checks (four measurements: 13 with 28 reports, 15, 17, 20) and 8 to 20 with `RESOURCE_USAGE=0`, the
+  plain product of 48 rows among them (`layer_child_without_the_accelerators`; a review of the matrix kernels found
+  the same for the fused norm with `f32`). Those two kernels have 9.0 and 10.8 KB (10.1 and 12.1 KB with a norm) since
+  the sums of squares of the norm got an array of their own, which a kernel without the norm does not carry (it was
+  in the array of the partial results of every kernel); that ends the abort of `MTL_DEBUG_LAYER=1` (which counts the
+  memory twice and ends the process above 32 KB) and not the instability: the same scan finds 18 (default checks)
+  and 19 (`RESOURCE_USAGE=0`) of 580 unstable products, 20 and 20 before the change in the same session. The 96 plain
+  products of `f16` with up to 48 rows alone are stable under `MTL_SHADER_VALIDATION=1` (10 runs: none, 15 of 960
+  before the change, none of 960 on the base `df6b4f4d`) and, with `MTL_DEBUG_LAYER=1` as well, 3 per run are not (6
+  runs: 18 products, all 3 bit with group 32 and 33 or 40 rows; none on the base): the kernel of the base is stable
+  in these runs and the one that does the fused work is not, whatever its size; the cause is not established.
 * MLX 0.32.5's own neural-accelerator kernels (`affine_qmv_nax` with 4 to 16 rows and N up to 32768, `qmm_t_nax`, 99
   shapes, 3, 4, 6 and 8 bits, up to 1500 rows) are not reported and are stable under the layer: 10 runs of
   `mx.quantized_matmul` per shape, equal bits, no "Invalid" line, with `mlx==0.32.5` (whose NAX kernels the M5 uses

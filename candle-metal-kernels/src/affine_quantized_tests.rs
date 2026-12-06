@@ -1604,18 +1604,7 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
                     let n_out = fusion.out_columns(n);
                     let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
                     let mut plans: Vec<Option<Plan>> = Vec::new();
-                    // (Metal's debug layer counts the static threadgroup memory twice and aborts the process on the
-                    // kernels with more than 16 KB of it, `affine_qmv_mma_wk8_tm5` and `tm6` that the host chooses
-                    // for 33 to 48 rows: they are left out under it, as are the forced ones above 32 rows)
-                    let aborted_by_the_layer = crate::utils::get_env_bool("MTL_DEBUG_LAYER", false)
-                        && {
-                            let name =
-                                affine_fused_matmul_kernel_name(&device, spec, (m, n, k), &fusion);
-                            name.ends_with("_tm5") || name.ends_with("_tm6")
-                        };
-                    if affine_fused_matmul_supported(&device, spec, (m, n, k), &fusion)
-                        && !aborted_by_the_layer
-                    {
+                    if affine_fused_matmul_supported(&device, spec, (m, n, k), &fusion) {
                         plans.push(None);
                     }
                     if m <= if gated { 24 } else { 32 } {
@@ -1670,6 +1659,84 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
     );
     eprintln!(
         "[affine fused buffers] {products} products, the kernels the host chose: {kernel_names:?}"
+    );
+}
+
+/// Metal's debug layer (`MTL_DEBUG_LAYER=1`) counts the static threadgroup memory of a kernel twice and
+/// ends the process for one that has more than 16 KB of it, so the validation of a product that uses
+/// such a kernel is impossible. The matrix-vector kernels of the simdgroup matrices (`affine_qmv_mma_*`,
+/// the ones that every GPU runs) have to stay under that, however they are specialized: the arrays for
+/// the sums of squares of the fused RMS norm were once as large as the partial results of every kernel
+/// (a kernel that does not even have the norm), which made `tm5` and `tm6` 17.9 and 21.5 KB where
+/// they were 9.0 and 10.8 KB. The sizes are what the pipelines report (`staticThreadgroupMemoryLength`).
+#[test]
+fn the_matrix_vector_kernels_of_the_simdgroup_matrices_stay_under_16_kb_of_threadgroup_memory() {
+    use objc2_metal::MTLComputePipelineState as _;
+    // (Under the validation layers the pipelines report the memory that the layers count, which is twice the kernel's: the
+    // bound is then what the debug layer ends the process above.)
+    let layers = ["MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION"]
+        .iter()
+        .any(|name| crate::utils::get_env_bool(name, false));
+    let limit: usize = if layers { 32 * 1024 } else { 16 * 1024 };
+    let device = device();
+    let kernels = Kernels::new();
+    let mut table = Vec::new();
+    for defines in [
+        "#define AFFINE_BITS 4\n#define AFFINE_GROUP 64\n#define AFFINE_T half\n#define AFFINE_S half\n",
+        "#define AFFINE_BITS 3\n#define AFFINE_GROUP 32\n#define AFFINE_T float\n#define AFFINE_S float\n",
+    ] {
+        let library = kernels
+            .load_library_with_defines(&device, Source::AffineQuantized, Some(defines))
+            .unwrap();
+        let mut names: Vec<String> = library
+            .function_names()
+            .into_iter()
+            .filter(|name| name.starts_with("affine_qmv_mma_"))
+            .collect();
+        names.sort();
+        // wk8 with 1 to 6 tiles of vectors, wk16 with one, the 16 column kernels with 1 to 3
+        assert!(names.len() >= 10, "{names:?}");
+        for name in &names {
+            let mut sizes = Vec::new();
+            // (use_rows, norm, act, bias, residual): nothing, the norm, the gated activation with the norm and
+            // a residual, the other activations with a bias, everything
+            for (label, (rows, norm, act, bias, residual)) in [
+                ("plain", (false, false, 0u16, false, false)),
+                ("norm", (false, true, 0, false, false)),
+                ("gated", (false, true, 1, false, true)),
+                ("gelu", (false, false, 2, true, false)),
+                ("everything", (true, true, 3, true, true)),
+            ] {
+                let constants = ConstantValues::new(vec![
+                    (0, crate::Value::Bool(rows)),
+                    (1, crate::Value::Bool(norm)),
+                    (2, crate::Value::U16(act)),
+                    (3, crate::Value::Bool(bias)),
+                    (4, crate::Value::Bool(residual)),
+                ]);
+                let pipeline = kernels
+                    .load_pipeline_with_defines(
+                        &device,
+                        Source::AffineQuantized,
+                        Some(defines),
+                        name.clone(),
+                        Some(constants),
+                    )
+                    .unwrap_or_else(|e| panic!("{name} {label}: {e}"));
+                let bytes = pipeline.as_ref().staticThreadgroupMemoryLength();
+                assert!(
+                    bytes <= limit,
+                    "{name} {label} has {bytes} bytes of static threadgroup memory: Metal's debug layer \
+                     counts it twice and ends the process above 32 KB (the limit here is {limit}, layers: {layers})"
+                );
+                sizes.push(format!("{label} {bytes}"));
+            }
+            table.push(format!("{name}: {}", sizes.join(", ")));
+        }
+    }
+    eprintln!(
+        "[affine qmv_mma threadgroup memory] limit {limit} B\n{}",
+        table.join("\n")
     );
 }
 

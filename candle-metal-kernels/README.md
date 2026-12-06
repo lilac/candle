@@ -345,17 +345,23 @@ What the layer does:
   the 10 tests, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_POISON=nan`: 15 to 17 pass, 3 to 5 fail in
   two measurements) the test of programs made of nothing but dense products and attention failed with "two
   serialized runs differ" (a program of four dense products, whose only matrix kernel is `gemm_nax`; run alone, with
-  and without the layer, it passed 40 of 40 times, like every program of the chains with the accelerators off). The kernels of every
-  GPU that use more than 16 KB of threadgroup memory (`affine_qmv_mma_wk8_tm5` / `tm6`, which have no accelerators
-  in them) are misreported the same way (29 reports and 17 of 580 products that differed with the default checks), so
-  the layer is not a trustworthy arbiter for them either; MLX's own accelerator kernels (99 shapes) were not
-  affected;
+  and without the layer, it passed 40 of 40 times, like every program of the chains with the accelerators off). The simdgroup-matrix
+  kernels of every GPU (`affine_qmv_mma_*`, which have no accelerators in them) are misreported the same way: a scan
+  of 580 plain and fused products with the accelerators off (8 runs each, `layer_child_without_the_accelerators`)
+  finds 13 to 20 of them whose results differ from run to run with the default checks (four measurements, mostly with
+  33 to 48 rows, and `f32` with a norm), 18 and 19 after the arrays of their threadgroup memory were made smaller (see
+  the end of this section): the size is not the whole cause. The plain products alone (96 of them, `f16`, up to 48
+  rows) are stable under `MTL_SHADER_VALIDATION=1` after that change (10 runs: none; 15 of 960 before it, none on the
+  base), but not with `MTL_DEBUG_LAYER=1` on top (6 runs: 18 unstable products, all 3 bit with 33 or 40 rows; none on
+  the base), so the layer is not a trustworthy arbiter for them either; MLX's own accelerator kernels (99 shapes) were
+  not affected;
 * it does not happen without the layer (48000 dispatches of 120 products, and every other test, and 27324 products
   with a check at every access), nor with `MTL_DEBUG_LAYER=1` alone; with the accelerators switched off
   (`CANDLE_METAL_DISABLE_NAX=1`) the same 120 products (three scans, 30 runs each, with
   `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0`, the setting with the highest rate) were stable and reported nothing, and
-  so were the random dependency chains (47 of 50 seeds in each of four settings, the 3 others abort on the debug
-  layer's own limit of threadgroup memory), apart from the large-threadgroup-memory kernels named above;
+  so were the random dependency chains (50 of 50 seeds in each of four settings; 47 of 50 before the arrays of the
+  threadgroup memory were made smaller, the 3 others aborted on the debug layer's own limit of it), apart from the
+  simdgroup-matrix kernels named above;
   the kernels as their author delivered them, before any merge, do the same;
 * how often depends on the layer's own checks, the number of threadgroups and the timing: 7 of 120 products
   differed with the default checks and 67 with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` in 8 scans of 30 runs each (3
@@ -381,6 +387,14 @@ are run under them do), and do not take a run of the accelerator kernels under `
 for or against them. The ignored test `nax_vector_kernel_under_shader_validation` shows the layer's behaviour and prints
 how many of 20 runs of one product differ from the first (`MTL_SHADER_VALIDATION=1
 MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 cargo test --lib -- --ignored --nocapture
-nax_vector_kernel_under_shader_validation`; without the layer none does). (`MTL_DEBUG_LAYER=1` also aborts on the kernels
-with more than 16 KB of static threadgroup memory, because it counts it twice: `affine_qmv_mma_wk8_tm5`, `tm6` and the
-f32 tile kernel of the accelerators; an artifact of the tool.)
+nax_vector_kernel_under_shader_validation`; without the layer none does). (`MTL_DEBUG_LAYER=1` also aborts on the
+kernels with more than 16 KB of static threadgroup memory, because it counts it twice (`failed assertion: total used
+threadgroupMemoryLength(35840) must be <= 32768`); of the affine kernels, that is today the f32 tile kernel of the
+accelerators (17,408 B, which the layer counts as 34,816) only. The simdgroup-matrix kernels
+`affine_qmv_mma_wk8_tm5` and `tm6` were over it (17.9 and 21.5 KB) once the sums of squares of the fused RMS norm were
+kept in the array of the partial results of every kernel, the plain ones too. They have an array of their own now that
+only the kernels with a norm carry: a specialization without the norm does not have it (the plain `tm6` has the 10.8 KB
+that it had before the norm was fused, the one with a norm 12.1 KB, and the lanes that hold the same sums hand over one
+value instead of eight), and
+`the_matrix_vector_kernels_of_the_simdgroup_matrices_stay_under_16_kb_of_threadgroup_memory` keeps every one of them
+under 16 KB, as the pipelines report their `staticThreadgroupMemoryLength`.)
