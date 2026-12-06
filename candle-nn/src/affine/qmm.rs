@@ -390,11 +390,57 @@ const WIDE_RANGES_PER_THREAD: usize = 8;
 /// multiply-accumulate (43 against 25 to 30 GMAC/s on one core).
 const FAST16_FACTOR: f64 = 0.6;
 
+/// What a [`plan`] depends on besides the product: the thread counts of the two pools and the size
+/// from which a product goes wide. The plan of the process takes them from [`Pools::current`]; the
+/// tests give the pools of other machines.
+#[derive(Clone, Copy)]
+pub(crate) struct Pools<'a> {
+    /// Threads of the barrier pool, the calling thread included.
+    pub pool: usize,
+    /// Threads of the rayon pool a wide product would run on (see [`wide_threads`]). Asked for
+    /// only when a product is big enough to go there: reading the size of the global pool of
+    /// rayon starts it.
+    pub wide: &'a dyn Fn() -> usize,
+    /// Time of a product for one core, in nanoseconds, from which it goes wide.
+    pub wide_ns: f64,
+}
+
+impl Pools<'static> {
+    /// The pools of this process.
+    pub(crate) fn current() -> Self {
+        Self {
+            pool: threads(),
+            wide: &wide_threads,
+            wide_ns: wide_ns(),
+        }
+    }
+}
+
 /// The plan for a product of `r` columns by `m` rows with `k` inputs of `bits` bits (`fast16`: on
 /// the half precision kernel): every thread of the pool must get at least [`MIN_THREAD_NS`] of
 /// work, and a product of [`WIDE_NS`] goes to rayon if that has more threads than the pool.
+///
+/// The time of a product is the larger of its arithmetic and of the time to read its weights
+/// (0.1 ns per byte), so a product of one row can be wide: the head of a language model (`n` in
+/// the tens of thousands, 4 to 8 bits) reads 50 to 150 MB, which is 5 to 15 ms for one core. On an
+/// Apple M5 Max (6 + 12 cores) the one-row heads of the rewrite model (151936 x 2048, 4 bits), of
+/// the 1.7B voice model (51648 x 2048, 6 bits) and of the 0.6B one (51648 x 1024, 8 bits) are wide
+/// (126 of 126 calls of a rewrite run), the projections of the layers of a one-row step (up to
+/// 12288 x 2048 with 4 bits, 1.3 ms) stay on the barrier pool.
 pub(crate) fn plan(r: usize, m: usize, k: usize, bits: usize, fast16: bool) -> Plan {
-    let t = threads();
+    plan_in(Pools::current(), r, m, k, bits, fast16)
+}
+
+/// [`plan`] for the given pools.
+pub(crate) fn plan_in(
+    pools: Pools,
+    r: usize,
+    m: usize,
+    k: usize,
+    bits: usize,
+    fast16: bool,
+) -> Plan {
+    let t = pools.pool;
     let macs = (r * m * k) as f64;
     let bytes = (r * k * bits / 8) as f64;
     let one_thread_ns = (macs * NS_PER_MAC).max(bytes * NS_PER_BYTE);
@@ -404,8 +450,8 @@ pub(crate) fn plan(r: usize, m: usize, k: usize, bits: usize, fast16: bool) -> P
     } else {
         one_thread_ns
     };
-    if real_ns >= wide_ns() && one_thread_ns >= MIN_THREAD_NS * t as f64 {
-        let w = wide_threads();
+    if real_ns >= pools.wide_ns && one_thread_ns >= MIN_THREAD_NS * t as f64 {
+        let w = (pools.wide)();
         if w > t {
             return Plan::Wide(r.div_ceil(w * WIDE_RANGES_PER_THREAD).clamp(4, 256).min(r));
         }
@@ -700,30 +746,163 @@ mod tests {
     }
 
     /// Products too small for the pool run inline, products of milliseconds go to rayon when it
-    /// has more threads than the pool, and the ones in between to the pool.
+    /// has more threads than the pool, and the ones in between to the pool: for pools of 1 to
+    /// 512 threads, on any machine (the thread counts are given; the plan is not a function of
+    /// the machine that runs the test).
     #[test]
     fn the_plan_follows_the_size_of_the_product() {
-        assert_eq!(plan(1, 1, 64, 4, false), Plan::Inline);
-        assert_eq!(plan(0, 1, 64, 4, false), Plan::Inline);
+        // The time for one core is the time to read the weights here (0.1 ns per byte against
+        // 0.04 ns per multiply-accumulate): a one-row product of 1024 inputs of 4 bits.
+        const PER_COLUMN_NS: f64 = 1024.0 / 2.0 * NS_PER_BYTE;
+        let columns = |ns: f64| (ns / PER_COLUMN_NS).ceil() as usize;
+        let rank = |p: Plan| match p {
+            Plan::Inline => 0,
+            Plan::Pool => 1,
+            Plan::Wide(_) => 2,
+        };
+        for pool in [1usize, 2, 6, 7, 24, 40, 48, 52, 53, 64, 128, 512] {
+            for extra in [0usize, 12] {
+                let wide = move || pool + extra;
+                let pools = Pools {
+                    pool,
+                    wide: &wide,
+                    wide_ns: WIDE_NS,
+                };
+                let plan_of = |ns: f64| plan_in(pools, columns(ns), 1, 1024, 4, false);
+                let what = format!("pool of {pool}, rayon pool of {}", pool + extra);
+                assert_eq!(plan_in(pools, 0, 1, 64, 4, false), Plan::Inline, "{what}");
+                assert_eq!(plan_in(pools, 1, 1, 64, 4, false), Plan::Inline, "{what}");
+                // the least work that every thread of the pool must get, and the one from which a
+                // product goes to rayon (when that has more threads)
+                let (floor, limit) = (MIN_THREAD_NS * pool as f64, WIDE_NS);
+                // the plan only grows with the product, from 1 us to 1 s of one core
+                let (mut last, mut ns) = (0, 1e3);
+                while ns < 1e9 {
+                    let p = plan_of(ns);
+                    assert!(
+                        rank(p) >= last,
+                        "{what}: {p:?} at {ns} ns after rank {last}"
+                    );
+                    last = rank(p);
+                    ns *= 1.07;
+                }
+                for (ns, want_pool) in [(0.95 * floor, false), (1.05 * floor, true)] {
+                    if ns >= limit {
+                        continue; // (for pools so big that the floor is above the limit)
+                    }
+                    let p = plan_of(ns);
+                    let ok = if want_pool && pool > 1 {
+                        p == Plan::Pool
+                    } else {
+                        p == Plan::Inline
+                    };
+                    assert!(ok, "{what}: {p:?} at {ns} ns");
+                }
+                // from the limit on, the plan is wide if rayon has more threads, and never before
+                let start = limit.max(floor);
+                let (below, above) = (plan_of(0.95 * start), plan_of(1.05 * start));
+                assert!(
+                    !matches!(below, Plan::Wide(_)),
+                    "{what}: {below:?} below the limit"
+                );
+                if extra > 0 {
+                    let r = columns(1.05 * start);
+                    let Plan::Wide(chunk) = above else {
+                        panic!("{what}: {above:?} above the limit");
+                    };
+                    assert!(
+                        (1..=256usize.min(r)).contains(&chunk),
+                        "{what}: chunk {chunk} of {r} columns"
+                    );
+                } else {
+                    let pooled = if pool > 1 { Plan::Pool } else { Plan::Inline };
+                    assert_eq!(above, pooled, "{what}: above the limit");
+                }
+            }
+        }
+    }
+
+    /// The products of the engines at the pools of an Apple M5 Max (6 + 12 cores: a barrier pool
+    /// of 6 threads, 18 threads of rayon): the heads of the language models are wide even for one
+    /// row (they read 50 to 150 MB), the projections of the layers of a one-row step are not, and
+    /// the half precision kernel, which takes 0.6 times as long per multiply-accumulate, keeps
+    /// the products of 12 rows on the pool that the f32 kernel sends to rayon.
+    #[test]
+    fn the_plan_of_the_products_of_the_engines() {
+        let wide = || 18;
+        let m5 = Pools {
+            pool: 6,
+            wide: &wide,
+            wide_ns: WIDE_NS,
+        };
+        // rewrite (151936 x 2048, 4 bits), voice 1.7B (51648 x 2048, 6 bits), voice 0.6B (51648 x 1024, 8 bits)
+        for (n, k, bits) in [
+            (151_936usize, 2048usize, 4usize),
+            (51_648, 2048, 6),
+            (51_648, 1024, 8),
+        ] {
+            let p = plan_in(m5, n, 1, k, bits, false);
+            assert!(
+                matches!(p, Plan::Wide(_)),
+                "head {n} x {k}, {bits} bits: {p:?}"
+            );
+        }
+        // gate + up of the rewrite model, its o_proj, its down projection, the Pinyin model's gate + up
+        for (n, k) in [
+            (12_288usize, 2048usize),
+            (2048, 2048),
+            (2048, 6144),
+            (6144, 1024),
+        ] {
+            assert_eq!(
+                plan_in(m5, n, 1, k, 4, false),
+                Plan::Pool,
+                "layer {n} x {k}"
+            );
+        }
+        // 12 rows of the fused gate + up projection of a layer of 1024 inputs: 3 ms for the f32
+        // kernel, 1.8 ms for the half precision one
+        assert_eq!(plan_in(m5, 6144, 12, 1024, 4, true), Plan::Pool);
+        assert!(matches!(
+            plan_in(m5, 6144, 12, 1024, 4, false),
+            Plan::Wide(_)
+        ));
+        assert!(matches!(
+            plan_in(m5, 6144, 24, 1024, 4, true),
+            Plan::Wide(_)
+        ));
+        // a prefill
+        assert!(matches!(
+            plan_in(m5, 6144, 128, 2048, 4, false),
+            Plan::Wide(_)
+        ));
+    }
+
+    /// The plan of this process is the plan of its pools.
+    #[test]
+    fn the_plan_of_this_process_uses_its_own_pools() {
+        for (r, m, k, bits, fast16) in [
+            (0usize, 1usize, 64usize, 4usize, false),
+            (1, 1, 64, 4, false),
+            (6144, 1, 1024, 4, false),
+            (4096, 256, 1024, 4, false),
+            (6144, 12, 1024, 4, true),
+            (151_936, 1, 2048, 4, false),
+        ] {
+            assert_eq!(
+                plan(r, m, k, bits, fast16),
+                plan_in(Pools::current(), r, m, k, bits, fast16),
+                "{r} x {m} x {k}, {bits} bits"
+            );
+        }
+        // 43 ms for one core
         let big = plan(4096, 256, 1024, 4, false);
-        if wide_threads() > threads() && wide_ns() <= 1e9 {
+        if wide_threads() > threads() && wide_ns() <= 4e7 {
             assert!(matches!(big, Plan::Wide(chunk) if (1..=4096).contains(&chunk)));
         } else if threads() > 1 {
             assert_eq!(big, Plan::Pool);
-        }
-        // the work of a product of one row of a layer of a model step stays on the pool
-        if threads() > 1 && wide_ns() >= WIDE_NS {
-            assert_eq!(plan(6144, 1, 1024, 4, false), Plan::Pool);
-        }
-        // the same product takes 0.6 times as long on the half precision kernel: 12 rows of the
-        // fused gate and up projection of a layer of 1024 inputs are about 3 ms for the f32 kernel
-        // and 1.8 ms for the half precision one
-        if threads() > 1 && wide_ns() == WIDE_NS {
-            assert_eq!(plan(6144, 12, 1024, 4, true), Plan::Pool);
-            if wide_threads() > threads() {
-                assert!(matches!(plan(6144, 12, 1024, 4, false), Plan::Wide(_)));
-                assert!(matches!(plan(6144, 24, 1024, 4, true), Plan::Wide(_)));
-            }
+        } else {
+            assert_eq!(big, Plan::Inline);
         }
     }
 
