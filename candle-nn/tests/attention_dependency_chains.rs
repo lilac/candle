@@ -69,13 +69,33 @@
 //! does not track (or an output bound as an input) is a race here as well. The programs of this
 //! kind (`Program::products`) mostly run in `f16` (`f32` and `bf16` do not reach the accelerators)
 //! with the shapes and numbers of rows of the attention programs.
+//!
+//! # Decode loops
+//!
+//! The programs of the last family (`DecodeProgram`) are whole greedy decode loops of a small decoder, the
+//! step of the voice models with every kernel that a step runs in one program: the embedding of the token that
+//! the step before left on the device (`gather_dequantize_unchecked`, no host read), per layer the input norm
+//! and the QKV projection in one dispatch (the few-vector kernel at one row, one packed result row `[q|k|v]`
+//! that the attention reads as three strided views), the fused attention with the cache write (one threadgroup
+//! per query head for a few rows), the output projection with the residual, the feed-forward block (the gate and
+//! up projections with the norm and the gated activation, the down projection with the residual), the final norm,
+//! the tied head and `argmax_last_dim`, whose index is the input of the next step. Some of the weights are read
+//! from the host straight into their device buffers (`HostTensor`), the norm weights are produced right before
+//! the products that read them, and the dropped intermediate results are recycled by the allocator like in a
+//! real loop. The loop runs three ways whose tokens, final state and caches must be the same bits: with a
+//! synchronization after every operation (what the program means), as fast as the encoder submits, and the
+//! way the voice decoder runs (`to_vec1_async` after every step, the host learns the token one step late).
+//! In the serialized run the host also reads the logits of every step and checks the index that the kernel
+//! chose. A program in `f32` is compared with the CPU, which follows the tokens of the GPU (a near tie may
+//! be decided differently by the two) and must give the same logits, state and caches within the tolerance of
+//! the other programs.
 
-use candle::{DType, Device, Result, Tensor};
+use candle::{DType, Device, HostTensor, Result, Tensor};
 use candle_nn::affine::{Activation, AffineQTensor, Fusion};
 use candle_nn::attention::{
     qk_norm_rope_kv_append, qk_norm_rope_sdpa_ragged, sdpa_ragged, RaggedKeys,
 };
-use candle_nn::ops::rms_norm;
+use candle_nn::ops::{argmax_last_dim, rms_norm};
 use std::ops::Range;
 
 /// A deterministic generator (xorshift64*).
@@ -908,4 +928,629 @@ fn chains_against_the_cpu(make: fn(u64) -> Program, seed_stride: u64) -> Result<
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Decode loops (see the module documentation)
+// ---------------------------------------------------------------------------------------------------------
+
+/// A greedy decode loop of a small decoder on random weights.
+#[derive(Clone, Debug)]
+struct DecodeProgram {
+    dtype: DType,
+    /// Sequences decoded together: one is the voice decoder, two and three take the other kernels of the
+    /// fused products (the few-vector kernel only without a norm and a gated activation).
+    rows: usize,
+    n_q: usize,
+    n_kv: usize,
+    d: usize,
+    hid: usize,
+    ff: usize,
+    layers: usize,
+    vocab: usize,
+    /// Bits per weight of the layers and of the tied embedding / head.
+    bits: usize,
+    head_bits: usize,
+    steps: usize,
+    /// Slots `0..old` of every cache hold data of earlier sequences.
+    old: usize,
+    cap: usize,
+    max_pos: usize,
+    norms: bool,
+    /// The weights that are read from the host into their device buffers (`HostTensor`): bit 0 the QKV
+    /// projections, bit 1 the output projections, bit 2 the feed-forward blocks, bit 3 the embedding.
+    host_weights: u8,
+    seed: u64,
+}
+
+impl DecodeProgram {
+    fn random(seed: u64) -> Self {
+        let mut rng = Rng::new(seed ^ 0xDEC0_DE57_0001);
+        let (n_q, n_kv, d) = [
+            (8, 2, 64),
+            (4, 1, 64),
+            (8, 4, 64),
+            (16, 8, 128),
+            (4, 4, 128),
+            (8, 8, 64),
+        ][rng.below(6)];
+        let rows = 1 + rng.below(3);
+        let dtype = match rng.below(10) {
+            0..=4 => DType::F16,
+            5..=6 => DType::BF16,
+            _ => DType::F32,
+        };
+        let steps = 4 + rng.below(6);
+        let old = 4 + rng.below(12);
+        DecodeProgram {
+            dtype,
+            rows,
+            n_q,
+            n_kv,
+            d,
+            hid: [128, 192, 256, 384, 512][rng.below(5)],
+            ff: [64, 128, 192, 256][rng.below(4)],
+            layers: 1 + rng.below(3),
+            vocab: [96, 200, 512, 1000][rng.below(4)],
+            bits: [4, 4, 4, 8, 3, 6, 2, 5][rng.below(8)],
+            head_bits: [8, 4, 8, 6][rng.below(4)],
+            steps,
+            old,
+            cap: old + steps * rows + 4,
+            max_pos: 64,
+            norms: rng.chance(75),
+            host_weights: rng.below(16) as u8,
+            seed,
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "seed {} decode {:?} rows {} heads {}/{} d {} hid {} ff {} layers {} vocab {} bits {}/{} steps {} old {} \
+             norms {} host weights {:#06b}",
+            self.seed,
+            self.dtype,
+            self.rows,
+            self.n_q,
+            self.n_kv,
+            self.d,
+            self.hid,
+            self.ff,
+            self.layers,
+            self.vocab,
+            self.bits,
+            self.head_bits,
+            self.steps,
+            self.old,
+            self.norms,
+            self.host_weights
+        )
+    }
+}
+
+struct LayerWeights {
+    qkv: AffineQTensor,
+    wo: AffineQTensor,
+    gate_up: AffineQTensor,
+    down: AffineQTensor,
+    in_norm: Tensor,
+    post_norm: Tensor,
+    q_norm: Option<Tensor>,
+    k_norm: Option<Tensor>,
+}
+
+struct DecodeWeights {
+    embed: AffineQTensor,
+    final_norm: Tensor,
+    layers: Vec<LayerWeights>,
+}
+
+/// The bytes of `values` (`N` bytes each) written to the start of `bytes`.
+fn fill_bytes<const N: usize, T: Copy>(bytes: &mut [u8], values: &[T], to_bytes: fn(T) -> [u8; N]) {
+    for (i, &v) in values.iter().enumerate() {
+        bytes[i * N..(i + 1) * N].copy_from_slice(&to_bytes(v));
+    }
+}
+
+/// `t` on `device`, read from a CPU tensor straight into the buffer that becomes its storage (what a loader
+/// that reads a model file does).
+fn through_host(t: &Tensor, device: &Device) -> Result<Tensor> {
+    let mut host = HostTensor::new(device, t.dtype(), t.shape().clone())?;
+    let flat = t.flatten_all()?;
+    let bytes = host.bytes_mut();
+    match t.dtype() {
+        DType::U32 => fill_bytes(bytes, &flat.to_vec1::<u32>()?, u32::to_ne_bytes),
+        DType::F32 => fill_bytes(bytes, &flat.to_vec1::<f32>()?, f32::to_ne_bytes),
+        DType::F16 => fill_bytes(bytes, &flat.to_vec1::<half::f16>()?, half::f16::to_ne_bytes),
+        DType::BF16 => fill_bytes(
+            bytes,
+            &flat.to_vec1::<half::bf16>()?,
+            half::bf16::to_ne_bytes,
+        ),
+        other => candle::bail!("through_host: {other:?}"),
+    }
+    host.into_tensor()
+}
+
+impl DecodeProgram {
+    /// The weights of the program on the CPU.
+    fn weights(&self) -> Result<DecodeWeights> {
+        let cpu = Device::Cpu;
+        let mut rng = Rng::new(self.seed ^ 0xDEC0_DE57_0002);
+        let total = self.n_q + 2 * self.n_kv;
+        let quantized =
+            |rng: &mut Rng, n: usize, k: usize, bits: usize, gain: f32| -> Result<AffineQTensor> {
+                let scale = gain / (k as f32).sqrt();
+                let w: Vec<f32> = (0..n * k).map(|_| rng.noise(scale)).collect();
+                AffineQTensor::quantize(
+                    &Tensor::from_vec(w, (n, k), &cpu)?.to_dtype(self.dtype)?,
+                    bits,
+                    64,
+                )
+            };
+        let norm = |rng: &mut Rng, n: usize| -> Result<Tensor> {
+            let v: Vec<f32> = (0..n).map(|_| 1.0 + rng.noise(0.5)).collect();
+            Tensor::from_vec(v, n, &cpu)?.to_dtype(self.dtype)
+        };
+        let embed = quantized(&mut rng, self.vocab, self.hid, self.head_bits, 1.5)?;
+        let final_norm = norm(&mut rng, self.hid)?;
+        let mut layers = Vec::new();
+        for _ in 0..self.layers {
+            layers.push(LayerWeights {
+                qkv: quantized(&mut rng, total * self.d, self.hid, self.bits, 0.6)?,
+                wo: quantized(&mut rng, self.hid, self.n_q * self.d, self.bits, 0.6)?,
+                gate_up: quantized(&mut rng, 2 * self.ff, self.hid, self.bits, 0.6)?,
+                down: quantized(&mut rng, self.hid, self.ff, self.bits, 0.6)?,
+                in_norm: norm(&mut rng, self.hid)?,
+                post_norm: norm(&mut rng, self.hid)?,
+                q_norm: self.norms.then(|| norm(&mut rng, self.d)).transpose()?,
+                k_norm: self.norms.then(|| norm(&mut rng, self.d)).transpose()?,
+            });
+        }
+        Ok(DecodeWeights {
+            embed,
+            final_norm,
+            layers,
+        })
+    }
+}
+
+impl DecodeWeights {
+    /// The weights on `device`; the ones that `host_weights` names are made from the CPU values through
+    /// `HostTensor`.
+    fn on(&self, device: &Device, host_weights: u8) -> Result<DecodeWeights> {
+        let quantized = |w: &AffineQTensor, via_host: bool| -> Result<AffineQTensor> {
+            if via_host && device.is_metal() {
+                AffineQTensor::new(
+                    through_host(w.weight(), device)?,
+                    through_host(w.scales(), device)?,
+                    through_host(w.biases(), device)?,
+                    w.bits(),
+                    w.group_size(),
+                )
+            } else {
+                w.to_device(device)
+            }
+        };
+        let tensor = |t: &Tensor| t.to_device(device);
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| {
+                Ok(LayerWeights {
+                    qkv: quantized(&l.qkv, host_weights & 1 != 0)?,
+                    wo: quantized(&l.wo, host_weights & 2 != 0)?,
+                    gate_up: quantized(&l.gate_up, host_weights & 4 != 0)?,
+                    down: quantized(&l.down, host_weights & 4 != 0)?,
+                    in_norm: tensor(&l.in_norm)?,
+                    post_norm: tensor(&l.post_norm)?,
+                    q_norm: l.q_norm.as_ref().map(tensor).transpose()?,
+                    k_norm: l.k_norm.as_ref().map(tensor).transpose()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(DecodeWeights {
+            embed: quantized(&self.embed, host_weights & 8 != 0)?,
+            final_norm: tensor(&self.final_norm)?,
+            layers,
+        })
+    }
+}
+
+/// How a decode loop runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// A synchronization after every operation, the logits of every step read back and the index that the
+    /// kernel chose checked: nothing can overlap, which is what the program means.
+    Serialized,
+    /// As fast as the encoder submits; the host reads the tokens at the end.
+    Free,
+    /// The way the voice decoder runs: `to_vec1_async` after every step, the token of a step is learned after
+    /// the next step was encoded and committed.
+    Async,
+}
+
+#[derive(Debug)]
+struct DecodeOutcome {
+    /// The ids that the steps embedded (the first is the host's) and the tokens that they chose.
+    inputs: Vec<u32>,
+    tokens: Vec<u32>,
+    /// The state after the last step and the caches of every layer.
+    x: Vec<f32>,
+    cache: Vec<f32>,
+    /// The logits of every step (`rows * vocab` values), when they were asked for.
+    logits: Vec<Vec<f32>>,
+}
+
+/// The index of the largest value, the lowest among equals; NaN is never the largest and a row without a value
+/// above -inf gives 0 (what `argmax_row` does).
+fn argmax_of(row: &[f32]) -> u32 {
+    let mut best = f32::NEG_INFINITY;
+    let mut index = 0;
+    for (i, &v) in row.iter().enumerate() {
+        if v > best {
+            best = v;
+            index = i as u32;
+        }
+    }
+    index
+}
+
+/// Runs `p` on `device`. `forced` gives the ids that the steps embed (a teacher forced run: the argmax of a
+/// step is computed and recorded, but not fed to the next).
+fn run_decode(
+    p: &DecodeProgram,
+    weights: &DecodeWeights,
+    device: &Device,
+    way: Way,
+    forced: Option<&[u32]>,
+    keep_logits: bool,
+) -> Result<DecodeOutcome> {
+    let w = weights.on(device, p.host_weights)?;
+    let serialize = way == Way::Serialized;
+    let sync = || -> Result<()> {
+        if serialize {
+            device.synchronize()?;
+        }
+        Ok(())
+    };
+    let (rows, n_q, n_kv, d, dtype) = (p.rows, p.n_q, p.n_kv, p.d, p.dtype);
+    let total = n_q + 2 * n_kv;
+    let mut rng = Rng::new(p.seed ^ 0xDEC0_DE57_0003);
+    let half = d / 2;
+    let (mut cos, mut sin) = (Vec::new(), Vec::new());
+    for pos in 0..p.max_pos {
+        for i in 0..half {
+            let angle = pos as f64 * THETA.powf(-2.0 * i as f64 / d as f64);
+            cos.push(angle.cos() as f32);
+            sin.push(angle.sin() as f32);
+        }
+    }
+    let cos = Tensor::from_vec(cos, (p.max_pos, half), device)?;
+    let sin = Tensor::from_vec(sin, (p.max_pos, half), device)?;
+    // The caches: data of earlier sequences in the old slots, NaN beyond (whatever reads a slot that no step
+    // has written yet gives NaNs).
+    let mut arenas = Vec::new();
+    for _ in 0..p.layers {
+        let mut data: Vec<f32> = (0..2 * n_kv * p.cap * d).map(|_| rng.noise(2.0)).collect();
+        for t in 0..2 * n_kv {
+            data[(t * p.cap + p.old) * d..(t + 1) * p.cap * d].fill(f32::NAN);
+        }
+        arenas.push(Tensor::from_vec(data, (2, n_kv, p.cap, d), device)?.to_dtype(dtype)?);
+    }
+    let attn_scale = (d as f32).sqrt().recip();
+    let first: Vec<u32> = (0..rows).map(|_| rng.below(p.vocab) as u32).collect();
+    let mut ids = Tensor::from_vec(first.clone(), rows, device)?;
+    let mut inputs = first;
+    let mut kept: Vec<Tensor> = Vec::new();
+    let mut tokens: Vec<u32> = Vec::new();
+    let mut logits_out: Vec<Vec<f32>> = Vec::new();
+    let mut pending: Option<candle::PendingVec<u32>> = None;
+    let mut x_last: Option<Tensor> = None;
+    for t in 0..p.steps {
+        let first_slot = p.old + t * rows;
+        let starts: Vec<u32> = (0..rows)
+            .map(|r| ((t * 5 + r * 3) % (p.max_pos - 1)) as u32)
+            .collect();
+        let pos = Tensor::from_vec(starts, rows, device)?;
+        let offset = Tensor::from_vec(vec![first_slot as u32], 1, device)?;
+        // Every row attends to the old run, to the slots that its own earlier steps wrote and to its own
+        // new slot (no plan lists the slot of another row of the dispatch).
+        let plan: Vec<(Range<usize>, Vec<u32>)> = (0..rows)
+            .map(|r| {
+                let mut extra: Vec<u32> = (0..t).map(|s| (p.old + s * rows + r) as u32).collect();
+                extra.push((first_slot + r) as u32);
+                rng.shuffle(&mut extra);
+                (0..p.old, extra)
+            })
+            .collect();
+        let keys = RaggedKeys::new(&plan, device)?;
+        // The embedding of the tokens that the step before left on the device: no host read.
+        let step_ids = match forced {
+            Some(f) => {
+                inputs = f[..(t + 1) * rows].to_vec();
+                Tensor::from_vec(f[t * rows..(t + 1) * rows].to_vec(), rows, device)?
+            }
+            None => ids.clone(),
+        };
+        let mut x = w.embed.gather_dequantize_unchecked(&step_ids)?;
+        drop(step_ids);
+        sync()?;
+        for (l, layer) in w.layers.iter().enumerate() {
+            // The weights of the norms are produced right before the products that read them: a binding
+            // that the encoder is not told about would go unseen with weights that were written long before.
+            let in_norm = (&layer.in_norm * 1.0f64)?;
+            let qkv = layer
+                .qkv
+                .matmul_t_fused(&x, &Fusion::new().rms_norm(&in_norm, EPS))?;
+            sync()?;
+            // one packed row [q | k | v] that the attention reads as three strided views
+            let fused = qkv.reshape((rows, 1, total, d))?;
+            let q = fused.narrow(2, 0, n_q)?;
+            let k = fused.narrow(2, n_q, n_kv)?;
+            let v = fused.narrow(2, n_q + n_kv, n_kv)?;
+            let k_cache = arenas[l].narrow(0, 0, 1)?;
+            let v_cache = arenas[l].narrow(0, 1, 1)?;
+            let out = qk_norm_rope_sdpa_ragged(
+                &q,
+                &k,
+                &v,
+                layer.q_norm.as_ref(),
+                layer.k_norm.as_ref(),
+                EPS,
+                (&cos, &sin, &pos),
+                (&k_cache, &v_cache, &offset),
+                first_slot,
+                &keys,
+                attn_scale,
+            )?;
+            drop((q, k, v, fused, qkv));
+            sync()?;
+            let flat = out.reshape((rows, n_q * d))?;
+            let y = layer
+                .wo
+                .matmul_t_fused(&flat, &Fusion::new().residual(&x))?;
+            drop((flat, out, x));
+            sync()?;
+            let post_norm = (&layer.post_norm * 1.0f64)?;
+            let h = layer.gate_up.matmul_t_fused(
+                &y,
+                &Fusion::new()
+                    .rms_norm(&post_norm, EPS)
+                    .activation(Activation::GatedSilu),
+            )?;
+            sync()?;
+            x = layer.down.matmul_t_fused(&h, &Fusion::new().residual(&y))?;
+            drop((h, y));
+            sync()?;
+        }
+        let hn = rms_norm(&x, &w.final_norm, EPS)?;
+        sync()?;
+        let logits = w.embed.matmul_t(&hn)?;
+        sync()?;
+        let next = argmax_last_dim(&logits)?;
+        sync()?;
+        if serialize || keep_logits {
+            let values = host(&logits)?;
+            let chosen = next.to_vec1::<u32>()?;
+            for r in 0..rows {
+                let row = &values[r * p.vocab..(r + 1) * p.vocab];
+                // On the CPU the argmax is `Tensor::argmax`: only the GPU's choice is the kernel's.
+                if device.is_metal() {
+                    assert_eq!(
+                        chosen[r],
+                        argmax_of(row),
+                        "{}: step {t} row {r}: the index that argmax_last_dim chose is not the argmax of the \
+                         logits that the host read",
+                        p.describe()
+                    );
+                }
+            }
+            logits_out.push(values);
+        }
+        drop((logits, hn));
+        match way {
+            Way::Serialized => tokens.extend(next.to_vec1::<u32>()?),
+            Way::Free => kept.push(next.clone()),
+            Way::Async => {
+                let read = next.to_vec1_async::<u32>()?;
+                // The host learns the token of the step before while the device runs this one.
+                if let Some(previous) = pending.replace(read) {
+                    tokens.extend(previous.wait()?);
+                }
+            }
+        }
+        if forced.is_none() {
+            ids = next;
+        }
+        x_last = Some(x);
+    }
+    if let Some(last) = pending.take() {
+        tokens.extend(last.wait()?);
+    }
+    for ids in &kept {
+        tokens.extend(ids.to_vec1::<u32>()?);
+    }
+    if forced.is_none() {
+        inputs.extend_from_slice(&tokens[..tokens.len() - rows]);
+    }
+    let x = host(&x_last.expect("a step"))?;
+    sync()?;
+    let mut cache = Vec::new();
+    for a in &arenas {
+        cache.extend(host(a)?);
+    }
+    Ok(DecodeOutcome {
+        inputs,
+        tokens,
+        x,
+        cache,
+        logits: logits_out,
+    })
+}
+
+/// First difference between two runs of the same program on the GPU, bitwise.
+fn first_decode_difference(a: &DecodeOutcome, b: &DecodeOutcome) -> Option<String> {
+    if a.tokens != b.tokens {
+        let i = (0..a.tokens.len().min(b.tokens.len()))
+            .find(|&i| a.tokens[i] != b.tokens[i])
+            .unwrap_or(0);
+        return Some(format!(
+            "tokens differ from index {i}: {:?} against {:?}",
+            &a.tokens[i..a.tokens.len().min(i + 4)],
+            &b.tokens[i..b.tokens.len().min(i + 4)]
+        ));
+    }
+    let strip = |o: &DecodeOutcome| Outcome {
+        x: o.x.clone(),
+        cache: o.cache.clone(),
+    };
+    first_difference(&strip(a), &strip(b))
+}
+
+/// The GPU run against the CPU, which was made to embed the ids that the GPU chose: the same logits, state and
+/// caches within the tolerance of the other programs, and the same tokens wherever the CPU's best logit is not a
+/// near tie.
+fn against_the_cpu(
+    p: &DecodeProgram,
+    gpu: &DecodeOutcome,
+    cpu: &DecodeOutcome,
+) -> std::result::Result<(), String> {
+    let near = |a: f32, b: f32| (a - b).abs() <= 2e-3 * (1.0 + b.abs());
+    for (step, (g, c)) in gpu.logits.iter().zip(&cpu.logits).enumerate() {
+        for r in 0..p.rows {
+            let (g, c) = (
+                &g[r * p.vocab..(r + 1) * p.vocab],
+                &c[r * p.vocab..(r + 1) * p.vocab],
+            );
+            for (i, (a, b)) in g.iter().zip(c).enumerate() {
+                if !near(*a, *b) {
+                    return Err(format!(
+                        "step {step} row {r}: logit {i}: gpu {a} against cpu {b}"
+                    ));
+                }
+            }
+            let token = gpu.tokens[step * p.rows + r];
+            let cpu_token = cpu.tokens[step * p.rows + r];
+            if token != cpu_token {
+                let mut sorted = c.to_vec();
+                sorted.sort_by(|a, b| b.total_cmp(a));
+                if !near(sorted[0], sorted[1]) {
+                    return Err(format!(
+                        "step {step} row {r}: the gpu chose {token}, the cpu {cpu_token} (the best logits are {} \
+                         and {}: not a near tie)",
+                        sorted[0], sorted[1]
+                    ));
+                }
+            }
+        }
+    }
+    for (name, g, c) in [("x", &gpu.x, &cpu.x), ("cache", &gpu.cache, &cpu.cache)] {
+        for (i, (a, b)) in g.iter().zip(c).enumerate() {
+            if a.is_nan() && b.is_nan() {
+                continue;
+            }
+            if !near(*a, *b) {
+                return Err(format!("{name}[{i}]: gpu {a} against cpu {b}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The decode programs that `select` accepts, as many as `CANDLE_CHAINS` says, from the seeds that the
+/// environment says (like `chains_of`).
+fn decode_chains(label: &str, select: impl Fn(&DecodeProgram) -> bool) -> Result<()> {
+    let gpu = Device::new_metal(0)?;
+    let count = env_usize("CANDLE_CHAINS", 6);
+    let first = env_usize("CANDLE_CHAINS_SEED", 1) as u64;
+    let only = env_usize("CANDLE_CHAINS_ONLY", 0) as u64;
+    let tf32 = std::env::var("CANDLE_METAL_ALLOW_TF32")
+        .is_ok_and(|v| matches!(v.as_str(), "true" | "t" | "yes" | "y" | "1"));
+    let mut failures = Vec::new();
+    let mut tried = 0;
+    let mut seed = first * 1_000_033;
+    while tried < count {
+        seed += 1;
+        let p = DecodeProgram::random(if only != 0 { only } else { seed });
+        if only == 0 && !select(&p) {
+            continue;
+        }
+        tried += 1;
+        let weights = p.weights()?;
+        let serial = run_decode(&p, &weights, &gpu, Way::Serialized, None, true)?;
+        let again = run_decode(&p, &weights, &gpu, Way::Serialized, None, true)?;
+        if let Some(diff) = first_decode_difference(&serial, &again) {
+            failures.push(format!(
+                "{}: two serialized runs differ: {diff}",
+                p.describe()
+            ));
+            continue;
+        }
+        if serial.x.iter().any(|v| !v.is_finite()) {
+            failures.push(format!(
+                "{}: the serialized run is not finite",
+                p.describe()
+            ));
+            continue;
+        }
+        'ways: for way in [Way::Free, Way::Async] {
+            for attempt in 0..2 {
+                let run = run_decode(&p, &weights, &gpu, way, None, false)?;
+                if let Some(diff) = first_decode_difference(&serial, &run) {
+                    failures.push(format!(
+                        "{}: {way:?} run {attempt} differs from the serialized one: {diff}",
+                        p.describe()
+                    ));
+                    break 'ways;
+                }
+            }
+        }
+        if p.dtype == DType::F32 && !tf32 {
+            let cpu = run_decode(
+                &p,
+                &weights,
+                &Device::Cpu,
+                Way::Serialized,
+                Some(&serial.inputs),
+                true,
+            )?;
+            if let Err(diff) = against_the_cpu(&p, &serial, &cpu) {
+                failures.push(format!("{}: against the CPU: {diff}", p.describe()));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{label}: {} of {tried} decode loops have a dependency that nothing orders:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    Ok(())
+}
+
+/// Decode loops of every shape: the embedding of the device's own token, the packed QKV row of the one-row
+/// product, the fused attention (a threadgroup per query head), the products with their residuals, the head and
+/// the argmax, in every dtype and bit width, with some weights read from the host.
+#[test]
+fn decode_loops_see_the_writes_of_the_dispatches_before_them() -> Result<()> {
+    decode_chains("decode loops", |_| true)
+}
+
+/// The step of the voice decoder: one row.
+#[test]
+fn decode_loops_of_one_row_are_ordered() -> Result<()> {
+    decode_chains("decode loops, one row", |p| p.rows == 1)
+}
+
+/// Two and three rows (the products with a norm or a gated activation take the other kernels there).
+#[test]
+fn decode_loops_of_several_rows_are_ordered() -> Result<()> {
+    decode_chains("decode loops, several rows", |p| p.rows > 1)
+}
+
+/// The loops in `f32` are the loops of the CPU (which follows the tokens of the GPU).
+#[test]
+fn decode_loops_on_the_gpu_are_the_decode_loops_of_the_cpu() -> Result<()> {
+    decode_chains("decode loops, f32", |p| p.dtype == DType::F32)
 }
