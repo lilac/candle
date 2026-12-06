@@ -11,6 +11,11 @@
 //! reports the CPU time of the calling thread instead of the wall time. The `composed` lines are
 //! the generic operations that the fused ones replace (`silu` * `mul`, `matmul` +
 //! `softmax_last_dim` + `matmul` with a dense mask).
+//!
+//! `--tokens 128,256,512` (off by default) also times the attention of a whole sequence of that
+//! many tokens, without a mask and with a causal one, composed and fused: the sizes of a prefill or
+//! of a tagger, where the kernel and the matrix products of the machine cross over (the rows of the
+//! decode steps above are few).
 
 use anyhow::{bail, Result};
 use candle::{DType, Device, Tensor, D};
@@ -32,6 +37,10 @@ struct Args {
     /// CPU time of the calling thread instead of the wall time.
     #[arg(long)]
     cpu_time: bool,
+    /// Sequence lengths for the attention of a whole sequence (`--op sdpa` or `all`); none by
+    /// default.
+    #[arg(long, default_value = "")]
+    tokens: String,
 }
 
 fn thread_cpu_ns() -> u64 {
@@ -187,6 +196,64 @@ fn main() -> Result<()> {
                     })?;
                     report("sdpa, fused", &format!("{rows} rows, {arena} keys"), t);
                 }
+            }
+        }
+    }
+    if want("sdpa") {
+        let scale = 1.0 / (128f64).sqrt();
+        for tokens in args
+            .tokens
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse::<usize>().unwrap())
+        {
+            let q = randn(&[1, 16, tokens, 128])?;
+            let k = randn(&[1, 8, tokens, 128])?;
+            let v = randn(&[1, 8, tokens, 128])?;
+            let mut causal_mask = vec![0f32; tokens * tokens];
+            for i in 0..tokens {
+                causal_mask[i * tokens + i + 1..(i + 1) * tokens].fill(f32::NEG_INFINITY);
+            }
+            let causal_mask = Tensor::from_vec(causal_mask, (1, 1, 1, tokens, tokens), &dev)?;
+            for causal in [false, true] {
+                let kind = if causal { "causal" } else { "no mask" };
+                let t = time(&args, || {
+                    // the heads that share a key/value head are stacked on the query axis
+                    let qf = q.to_dtype(DType::F32)?.reshape((1, 8, 2 * tokens, 128))?;
+                    let kf = k.to_dtype(DType::F32)?;
+                    let vf = v.to_dtype(DType::F32)?;
+                    let mut s = (qf.matmul(&kf.transpose(2, 3)?.contiguous()?)? * scale)?
+                        .reshape((1, 8, 2, tokens, tokens))?;
+                    if causal {
+                        s = s.broadcast_add(&causal_mask)?;
+                    }
+                    let p = candle_nn::ops::softmax_last_dim(&s.contiguous()?)?;
+                    let o = p.reshape((1, 8, 2 * tokens, tokens))?.matmul(&vf)?;
+                    std::hint::black_box(o.reshape((1, 16, tokens, 128))?.to_dtype(dtype)?);
+                    Ok(())
+                })?;
+                report(
+                    "attention of a sequence, composed",
+                    &format!("{tokens} tokens, {kind}"),
+                    t,
+                );
+                let t = time(&args, || {
+                    std::hint::black_box(candle_nn::ops::sdpa(
+                        &q,
+                        &k,
+                        &v,
+                        None,
+                        causal,
+                        scale as f32,
+                        1.0,
+                    )?);
+                    Ok(())
+                })?;
+                report(
+                    "attention of a sequence, sdpa",
+                    &format!("{tokens} tokens, {kind}"),
+                    t,
+                );
             }
         }
     }
