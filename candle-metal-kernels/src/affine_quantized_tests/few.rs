@@ -687,16 +687,17 @@ fn same_bits_run_after_run(
                             &plain
                         };
                         let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
-                        let shared = Kernels::new();
+                        let shared = (!fresh).then(Kernels::new);
                         let mut first: Option<Vec<f64>> = None;
                         products += 1;
                         for run_index in 0..runs {
                             let anew;
-                            let kernels = if fresh {
-                                anew = Kernels::new();
-                                &anew
-                            } else {
-                                &shared
+                            let kernels = match &shared {
+                                Some(shared) => shared,
+                                None => {
+                                    anew = Kernels::new();
+                                    &anew
+                                }
                             };
                             let (got, _) =
                                 run_fused(&device, kernels, q, m, fusion, false, Some(few(m)), &p);

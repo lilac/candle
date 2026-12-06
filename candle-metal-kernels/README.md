@@ -473,15 +473,16 @@ CANDLE_METAL_POISON=nan`, products that differ meaning that two of their runs ha
 | | first version (four steps unrolled) | now |
 |---|---|---|
 | `few_kernels_give_the_same_bits_run_after_run`: 648 products (3 dtypes, 3 to 8 bits, 1 to 3 rows, 9 fusions, 131 and 1536 columns), 20 runs each | 15, 14 and 12 products differ (3 invocations) | none; none in 100 runs of each (64800 runs), none with the libraries compiled ahead of time (12960 runs) |
-| `precompiled_few_kernels_give_bit_identical_products` as it was (bit for bit), repeated | 1 of 40 invocations failed (the reviewer's repro: 1 of 13) | 0 of 40 |
+| `precompiled_few_kernels_give_bit_identical_products` as it was (bit for bit), repeated | 1 of 40 invocations failed (and 1 of 13 in an earlier series) | 0 of 40 |
 | 2 and 3 rows, 6144 columns, K = 1024, every dtype, bit width and fusion (216 products, 6 runs each, a sweep) | 118 product-sweeps of 1512 differ (`f32` 3 rows 23 of 108, `bf16` 11, `f16` 8; `f32` 2 rows 8, `f16` 1, `bf16` 0) | 0 of 1296 |
 | 1 row, 1536 to 24576 columns, K = 896 to 3072, every dtype, bit width and fusion (324 products, 8 runs each, a sweep), without the gated activation | 0 of 5400 | 0 of 5184 |
 | the same with the gated activation | 20 of 2700, all `f32` with 3 bits and the norm (20 of 75 sweeps of that product) | 0 of 6804 |
 
 The wrong values (a few to hundreds of the 4608 of a product, a different set in every run) are zeros, or numbers of
 the size of 1e-41 whose bits (`0x1100`, `0x6100`, `0xC100` in a probe whose result must be 1024, 2048 and 3072) look
-like the low half of an address, or other wrong numbers; for one product of the first version the layer also
-reports an invalid load of 4 bytes at offset 0 (the epsilon of the norm, a constant of 4 bytes that is read there). The
+like the low half of an address, or other wrong numbers; for one product of the first version (`f32`, 4 bits, 3 rows,
+the norm, a bias, SiLU and a residual) the layer also reports, once per run, an invalid load at offset 0 of an
+unnamed buffer of 4 bytes (a scalar argument of the kernel, which reads it there), and none for the kernel as it is. The
 same kernel without the layer is deterministic (64800 runs of the 648 products) and matches the f64 reference
 (`few_kernels_match_the_reference_everywhere`, 27216 products). What the layer's build does is not known beyond this,
 found with those products and with a probe (weights of 1, activations 1, 2 and 3):
@@ -507,9 +508,11 @@ time as in the first version. The cost: the gated activation is faster (6144 x 1
 9.2; 12288 x 2048, 3 bits 27.4 against 25.1), two rows keep a smaller lead over the simdgroup-matrix kernel
 (1024 x 2048 with a residual 5.6 against 6.2 microseconds for it; unrolled it was 4.5) and three rows have none (7.0
 against 6.4), so the host gives three rows to the kernel only where the simdgroup-matrix kernel cannot take the product
-(`FEW_MAX_ROWS`; the instance for three rows stays, and the tests run it by name). The numbers are those of
-`examples/affine_benchmarks.rs --op fused` (GPU time of a dependent product in a chain of 48, best of 3 rounds, under
-`with-bench-lock` at load 159: indicative).
+(`FEW_MAX_ROWS`; the instance for three rows stays, and the tests run it by name). What is not shown: that the
+unrolled kernel of one row cannot give a wrong value under the layer. It did not in 10584 products (5400 + 5184, 6 to
+8 runs of each), which makes its rate lower than 3 in 10000 products with 95 percent confidence, and the test below is
+how to look again. The times are those of `examples/affine_benchmarks.rs --op fused` (GPU time of a dependent
+product in a chain of 48, best of 3 rounds, on a machine at load 159: indicative).
 
 `few_kernels_give_the_same_bits_run_after_run` (and `few_kernels_give_the_same_bits_when_compiled_anew`, ignored: a
 pipeline compiled for every run) is the test for the matrix under the layers: `CANDLE_METAL_TEST_RUNS=100
