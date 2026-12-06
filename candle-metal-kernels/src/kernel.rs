@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -368,6 +368,36 @@ pub struct Kernels {
     pipeline_cache_setup: Mutex<()>,
     /// `CANDLE_METAL_PIPELINE_CACHE` is looked at once, when the first pipeline is created.
     pipeline_cache_env: Once,
+    /// The threads that are enabling the pipeline cache right now, see
+    /// [`Kernels::begin_pipeline_cache_opening`].
+    pipeline_cache_opening: Arc<Opening>,
+}
+
+/// How many threads are enabling the pipeline cache (reading its file takes about 2 ms per MB),
+/// and the signal that one of them is done.
+#[derive(Debug, Default)]
+struct Opening {
+    running: Mutex<usize>,
+    done: Condvar,
+}
+
+/// Held by a thread that enables the pipeline cache while the program goes on with other work
+/// (see [`Kernels::begin_pipeline_cache_opening`]): the pipeline cache counts as being enabled until this
+/// is dropped, and everything that needs it waits.
+#[derive(Debug)]
+#[must_use = "the pipeline cache counts as being opened until this is dropped"]
+pub struct PipelineCacheOpening(Arc<Opening>);
+
+impl Drop for PipelineCacheOpening {
+    fn drop(&mut self) {
+        let mut running = self
+            .0
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *running -= 1;
+        self.0.done.notify_all();
+    }
 }
 
 impl Drop for Kernels {
@@ -413,6 +443,7 @@ impl Kernels {
             pipeline_cache: RwLock::new(None),
             pipeline_cache_setup: Mutex::new(()),
             pipeline_cache_env: Once::new(),
+            pipeline_cache_opening: Arc::default(),
         }
     }
 
@@ -761,8 +792,42 @@ impl Kernels {
         Ok(path)
     }
 
+    /// Says that a thread is about to enable the pipeline cache ([`Kernels::enable_pipeline_cache`])
+    /// while the program goes on: reading the file of the cache costs about 2 ms per MB (40 ms for
+    /// the 23 MB of a program that uses many kernels), which a program that has other work to do
+    /// does not want to wait for. Until the returned value is dropped, which the thread does when
+    /// the cache is enabled (or when it failed to be), a pipeline that is created waits instead of
+    /// being compiled without the cache and left out of the file, and so does what asks for the
+    /// cache's path, its counters or a flush. Call it on the thread that decides, **before**
+    /// anything else can create a pipeline, and move the result to the thread that enables the
+    /// cache (`MetalDevice::enable_pipeline_cache_in_background` of candle-core does this).
+    pub fn begin_pipeline_cache_opening(&self) -> PipelineCacheOpening {
+        let opening = &self.pipeline_cache_opening;
+        *opening
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += 1;
+        PipelineCacheOpening(Arc::clone(opening))
+    }
+
+    /// Waits until no thread is enabling the pipeline cache (immediately, in the usual case).
+    fn wait_for_pipeline_cache_opening(&self) {
+        let opening = &self.pipeline_cache_opening;
+        let mut running = opening
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while *running > 0 {
+            running = opening
+                .done
+                .wait(running)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     /// The cache of the pipelines, if there is one, see [`Kernels::enable_pipeline_cache`].
     fn pipeline_cache(&self, device: &Device) -> Option<PipelineCache> {
+        self.wait_for_pipeline_cache_opening();
         self.pipeline_cache_env.call_once(|| {
             if let Some(directory) = pipeline_cache::directory_from_env() {
                 // (a cache that was chosen explicitly is not replaced by the environment's)
@@ -776,6 +841,7 @@ impl Kernels {
 
     /// The file of the pipeline cache, if it is on.
     pub fn pipeline_cache_path(&self) -> Option<PathBuf> {
+        self.wait_for_pipeline_cache_opening();
         Some(
             self.pipeline_cache
                 .read()
@@ -788,6 +854,7 @@ impl Kernels {
 
     /// What the pipeline cache found and added so far.
     pub fn pipeline_cache_stats(&self) -> Option<PipelineCacheStats> {
+        self.wait_for_pipeline_cache_opening();
         Some(self.pipeline_cache.read().ok()?.as_ref()?.stats())
     }
 
@@ -795,6 +862,7 @@ impl Kernels {
     /// anyway a moment after the last pipeline was added, and when the cache goes away).
     /// Returns whether it wrote.
     pub fn flush_pipeline_cache(&self) -> Result<bool, MetalKernelError> {
+        self.wait_for_pipeline_cache_opening();
         let cache = self.pipeline_cache.read()?.clone();
         cache.map_or(Ok(false), |c| c.flush())
     }

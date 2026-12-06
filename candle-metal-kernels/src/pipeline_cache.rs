@@ -1434,4 +1434,93 @@ mod tests {
         assert!(is_leftover(&format!("{uuid}.metallib")));
         assert!(!is_leftover("pipelines-gpu-os-id.metalar"));
     }
+
+    /// What a thread that enables the cache while the program goes on promises: a pipeline created
+    /// meanwhile waits for it, so it is looked up in the file (and added to it) instead of being
+    /// compiled outside the cache.
+    #[test]
+    fn a_pipeline_waits_for_the_cache_that_another_thread_is_enabling() {
+        skip_under_validation!();
+        let dir = TempDir::new("opening-waits");
+        let device = device();
+        let kernels = Kernels::new();
+        let opening = kernels.begin_pipeline_cache_opening();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| create_pipelines(&kernels, &device));
+            // The library of the first pipeline loads (or compiles: seconds without the kernels
+            // that were compiled ahead of time) while the cache is not there: what waits is the
+            // lookup of the pipeline in the cache.
+            let started = Instant::now();
+            while kernels.stats().source_libraries + kernels.stats().aot_libraries == 0 {
+                assert!(started.elapsed() < Duration::from_secs(120), "no library");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            assert_eq!(
+                kernels.stats().pipelines,
+                0,
+                "a pipeline was created while the cache was being enabled"
+            );
+            assert!(!waiter.is_finished());
+            kernels
+                .enable_pipeline_cache(&device, Some(&dir.0))
+                .unwrap();
+            drop(opening);
+            waiter.join().unwrap();
+        });
+        let stats = kernels.pipeline_cache_stats().unwrap();
+        assert_eq!(
+            (stats.hits, stats.misses, stats.added),
+            (0, 5, 5),
+            "every pipeline went through the cache"
+        );
+    }
+
+    /// Several threads can be enabling a cache: the pipelines wait for the last one, and a thread
+    /// that fails (or never enables anything) releases them as well.
+    #[test]
+    fn the_cache_is_being_enabled_until_every_opening_is_dropped() {
+        let kernels = Kernels::new();
+        let (first, second) = (
+            kernels.begin_pipeline_cache_opening(),
+            kernels.begin_pipeline_cache_opening(),
+        );
+        let released = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                // (the path of the cache waits as the creation of a pipeline does)
+                let none = kernels.pipeline_cache_path();
+                assert!(released.load(Ordering::SeqCst), "returned too early");
+                none
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(first);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!waiter.is_finished(), "one opening is still going on");
+            released.store(true, Ordering::SeqCst);
+            drop(second);
+            assert_eq!(waiter.join().unwrap(), None, "nothing enabled the cache");
+        });
+        // nothing is being enabled any more: nothing waits
+        assert_eq!(kernels.pipeline_cache_path(), None);
+        assert!(kernels.pipeline_cache_stats().is_none());
+    }
+
+    /// An opening that is dropped by a thread that panicked releases the waiters.
+    #[test]
+    fn a_thread_that_panics_while_enabling_the_cache_releases_the_pipelines() {
+        let kernels = Kernels::new();
+        let opening = kernels.begin_pipeline_cache_opening();
+        let outcome = std::thread::spawn(move || {
+            let _opening = opening;
+            panic!("the thread that enables the cache died");
+        })
+        .join();
+        assert!(outcome.is_err());
+        assert_eq!(
+            kernels.pipeline_cache_path(),
+            None,
+            "returns, does not wait"
+        );
+    }
 }
