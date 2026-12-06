@@ -116,7 +116,7 @@ fn pipelined(toy: &Toy, device: &Device, steps: usize, pause: bool) -> Result<Ve
         let read = next.to_vec1_async::<u32>()?;
         // The host learns the token of the step before while the device runs this one.
         if let Some(previous) = previous.take() {
-            if pause && rng.next() % 5 == 0 {
+            if pause && rng.next().is_multiple_of(5) {
                 // The host falls behind: the device runs ahead by several steps.
                 std::thread::sleep(std::time::Duration::from_micros(rng.next() % 3000));
             }
