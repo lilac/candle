@@ -33,6 +33,18 @@
 //!   once for all the vectors, `WK` simdgroups split K, 8 or 16 columns per threadgroup. Ahead of
 //!   the other kernels from 5 rows to about 40 rows (what MLX does with the tile kernel from its
 //!   batch limit on).
+//! * `affine_qmv_few_m*_r*_s*` (`Plan::Few`): the matrix-vector kernel of the decode step of one to three
+//!   rows with the fused work of [`AffineFusion`] (see below for what the host gives it). A simdgroup
+//!   produces `r` consecutive columns of the result for all the rows (with the gated activation the gate
+//!   row and the up row of each), its 32 lanes take consecutive chunks of 32 values of K (K can be any
+//!   multiple of 32 and of the group size), and `nsg` simdgroups make a threadgroup. Nothing is staged in
+//!   threadgroup memory: the sums of the lanes are reduced by `simd_sum`, and the norm is not applied to the
+//!   activations but to the sums at the end (`x * norm_weight` goes into the products in `f32`, the squares
+//!   are accumulated next to them and every sum is scaled by `rsqrt(mean + eps)`). One row: with the norm, a
+//!   gated activation or a residual it takes the time of the plain product and not the separate kernels'
+//!   (qkv with the norm 7.8 microseconds against 10.0 for the norm followed by the product and 13.2 for the
+//!   simdgroup-matrix kernel; gate and up with the norm and the activation 11.7 against 15.1 and 14.4; a
+//!   residual 4.9 against 6.8 and 7.8; 4 bits, M5 Max, 1 to 3 MB of weights).
 //! * `affine_qmm_t_*`: 32 x 32 tile kernel (4 simdgroups, activation tile in the activation dtype,
 //!   dequantized weights as `f32`), split along K with a reduction kernel when the product has too
 //!   few tiles. Within a few percent of MLX's `qmm_t`.
@@ -58,7 +70,9 @@
 //!   3 to 4 times the 32 x 32 tile kernel (which MLX's `qmm_t` equals).
 //!
 //! The kernels that run the fused work around the product (norm, bias, activation, residual, see
-//! [`AffineFusion`]) are the simdgroup-matrix kernel and the NAX ones. The norm of the NAX kernels never
+//! [`AffineFusion`]) are the few-vector kernel (one row with any fusion; two and three rows with a bias, an
+//! activation or a residual, not with a norm or the gated activation, where it is slower than the other
+//! kernels), the simdgroup-matrix kernel and the NAX ones. The norm of the NAX kernels never
 //! rounds `x * norm_weight`, so that its result does not depend on the size of the activations (see
 //! [`AffineFusion`]).
 //!
@@ -130,7 +144,7 @@ use crate::{
     MetalKernelError, Output, Source, Value,
 };
 use objc2_metal::MTLSize;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// The format of a quantized matrix and the data types it is used with.
@@ -360,6 +374,93 @@ pub(crate) enum Plan {
     Nax { wk: usize, bn: usize },
     /// The neural accelerators with `bm` x 64 tiles of the result (`affine_qmm_t_nax_*`), for many rows.
     NaxTile { bm: usize },
+    /// One to four vectors (`mt` of them) with the fused work of a decode step (`affine_qmv_few_*`): a
+    /// simdgroup produces `r` columns of the result, `nsg` simdgroups per threadgroup.
+    Few { mt: usize, r: usize, nsg: usize },
+}
+
+/// Most activation rows of the few-vector kernel (`affine_qmv_few_*`) with a norm or a gated activation: with
+/// more than one row the work of the norm (the squares and the weight, which every simdgroup repeats for its
+/// columns) and the second weight row of a gated product are more than the kernel hides behind the weights, and
+/// the simdgroup-matrix kernels are faster (M5 Max, 3 and 4 bits, matrices of 1 to 12 MB, GPU time of a dependent
+/// product in a chain of 48: a norm with 2 rows 11.0 against 9.9 for the separate norm and 11.5 for the
+/// simdgroup-matrix kernel, with 3 rows 14.9 against 10.5; a gated activation with a norm and 2 rows 24.1
+/// against 17.4 and 16.4, with 3 rows 40.5 against 18.6 and 15.4).
+const FEW_MAX_ROWS_NORM: usize = 1;
+
+/// Most activation rows of the few-vector kernel when it has no norm and no gated activation (a bias, an
+/// activation or a residual): there it reads the weights once for all the rows at the speed of the matrix, 2
+/// rows 4.96 against 6.8 for the simdgroup-matrix kernel and 7.7 for the separate kernels (1024 x 2048, 4
+/// bits), 3 rows 5.6 against 6.4 and 7.9; with 4 rows the accelerators of the M5 are faster (6.1 against 7.2).
+const FEW_MAX_ROWS: usize = 3;
+
+/// What [`set_few_override`] says: 0 follows the planner, 1 switches the few-vector kernels off, else
+/// `(r << 8) | nsg` for every product that runs them.
+static FEW_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+
+/// What [`set_few_override`] can ask for.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FewOverride {
+    /// The planner's choice (the default).
+    Planner,
+    /// No few-vector kernel: the products take the kernels that they took before it existed.
+    Off,
+    /// `r` columns of the result per simdgroup and `nsg` simdgroups per threadgroup for every product that
+    /// runs the few-vector kernel (`r` 1, 2 or 4, `nsg` 1, 2 or 4: an instance must exist for the shape).
+    Shape { r: usize, nsg: usize },
+}
+
+/// Overrides the planner's use of the few-vector kernel (`affine_qmv_few_*`, see `Plan::Few`) for the whole
+/// process from now on. For benchmarks and tests that compare the shapes, and the kernel against the others,
+/// in one process, one product after the other; the products that are being encoded on other threads at the
+/// time may use either.
+#[doc(hidden)]
+pub fn set_few_override(choice: FewOverride) {
+    FEW_OVERRIDE.store(
+        match choice {
+            FewOverride::Planner => 0,
+            FewOverride::Off => 1,
+            FewOverride::Shape { r, nsg } => ((r as u32) << 8) | nsg as u32,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// The shape `(r, nsg)` of the few-vector kernel for a product with `n_out` result columns.
+fn few_config(_spec: AffineQuantSpec, _n_out: usize, _k: usize, _gated: bool) -> (usize, usize) {
+    let forced = FEW_OVERRIDE.load(Ordering::Relaxed);
+    if forced > 1 {
+        return ((forced >> 8) as usize, (forced & 0xff) as usize);
+    }
+    (1, 2)
+}
+
+/// The plan of the few-vector kernel for this product (`None` when it does not run it: more than
+/// [`FEW_MAX_ROWS_NORM`] rows with a norm or a gated activation, more than [`FEW_MAX_ROWS`] rows, a `k` that is
+/// not a multiple of 32, an odd number of rows or a bias with the gated activation).
+fn few_plan(
+    spec: AffineQuantSpec,
+    (m, n, k): (usize, usize, usize),
+    fusion: &AffineFusion,
+) -> Option<Plan> {
+    let gated = fusion.act == AffineAct::GatedSilu;
+    if FEW_OVERRIDE.load(Ordering::Relaxed) == 1 {
+        return None;
+    }
+    let max_rows = if fusion.norm || gated {
+        FEW_MAX_ROWS_NORM
+    } else {
+        FEW_MAX_ROWS
+    };
+    if !(1..=max_rows).contains(&m) || k == 0 || !k.is_multiple_of(32) || n == 0 {
+        return None;
+    }
+    if gated && (!n.is_multiple_of(2) || fusion.bias) {
+        return None;
+    }
+    let (r, nsg) = few_config(spec, fusion.out_columns(n), k, gated);
+    Some(Plan::Few { mt: m, r, nsg })
 }
 
 /// Number of activation rows up to which the simdgroup-matrix vector kernel can beat the tile
@@ -880,11 +981,14 @@ pub struct AffineFusionArgs<'a> {
 }
 
 /// The kernel that runs a product with fused work, `None` if there is none (the caller then
-/// composes the product from the plain kernels and operations of its own). The fused work lives in
-/// the simdgroup-matrix kernel ([`Plan::Mma`], which every GPU generation can run): it needs 2 to 8
-/// bits, `k` a multiple of 128, 1 to 48 activation rows and a number of result columns that is a
-/// multiple of 8 (with the gated activation `n` is a multiple of 16, there are up to 24 rows and no
-/// bias).
+/// composes the product from the plain kernels and operations of its own). The few-vector kernel
+/// (`Plan::Few`, every bit width and GPU generation) takes one row, and two or three without a norm
+/// and without the gated activation, with `k` a multiple of 32 (and of the group size) and any number
+/// of result columns (with the gated activation `n` is even and there is no bias); its limits are
+/// where the other kernels are faster. The rest of the fused work lives in the simdgroup-matrix
+/// kernel (`Plan::Mma`, which every GPU generation can run): it needs 2 to 8 bits, `k` a multiple
+/// of 128, 1 to 48 activation rows and a number of result columns that is a multiple of 8 (with the
+/// gated activation `n` is a multiple of 16, there are up to 24 rows and no bias), and in the NAX kernels.
 fn fused_plan(
     device: &Device,
     spec: AffineQuantSpec,
@@ -911,6 +1015,9 @@ fn fused_plan_with(
 ) -> Option<Plan> {
     let gated = fusion.act == AffineAct::GatedSilu;
     let n_out = fusion.out_columns(n);
+    if let Some(plan) = few_plan(spec, (m, n, k), fusion) {
+        return Some(plan);
+    }
     if nax {
         // The tile kernel does the bias, the activation and the residual of the products that it wins (not the
         // norm and not a gated activation, which have no tile kernel).
@@ -1212,6 +1319,7 @@ fn kernel_name(
             }
         },
         Plan::Mma { wk, bn, tm } => mma_kernel_name(wk, bn, tm)?,
+        Plan::Few { mt, r, nsg } => few_kernel_name(mt, r, nsg)?,
         Plan::Nax { wk, bn } => nax_kernel_name(wk, bn)?,
         Plan::NaxTile { bm: 64 } => "affine_qmm_t_nax_64x64",
         Plan::NaxTile { bm: 32 } => "affine_qmm_t_nax_32x64",
@@ -1256,6 +1364,39 @@ fn nax_kernel_name(wk: usize, bn: usize) -> Result<&'static str, MetalKernelErro
             )))
         }
     })
+}
+
+/// Name of the instantiation of the few-vector kernel for `mt` vectors, `r` columns of the result per
+/// simdgroup and `nsg` simdgroups per threadgroup.
+fn few_kernel_name(mt: usize, r: usize, nsg: usize) -> Result<&'static str, MetalKernelError> {
+    macro_rules! names {
+        ($(($mt:literal, $r:literal, $nsg:literal)),* $(,)?) => {
+            match (mt, r, nsg) {
+                $(($mt, $r, $nsg) => concat!("affine_qmv_few_m", $mt, "_r", $r, "_s", $nsg),)*
+                _ => {
+                    return Err(MetalKernelError::InvalidInput(format!(
+                        "affine matmul: no few-vector kernel for mt={mt}, r={r}, nsg={nsg}"
+                    )))
+                }
+            }
+        };
+    }
+    Ok(names!(
+        (1, 1, 1),
+        (1, 1, 2),
+        (1, 1, 4),
+        (1, 2, 1),
+        (1, 2, 2),
+        (1, 2, 4),
+        (1, 4, 1),
+        (1, 4, 2),
+        (2, 1, 2),
+        (2, 2, 2),
+        (3, 1, 2),
+        (3, 2, 2),
+        (4, 1, 2),
+        (4, 2, 2),
+    ))
 }
 
 /// Name of the instantiation of the simdgroup-matrix kernel with `wk` simdgroups per threadgroup,
@@ -1382,6 +1523,24 @@ fn mma_constants(select: bool, fusion: &AffineFusion) -> &'static ConstantValues
     CONSTANTS[index].get_or_init(|| {
         ConstantValues::new(vec![
             (0, Value::Bool(select)),
+            (1, Value::Bool(fusion.norm)),
+            (2, Value::U16(fusion.act.constant())),
+            (3, Value::Bool(fusion.bias)),
+            (4, Value::Bool(fusion.residual)),
+        ])
+    })
+}
+
+/// The function constants of the few-vector kernel: the fused work (`fuse_norm`, `fuse_act`, `fuse_bias`,
+/// `fuse_res`: 1 to 4), built once per combination.
+fn few_constants(fusion: &AffineFusion) -> &'static ConstantValues {
+    static CONSTANTS: [OnceLock<ConstantValues>; 32] = [const { OnceLock::new() }; 32];
+    let index = fusion.norm as usize
+        | (fusion.act.constant() as usize) << 1
+        | (fusion.bias as usize) << 3
+        | (fusion.residual as usize) << 4;
+    CONSTANTS[index].get_or_init(|| {
+        ConstantValues::new(vec![
             (1, Value::Bool(fusion.norm)),
             (2, Value::U16(fusion.act.constant())),
             (3, Value::Bool(fusion.bias)),
@@ -1529,10 +1688,14 @@ pub(crate) fn dispatch_matmul(
     if (!fusion_kind.is_none()
         && !matches!(
             plan,
-            Plan::Mma { .. } | Plan::Nax { .. } | Plan::NaxTile { .. }
+            Plan::Mma { .. } | Plan::Nax { .. } | Plan::NaxTile { .. } | Plan::Few { .. }
         ))
         || (tile && (fusion_kind.norm || fusion_kind.act == AffineAct::GatedSilu))
-        || (rows.is_some() && matches!(plan, Plan::Nax { .. } | Plan::NaxTile { .. }))
+        || (rows.is_some()
+            && matches!(
+                plan,
+                Plan::Nax { .. } | Plan::NaxTile { .. } | Plan::Few { .. }
+            ))
     {
         return Err(MetalKernelError::InvalidInput(format!(
             "affine matmul: {plan:?} cannot fuse {fusion_kind:?}"
@@ -1693,6 +1856,49 @@ pub(crate) fn dispatch_matmul(
                 MTLSize {
                     width: 32,
                     height: wk,
+                    depth: 1,
+                },
+            );
+        }
+        Plan::Few { r, nsg, .. } => {
+            let name = kernel_name(plan, spec, (n, k), false)?;
+            let pipeline = kernels.load_pipeline_with_defines_ref(
+                device,
+                Source::AffineQuantized,
+                Some(defines),
+                name,
+                Some(few_constants(fusion_kind)),
+            )?;
+            encoder.set_compute_pipeline_state(&pipeline);
+            debug_group!(
+                encoder,
+                "{name} {plan:?} {}b g{} m={m} n={n} k={k}",
+                spec.bits,
+                spec.group_size
+            );
+            set_params!(
+                encoder,
+                (
+                    &w,
+                    &scales,
+                    &biases,
+                    &x,
+                    Output::from_buffer_offset(&out),
+                    ki,
+                    ni,
+                    mi
+                )
+            );
+            set_fusion(encoder);
+            encoder.dispatch_thread_groups(
+                MTLSize {
+                    width: ceil_div(fusion_kind.out_columns(n), r * nsg),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 32 * nsg,
+                    height: 1,
                     depth: 1,
                 },
             );
