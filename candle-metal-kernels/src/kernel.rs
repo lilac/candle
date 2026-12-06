@@ -243,7 +243,8 @@ pub struct KernelsStats {
 /// What [`Kernels::prewarm`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrewarmReport {
-    /// The pipelines that were asked for.
+    /// The pipelines that were asked for: the specs of [`Kernels::prewarm`], the lines of a
+    /// manifest that can be read for `MetalDevice::prewarm_kernels` of candle-core.
     pub requested: usize,
     /// The pipelines that did not exist yet and were created.
     pub created: usize,
@@ -251,7 +252,9 @@ pub struct PrewarmReport {
     /// line that gives no value to a function constant that the function needs, or a value for a
     /// function constant at an index that Metal does not have (see
     /// [`Kernels::check_pipeline_spec`]), for instance, in a manifest of another version of the
-    /// crate or one that was written by hand.
+    /// crate or one that was written by hand. `MetalDevice::prewarm_kernels`, which reads the
+    /// manifest, adds the lines that it cannot read: they name no pipeline, so they are not in
+    /// `requested` (`failed` can be larger than `requested`).
     pub failed: usize,
     /// The pipelines of the sources for the neural accelerators (`affine_quantized_nax`, `gemm_nax`)
     /// that were not created because this GPU or system cannot use them (a manifest that was

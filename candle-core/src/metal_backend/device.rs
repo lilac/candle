@@ -194,13 +194,18 @@ impl MetalDevice {
     /// kernel needs: a manifest of another version of the kernels, or one written by hand) is
     /// counted in [`PrewarmReport::failed`] and skipped, never an error and never the end of the
     /// process.
+    ///
+    /// [`PrewarmReport::requested`] is the number of lines that can be read, the pipelines that
+    /// the manifest names: a line that cannot be read names none, so it is a failure that nobody
+    /// requested. A text of three damaged lines reports `requested: 0, failed: 3`, and `failed`
+    /// can be larger than `requested`; `candle_metal_kernels::parse_manifest` lists the lines
+    /// that it cannot read.
     pub fn prewarm_kernels(&self, manifest: &str, threads: usize) -> PrewarmReport {
         let (specs, unreadable) = candle_metal_kernels::parse_manifest(manifest);
         let mut report = self
             .inner
             .kernels
             .prewarm(&self.inner.device, &specs, threads);
-        report.requested += unreadable.len();
         report.failed += unreadable.len();
         report
     }

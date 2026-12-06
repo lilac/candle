@@ -63,13 +63,15 @@ fn a_manifest_prewarms_another_device_on_a_background_thread() -> Result<()> {
     Ok(())
 }
 
-/// A manifest line that cannot be read or created is a failed pipeline in the report of
+/// A manifest line that cannot be read or created is a failure in the report of
 /// `prewarm_kernels`, never an error and never the end of the process. Metal ends the process for
 /// a function constant at an index above 65535 (`failed assertion: Constant index (N) must be
 /// smaller than 65536`), also in a function that has none and in an otherwise complete line:
 /// indices of `usize::MAX` and of 2^32 on a function without constants, 65536 and `usize::MAX`
 /// on a complete one, the pair at the limit, a line that lacks the constants of its function,
-/// and the lines that never could be made.
+/// and the lines that never could be made. The lines that can be read are the pipelines that
+/// were requested; the ones that cannot be read are failures on top of them (see
+/// `the_report_counts_a_line_that_cannot_be_read_as_failed_and_not_as_requested`).
 #[test]
 fn a_manifest_line_that_cannot_be_read_or_created_is_a_failed_pipeline() -> Result<()> {
     let (device, metal) = metal()?;
@@ -80,17 +82,23 @@ fn a_manifest_line_that_cannot_be_read_or_created_is_a_failed_pipeline() -> Resu
         "Unary\tcos_f32\t5=b:1\t",
         "Sdpa\tsdpa_vector_float16_t_128\t20=b:1,22=b:0\t",
     ];
-    let bad = [
+    // the lines that the parser refuses: an index that Metal does not have, a source that does
+    // not exist
+    let unreadable = [
         "Unary\tcos_f32\t18446744073709551615=b:1\t",
         "Unary\tcos_f32\t4294967296=b:1\t",
         "GemmNax\tgemm_nax_nt_32x64_w1x2\t0=b:1,1=b:1,18446744073709551615=b:1\t#define GEMM_T half\\n",
         "Unary\tcos_f32\t65536=b:1\t",
         "Sdpa\tsdpa_vector_float16_t_128\t20=b:1,65536=b:1,22=b:0\t",
+        "NoSuchSource\tx\t\t",
+    ];
+    // the lines that are read and that name a pipeline that cannot be created
+    let uncreatable = [
         // (a function that declares constants and a line that gives none of them)
         "Sdpa\tsdpa_vector_float16_t_128\t\t",
-        "NoSuchSource\tx\t\t",
         "Unary\tno_such_kernel\t\t",
     ];
+    let bad: Vec<&str> = unreadable.iter().chain(&uncreatable).copied().collect();
     // the good ones and the bad ones mixed, with a comment, an empty line and CRLF line ends
     let mut text = String::from("# candle-metal pipelines v1\n\n");
     for i in 0..bad.len().max(good.len()) {
@@ -99,10 +107,25 @@ fn a_manifest_line_that_cannot_be_read_or_created_is_a_failed_pipeline() -> Resu
             text.push_str(if i % 2 == 0 { "\n" } else { "\r\n" });
         }
     }
+    // (the premise: the parser reads the good lines and the uncreatable ones, and no others)
+    let (specs, rejected) = candle_metal_kernels::parse_manifest(&text);
+    assert_eq!(
+        (specs.len(), rejected.len()),
+        (good.len() + uncreatable.len(), unreadable.len()),
+        "{rejected:?}"
+    );
     let report = metal.prewarm_kernels(&text, 2);
-    assert_eq!(report.requested, good.len() + bad.len(), "{report:?}");
+    assert_eq!(
+        report.requested,
+        good.len() + uncreatable.len(),
+        "{report:?}"
+    );
     assert_eq!(report.skipped, 0, "{report:?}");
-    assert_eq!((report.created, report.failed), (good.len(), bad.len()));
+    assert_eq!(
+        (report.created, report.failed),
+        (good.len(), bad.len()),
+        "{report:?}"
+    );
     assert_eq!(report.created as u64, metal.kernel_stats().pipelines);
     // the bad ones left nothing behind, the device works
     assert_eq!(metal.kernels_manifest().lines().count() - 1, report.created);
@@ -117,9 +140,67 @@ fn a_manifest_line_that_cannot_be_read_or_created_is_a_failed_pipeline() -> Resu
             report.failed,
             report.skipped
         ),
-        (bad.len(), 0, bad.len(), 0)
+        (uncreatable.len(), 0, bad.len(), 0)
     );
     assert_eq!(other.kernel_stats().pipelines, 0);
+    Ok(())
+}
+
+/// The numbers of the report of `prewarm_kernels` for a manifest that has lines that cannot be
+/// read. `requested` is the number of lines that name a pipeline (the lines that can be read), a
+/// line that cannot be read is a failure that nobody requested: a text of three damaged lines is
+/// `requested: 0, failed: 3`. A program that compares `requested` with the number of lines of
+/// its manifest sees the damaged ones, and one that looks for `failed` sees them too.
+#[test]
+fn the_report_counts_a_line_that_cannot_be_read_as_failed_and_not_as_requested() -> Result<()> {
+    let (_device, metal) = metal()?;
+    let counts = |text: &str| {
+        let report = metal.prewarm_kernels(text, 2);
+        (
+            report.requested,
+            report.created,
+            report.failed,
+            report.skipped,
+        )
+    };
+    // a line that is read and names a kernel that does not exist: requested, and failed
+    assert_eq!(
+        counts("# candle-metal pipelines v1\nUnary\tno_such_kernel_f16\t\t\n"),
+        (1, 0, 1, 0)
+    );
+    // a text that is not a manifest: three lines, none of them names a pipeline
+    assert_eq!(
+        counts("not a manifest\n\u{1}\t\t\tUnary\nUnary\n"),
+        (0, 0, 3, 0)
+    );
+    // (the same with the line ends of Windows)
+    assert_eq!(
+        counts("not a manifest\r\n\u{1}\t\t\tUnary\r\nUnary\r\n"),
+        (0, 0, 3, 0)
+    );
+    // comments, empty lines and a text without any line have nothing to do
+    assert_eq!(counts(""), (0, 0, 0, 0));
+    assert_eq!(
+        counts("# candle-metal pipelines v1\n\n   \n# x\n"),
+        (0, 0, 0, 0)
+    );
+    // one of each: a pipeline that is created, a kernel that does not exist, a line that cannot be
+    // read, an index that Metal does not have
+    assert_eq!(
+        counts(
+            "Unary\tcos_f32\t\t\nUnary\tno_such_kernel\t\t\nnot a pipeline\n\
+             Unary\tcos_f32\t65536=b:1\t\n"
+        ),
+        (2, 1, 3, 0)
+    );
+    // a second report of the same text: the pipeline exists now, the damaged lines fail again
+    assert_eq!(
+        counts(
+            "Unary\tcos_f32\t\t\nUnary\tno_such_kernel\t\t\nnot a pipeline\n\
+             Unary\tcos_f32\t65536=b:1\t\n"
+        ),
+        (2, 0, 3, 0)
+    );
     Ok(())
 }
 
