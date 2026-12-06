@@ -788,6 +788,71 @@ fn matmul_every_kernel() {
     eprintln!("[affine matmul, every kernel] {runs} products, worst error / allowed: {worst:.3}");
 }
 
+/// The row numbers of a product with selected rows are read by every kernel that takes a selection, and the
+/// hazard tracking of the encoder has to be told: the row numbers of a decode step are the argmax of the step
+/// before, written on the same encoder, so a binding that the encoder is not told about is a race that no result
+/// shows unless the timing is unlucky (the chains of `candle-nn` see it by timing only). `check_product`
+/// asserts that every buffer of the product it runs, the row numbers among them, is known to the encoder in
+/// the role that the kernel has for it, and `matmul_every_kernel` runs it for every kernel, format and shape:
+/// the only test that saw a binding of the row numbers that was left out, and it takes minutes. This one runs
+/// the kernels that take a selection (and the choice of the host) at a few shapes, in seconds.
+#[test]
+fn every_kernel_that_selects_rows_tells_the_encoder_about_the_row_numbers() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0x5E1EC7);
+    let mut products = 0;
+    for (bits, group_size, dtype) in [(4usize, 64usize, DType::F16), (3, 32, DType::F32)] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        // 48 rows of 256 values: the matrix kernel applies to it, and the tile kernel has a partial tile
+        let (n, k) = (48usize, 256usize);
+        let q = HostQ::random(&mut rng, spec, n, k);
+        for m in [1usize, 5, 17] {
+            // (a count of 13 columns is not a multiple of 8: the matrix kernel does not apply)
+            for count in [8usize, 13, 32] {
+                let selection = random_selection(&mut rng, n, count);
+                for plan in legal_plans(spec, (m, count, k), true) {
+                    for splitk in [false, true] {
+                        if splitk && plan != Plan::Qmm {
+                            continue;
+                        }
+                        check_product(
+                            &mut rng,
+                            &device,
+                            &kernels,
+                            &q,
+                            m,
+                            Some(&selection),
+                            Some(plan),
+                            splitk,
+                        );
+                        products += 1;
+                    }
+                }
+                // the choice of the host
+                check_product(
+                    &mut rng,
+                    &device,
+                    &kernels,
+                    &q,
+                    m,
+                    Some(&selection),
+                    None,
+                    false,
+                );
+                products += 1;
+            }
+        }
+    }
+    assert!(products > 250, "{products}");
+    eprintln!("[affine rows buffers] {products} products");
+}
+
 #[test]
 fn matmul_production_shapes() {
     let device = device();

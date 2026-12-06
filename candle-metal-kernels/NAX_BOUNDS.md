@@ -159,17 +159,23 @@ multiplies. And only the grids that were tried: up to 49152 columns and 1500 row
 * The kernels that do not use the accelerators (`affine_qmv_mma_*`, the code of MLX's `qmv_mma`) fail under the layer in the
   same way: "Invalid threadgroup store" at offsets such as 4294964244 and 24215556 in `affine_qmv_mma_wk8_tm5/tm6`
   (17.9 and 21.5 KB of threadgroup memory, doubled by the layer past the 32 KB that a threadgroup may have), and
-  "Invalid device load" at `program_source:0:0`; of 580 products, 13 to 20 give different results from run to run with
-  the default checks (four measurements: 13 with 28 reports, 15, 17, 20) and 8 to 20 with `RESOURCE_USAGE=0`, the
-  plain product of 48 rows among them (`layer_child_without_the_accelerators`; a review of the matrix kernels found
-  the same for the fused norm with `f32`). Those two kernels have 9.0 and 10.8 KB (10.1 and 12.1 KB with a norm) since
+  "Invalid device load" at `program_source:0:0`; of 580 products, 11 to 22 give different results from run to run with
+  the default checks and 0 to 20 with `RESOURCE_USAGE=0`, the plain product of 48 rows among them, and the fused norm
+  with `f32` at 28 to 32 rows (the ignored test `layer_child_without_the_accelerators` prints the count and the
+  products; default checks, 19 measurements: 13 with 28 reports, 15, 17 and 20, then 18 after the change named below,
+  19 to 22 in four runs of the two independent reviews and 11 to 18, median 14, in ten runs of the final tree;
+  `RESOURCE_USAGE=0`: 8 to 20 earlier and 0 to 3 in six runs of the final tree, where the layer also reports fewer
+  addresses; the count changes from session to session). Those two kernels have 9.0 and 10.8 KB (10.1 and 12.1 KB with a norm) since
   the sums of squares of the norm got an array of their own, which a kernel without the norm does not carry (it was
-  in the array of the partial results of every kernel); that ends the abort of `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` (the second doubles
+  in the array of the partial results of every kernel; the plain `tm6` product of 41 to 48 rows with a matrix of 12
+  million values or more is about 5 to 10 % slower than before, and as fast as the base: README, "What the smaller
+  arrays cost"); that ends the abort of `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` (the second doubles
   the memory, the first ends the process above 32 KB; neither alone aborts) and not the instability: the same scan finds 18 (default checks)
   and 19 (`RESOURCE_USAGE=0`) of 580 unstable products, 20 and 20 before the change in the same session. Product by
-  product, with a scratch program that runs the shader of the base `df6b4f4d` and the one of this tree side by side
-  (plain `f16` products of 2048 x 1024, every format of 2 to 8 bits with groups of 32 to 128, each run compared bit for
-  bit with one without the layers): up to 32 rows nothing differs under `MTL_SHADER_VALIDATION=1` on either version, and
+  product, with a program that is not part of the tree (it runs the shader of the base, the version before the fused
+  work, and the one of this tree side by side, so it needs both; the scan above is what the tree can repeat; plain
+  `f16` products of 2048 x 1024, every format of 2 to 8 bits with groups of 32 to 128, each run compared bit for bit with
+  one without the layers): up to 32 rows nothing differs under `MTL_SHADER_VALIDATION=1` on either version, and
   with 33 to 48 rows (the `tm5` and `tm6` kernels, which spill 80 to 96 and 144 bytes of registers per thread in the
   system's own compile) products differ from run to run on the base as well (its 4 bit `tm6`, 41 and 48 rows: 19 to 20 of 20
   runs for every group; about 4 % of the threadgroups are wrong in all their rows; the more threadgroups the more runs
@@ -266,3 +272,30 @@ results that differ from run to run) happens in `simdgroup_matrix` kernels that 
 memory (the layer doubles it past the 32 KB limit). MLX's own `affine_qmv_nax` kernels (smaller) are not affected.
 
 Attachments: `repro.swift`, `kernel.metal` (derived from the MIT-licensed neural-accelerator kernels of MLX 0.32.5).
+
+## Corrections
+
+Statements of this series that later measurements show to be wrong and that stay in the history of the branch, in the
+message of a commit that was not rewritten. The text of this file and of the README is the corrected one.
+
+The message of the commit `fix(metal): the sums of squares of the fused norm do not enlarge the threadgroup memory of
+every simdgroup-matrix kernel` says:
+
+* that "the random dependency chains of candle-nn pass 50 of 50 seeds in each of 4 settings under both layers". With
+  both layers and the accelerators off 47 to 48 of 50 seeds pass in each setting (the failures are a 48 rows 4 bit
+  product, seed 23, and `f32` products of 10 to 12 rows); 50 of 50 is what the settings give without the layers (README,
+  "The Metal validation layers and the neural-accelerator kernels").
+* that the plain products are stable under `MTL_SHADER_VALIDATION=1` alone and that none is unstable "on the base". That
+  is what a scan of 96 small products found. At the sizes of a model, with 33 to 48 rows, the 4 bit `tm6` of the base is
+  unstable in 19 to 20 of 20 runs and the 3 bit `tm5` of this tree in 12 to 20 of 20 (above).
+* that "Metal's debug layer counts the static threadgroup memory twice and ends the process above 32 KB". The shader
+  validation doubles the memory that a pipeline reports and the debug layer checks the limit: the abort needs both
+  layers, neither alone aborts (above).
+* that the plain `tm6` product is slower than before the change by 1.20 to 1.27 at 41, 44 and 48 rows with N = 4096 and
+  6144 and K = 1024. Those cells were kernels that the benchmark forced: the planner sends matrices of fewer than 12
+  million values to the tile kernel. Where `tm6` is planned the product is about 5 to 10 % slower than with the larger
+  arrays, and as fast as the base (README, "What the smaller arrays cost").
+
+The later commits `docs(metal): the instability of the simdgroup-matrix kernels under the validation layers is measured
+at production sizes` and `docs(metal): the random dependency chains under both layers fail on the kernels that the
+README names` carry the corrected numbers.

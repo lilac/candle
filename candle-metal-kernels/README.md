@@ -192,16 +192,28 @@ directory in one process:
 * A write works in a directory of its own, `pipelines-<...>.writing-<pid>-<n>` next to the archive: the temporary
   file that is renamed to the archive when it is complete, and the `<uuid>.metallib` that Metal makes next to the file
   it serializes (and deletes when it is done). A write that was interrupted leaves that directory; a cache that is
-  opened deletes the ones that are 10 minutes old, and nothing else: the cache only deletes what it made (the
-  archives `pipelines-*.metalar` beyond the 4 most recently used, and these directories), so the directory can be
-  shared with other files, a `<uuid>.metallib` of another program included.
+  opened deletes the ones that are 10 minutes old, and nothing else: the cache only deletes what it made, recognized
+  by the exact form of the name and by the kind: the archives `pipelines-*.metalar` beyond the 4 most recently used,
+  the directories `pipelines-<...>.writing-<pid>-<n>` (with what is in them: the only thing that is removed
+  recursively) and, from an earlier form of the code, the files `pipelines-<...>.tmp<pid>-<n>`, the last two when they
+  are 10 minutes old and with digits for the pid and the number. The directory can be shared with other files: a
+  `<uuid>.metallib` of another program, a directory `pipelines-ci.tmp-cache` or a file `pipelines-deploy.tmpl` of
+  somebody else are never touched, whatever their age.
 * A write that fails loses nothing. A directory that cannot be written (read-only, full) fails the write before Metal
   is asked for anything, which matters because Metal clears the archive object of a serialization that fails (the
   next one finds "Nothing to serialize" and a later one has only what was added after it: a later run found 10 of 20
   pipelines). A write that fails after that (inside Metal, or when the finished file is moved to its place) makes the
-  archive again from the file and the descriptors of the pipelines that were not written, and the next write (`flush`,
-  the end of the cache, the exit of the program; not a timer: a failure that goes on would be tried again and again)
-  writes them.
+  archive again from the file and the descriptors of the pipelines that were not written, and the next write that is
+  asked for writes them.
+* The retry rule: **a failed write sets no timer.** The pipelines stay unwritten and are written by the next write that
+  is asked for: `flush`, the end of the cache (when the `Kernels` is dropped), the exit of the program, or the writer
+  thread when another pipeline has been added after the failure and the additions pause (after 300 ms without one, or
+  3 s after the first of them). A program that goes on creating pipelines therefore tries again once per burst of
+  additions, and one that has everything it needs does not wake up, also when its directory stays read-only for as
+  long as it runs (a failed write used to be due again at once, so the writer thread spun on a directory that could
+  not be made: 0.9 of a core and 14,500 lines of messages a second). The writer thread prints the message of a
+  failure once for a cache, and again only after a write of that cache worked; `flush` and `close` return it every
+  time.
 * Opening the file takes about 1.8 ms per MB (8 to 10 ms for 5 MB, 37 to 44 ms for the 23 MB that a
   program with many kernels ends up with: `MetalDevice::enable_pipeline_cache` of a fresh process, M5 Max,
   loaded machine, indicative). A program that has other work to do while it starts (reading a model, creating
@@ -357,13 +369,20 @@ What the layer does:
   serialized runs differ" (a program of four dense products, whose only matrix kernel is `gemm_nax`; run alone, with
   and without the layer, it passed 40 of 40 times, like every program of the chains with the accelerators off). The simdgroup-matrix
   kernels of every GPU (`affine_qmv_mma_*`, which have no accelerators in them) are misreported the same way: a scan
-  of 580 plain and fused products with the accelerators off (8 runs each, `layer_child_without_the_accelerators`)
-  finds 13 to 20 of them whose results differ from run to run with the default checks (four measurements, mostly with
-  33 to 48 rows, and `f32` with a norm), 18 and 19 after the arrays of their threadgroup memory were made smaller (see
-  the end of this section): the size is not the whole cause. Measured product by product (a scratch program, not in this
-  tree, that compiles the shader of the base `df6b4f4d` and the one of this tree side by side and compares every run bit
-  for bit with a run without the layers; plain `f16` products, N x K = 2048 x 1024, every format of 2 to 8 bits with
-  groups of 32, 64 and 128, 5 to 20 runs of each, `MTL_SHADER_VALIDATION=1` with or without `MTL_DEBUG_LAYER=1`): up to
+  of 580 plain and fused products with the accelerators off (8 runs each; the ignored test
+  `layer_child_without_the_accelerators` runs it under `MTL_SHADER_VALIDATION=1` and prints how many products differ
+  from run to run and which) finds 11 to 22 of them with the default checks (19 measurements: 13 to 20 in four before the
+  arrays of the threadgroup memory of the kernels were made smaller, 18 after, 19 to 22 in four runs of the two
+  independent reviews, 11 to 18 with a median of 14 in ten runs of the final tree) and 0 to 20 with `RESOURCE_USAGE=0`
+  (8 to 20 earlier, 0 to 3 in six runs of the final tree, where the layer also reports fewer addresses): the count
+  changes from run to run and from session to session. About nine of the products differ in nearly every run (the `f32`
+  8 bit product with a norm of 28 to 32 rows, the 4 bit `f16` product of 48 rows, and one of 33 rows with a bias, GELU and
+  a residual), the others now and then, mostly 3 bit products of 33 to 48 rows: the size of the arrays is not the whole
+  cause. Measured product by product, with a program that is not part of the tree (it compiles
+  the shader of the base, the version before the fused work, and the one of this tree side by side, so it needs both,
+  and compares every run bit for bit with a run without the layers; plain `f16` products, N x K = 2048 x 1024, every
+  format of 2 to 8 bits with groups of 32, 64 and 128, 5 to 20 runs of each, `MTL_SHADER_VALIDATION=1` with or without
+  `MTL_DEBUG_LAYER=1`; the scan above is what the tree can repeat): up to
   32 rows (`tm1` to `tm4`) nothing differs, on either version. With 33 to 48 rows (`tm5` and `tm6`, which spill
   registers in the system's own compile, 80 to 96 and 144 bytes per thread in a Metal System Trace without any layer) products
   differ from run to run **on the base as well**: its 4 bit `tm6` (41 and 48 rows) in 19 to 20 of 20 runs for every group,
@@ -424,3 +443,20 @@ that it had before the norm was fused, the one with a norm 12.1 KB, and the lane
 value instead of eight), and
 `the_matrix_vector_kernels_of_the_simdgroup_matrices_stay_under_16_kb_of_threadgroup_memory` keeps every one of them
 under 16 KB, as the pipelines report their `staticThreadgroupMemoryLength`.)
+
+What the smaller arrays cost: in one case about 5 to 10 % of speed, and in the others nothing that was measured. The plain
+product of 41 to 48 rows (`tm6`) with a matrix of 12 million values or more (`n * k >= 12,000,000`, `f16` or `bf16`
+activations: 16384 x 1024, 12288 x 2048, 6144 x 3072; the planner gives 41 to 48 rows to this kernel only for such
+matrices, and to the tile kernel for the others) is about 5 to 10 % slower than with the 21.5 KB of threadgroup memory
+that the kernel had before the arrays were made smaller, and as fast as the base, the version before the fused work. In
+the A/B runs of the two reviews (the shaders compiled in one process and run alternately, the GPU time per product; the
+GPU was never quiet, so the numbers are indicative) the median of the ratio to the larger kernel was 1.05, 1.01, 1.10
+and 1.08 in four sessions (cells from 1.01 to 1.14), and 0.99 to 1.07 of the time of the base. Why the larger kernel was
+faster is not established: a copy of the new kernel padded to the old size had the old speed in two of three sessions, so
+the occupancy that the larger arrays cause is part of the explanation and not all of it. The cells of the first
+measurement that showed 1.2 times as long (matrices of 4096 and 6144 rows with K = 1024) were kernels that the benchmark
+forced: the planner sends those matrices to the tile kernel. Where `tm6` is planned at all it is on the GPUs of generations
+15 and 16 and on an M5 (generation 17) for what the accelerators do not take: with the accelerators the products that their
+kernels cover (4 rows and more, not `bf16` activations) go to them and never reach `tm6`. The other kernels, the
+products with the norm (`tm5` and `tm6`) and with the gated activation among them, ran at 0.94 to 1.04 of the time
+before the change (medians 0.98 to 1.02).

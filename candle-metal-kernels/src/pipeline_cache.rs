@@ -22,10 +22,14 @@
 //! the machine is never read, files that were not used for a while are deleted (the 4 most
 //! recently used are kept), and a file that cannot be read is replaced.
 //!
-//! The cache only ever deletes what it made: the archives (`pipelines-*.metalar`) and the
-//! directories of its writes (`pipelines-*.writing-*`, see below). Anything else in the directory is
-//! not touched, whatever its name and age, so the directory can be one that is shared with other
-//! files.
+//! The cache only ever deletes what it made, recognized by the exact form of the name and by the kind:
+//! the archives (`pipelines-*.metalar`, beyond the 4 most recently used), the directories of its writes
+//! (`pipelines-<...>.writing-<pid>-<n>`, see below; removed with what is in them) and, from an earlier
+//! form of this code, the temporary files `pipelines-<...>.tmp<pid>-<n>` (files only), the last two when
+//! they are 10 minutes old and with digits for `<pid>` and `<n>`. Anything else in the directory is not
+//! touched, whatever its name and age (a `<uuid>.metallib` of another program, a directory
+//! `pipelines-ci.tmp-cache`, a file `pipelines-deploy.tmpl`), so the directory can be one that is shared
+//! with other files.
 //!
 //! # When it is written
 //!
@@ -45,6 +49,17 @@
 //! Metal clears the archive object of a serialization that fails (the next one finds "Nothing to
 //! serialize"), so a write that fails after that point rebuilds the archive from the file and the
 //! pipelines that were added since the last write (see `recover`), and loses nothing.
+//!
+//! A write that fails is not tried again on a timer: a cause that goes on (a directory that stays
+//! read-only, a disk that stays full) would have the writer thread try again and again, and it did (a
+//! core busy and 14,500 lines of messages a second). So a failed write leaves the pipelines unwritten
+//! and sets no timer, and the next write that is asked for writes them: [`PipelineCache::flush`],
+//! [`PipelineCache::close`] (when the [`crate::Kernels`] is dropped), the exit of the program, or the
+//! writer thread once a pipeline has been added after the failure and the additions pause (so a program
+//! that goes on creating pipelines tries again after each pause in the additions, or 3 seconds after the
+//! first of them, once per burst, and a program that has everything it needs does not wake up). The
+//! writer thread prints the message of a failure once for a cache, and again only after a write of that
+//! cache worked; `flush` and `close` return it every time.
 //!
 //! Metal loses pipelines from an archive object that it serializes again and again (see
 //! `write_locked`), so the cache serializes an archive object once: it replaces it by one that it
@@ -119,6 +134,10 @@ static ARCHIVE_GATE: Mutex<()> = Mutex::new(());
 static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(0);
 /// How many writer threads were started (one per process).
 static WRITER_THREADS: AtomicU64 = AtomicU64::new(0);
+/// How many times the writer thread went round its loop: a thread that spins on a failure shows here whatever
+/// the machine does with its CPU time (read by the test that runs it in a process of its own).
+#[cfg(test)]
+static WRITER_PASSES: AtomicU64 = AtomicU64::new(0);
 
 extern "C" {
     fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
@@ -248,6 +267,9 @@ struct Inner {
     writing: Mutex<bool>,
     /// The same, readable without waiting for a write that is going on.
     closed: AtomicBool,
+    /// The line that the writer thread printed for a failed write of this cache, until a write of the cache
+    /// works: the same line is not printed again (see `write_in_background`).
+    reported: Mutex<Option<String>>,
     hits: AtomicU64,
     misses: AtomicU64,
     added: AtomicU64,
@@ -350,6 +372,7 @@ impl PipelineCache {
             pending: Mutex::new(Pending::default()),
             writing: Mutex::new(false),
             closed: AtomicBool::new(false),
+            reported: Mutex::new(None),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             added: AtomicU64::new(0),
@@ -454,7 +477,8 @@ impl PipelineCache {
 
 impl Inner {
     /// When the archive is to be written, if there is something to write and the cache is not
-    /// closed.
+    /// closed. After a write that failed this is `None` until another pipeline is added (see
+    /// `set_no_timer`).
     fn due(&self) -> Option<Instant> {
         if self.closed.load(Ordering::Acquire) {
             return None;
@@ -477,6 +501,20 @@ impl Inner {
         self.write_locked()
     }
 
+    /// What the writer thread does for a cache that is due: writes it, and returns the line to print if the
+    /// write failed with a message that the cache has not printed since its last write that worked. A failure
+    /// that goes on is told once, not at every try (`flush` and `close` return it every time).
+    fn write_in_background(&self) -> Option<String> {
+        let e = self.write_if_needed().err()?;
+        let line = format!("candle-metal: {e}");
+        let mut reported = lock(&self.reported);
+        if reported.as_deref() == Some(line.as_str()) {
+            return None;
+        }
+        *reported = Some(line.clone());
+        Some(line)
+    }
+
     /// Writes the archive if there is anything to write. The caller holds `writing`.
     ///
     /// Metal drops pipelines from an archive object that it serializes again and again: measured
@@ -490,15 +528,25 @@ impl Inner {
     /// nothing that is added is lost with the object that goes.
     fn write_locked(&self) -> Result<bool, MetalKernelError> {
         // (a cache that has nothing to write does not take the gate)
-        if lock(&self.pending).unwritten == 0 {
-            return Ok(false);
-        }
+        let last_added = {
+            let pending = lock(&self.pending);
+            if pending.unwritten == 0 {
+                return Ok(false);
+            }
+            pending.last_added
+        };
         // The directory of this write (see the module documentation). It is made first because it is
         // what fails for the usual reasons (a directory that is read-only, a disk that is full), and then
         // nothing has been asked of Metal yet: the archive is as it was.
-        let directory = WriteDirectory::new(&self.path)?;
+        let fail = |e: MetalKernelError| {
+            self.set_no_timer(last_added);
+            e
+        };
+        let directory = WriteDirectory::new(&self.path).map_err(fail)?;
         let tmp = directory.file(&self.path);
-        let url = NSURL::from_file_path(&tmp).ok_or_else(|| error("bad path", &tmp.display()))?;
+        let url = NSURL::from_file_path(&tmp)
+            .ok_or_else(|| error("bad path", &tmp.display()))
+            .map_err(fail)?;
         let (serialized, taken) = {
             let gate = gate();
             let mut archive = self.archive.write().unwrap_or_else(|e| e.into_inner());
@@ -537,7 +585,25 @@ impl Inner {
             return Err(error("cannot replace the archive file", &e));
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
+        // (a failure that comes back after this is told again)
+        *lock(&self.reported) = None;
         Ok(true)
+    }
+
+    /// What a write that failed before it asked Metal for anything (see `write_locked`) does with the timer of
+    /// the writer thread: takes it away. The writer thread writes the caches that `due` names, so a cache that
+    /// is due again at once after a failure is tried again at once, for as long as the cause lasts (a
+    /// directory that stays read-only kept a core busy and printed 14,500 lines a second). Every other failed
+    /// write ends with nothing due as well: it takes what is pending first, and `recover` does not put the
+    /// timer back. The pipelines stay unwritten, and the next write that is asked for writes them (see the
+    /// module documentation). `last_added` is the time of the last addition when the attempt began: a
+    /// pipeline that was added while it failed keeps the timer that it set.
+    fn set_no_timer(&self, last_added: Option<Instant>) {
+        let mut pending = lock(&self.pending);
+        if pending.last_added == last_added {
+            pending.first_unwritten = None;
+            pending.last_added = None;
+        }
     }
 
     /// Makes the archive again after a write that did not reach the file, so that nothing is lost by it:
@@ -547,9 +613,10 @@ impl Inner {
     /// its last write, which is not there any more), so the pipelines of a write that failed at the rename
     /// would never reach the file. The new archive has what is in the file now (earlier writes, earlier
     /// runs) and, added again from their descriptors, the pipelines that the failed write was to write and
-    /// those that were added since: all of them are unwritten again, and the next write (the next
-    /// `flush`, the end of the cache, or the exit of the program: not on a timer, a failure that goes on
-    /// would then be tried again and again) writes them.
+    /// those that were added since: all of them are unwritten again, and the next write that is asked for
+    /// (the next `flush`, the end of the cache, the exit of the program, or the writer thread once another
+    /// pipeline has been added: no timer is set by the failure, a failure that goes on would then be tried
+    /// again and again) writes them.
     fn recover(&self, taken: Pending) {
         let gate = gate();
         let mut archive = self.archive.write().unwrap_or_else(|e| e.into_inner());
@@ -601,8 +668,17 @@ impl WriteDirectory {
             TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed)
         );
         let path = file.with_extension(name);
-        std::fs::create_dir_all(&path)
-            .map_err(|e| error(&format!("cannot make {}", path.display()), &e))?;
+        // (the message names `file` and not the directory of this write, which has a number of its own: the same
+        // cause gives the same message at every try, which is what `Inner::write_in_background` compares)
+        std::fs::create_dir_all(&path).map_err(|e| {
+            error(
+                &format!(
+                    "cannot make the directory for a write of {}",
+                    file.display()
+                ),
+                &e,
+            )
+        })?;
         Ok(Self(path))
     }
 
@@ -644,6 +720,8 @@ fn start_writer() -> Result<(), MetalKernelError> {
 fn writer() {
     let mut waiting = lock(&WAKE.lock);
     loop {
+        #[cfg(test)]
+        WRITER_PASSES.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let mut due_now = Vec::new();
         let mut next: Option<Instant> = None;
@@ -662,8 +740,8 @@ fn writer() {
             // (not holding the lock that a thread takes to wake this one while writing)
             drop(waiting);
             for cache in due_now {
-                if let Err(e) = cache.write_if_needed() {
-                    eprintln!("candle-metal: {e}");
+                if let Some(line) = cache.write_in_background() {
+                    eprintln!("{line}");
                 }
             }
             waiting = lock(&WAKE.lock);
@@ -729,16 +807,30 @@ fn open_archive(device: &Device, path: &Path) -> Result<Archive, MetalKernelErro
     Archive::new(&gate, device).map_err(|e| error("cannot create an archive", &e))
 }
 
-/// What a write that was interrupted leaves in the directory: its own directory (see [`WriteDirectory`]: the
-/// temporary file and the `<uuid>.metallib` that Metal makes in it) or, from an earlier form of this code,
-/// the temporary file. Only names that this cache gives to what it makes: a file of somebody else in a
-/// directory that is shared (a `<uuid>.metallib` of another program, say) is never one.
-fn is_leftover(name: &str) -> bool {
-    name.starts_with("pipelines-") && (name.contains(".writing-") || name.contains(".tmp"))
+/// What a write that was interrupted leaves in the directory, recognized by the exact form of its name and by
+/// its kind: a directory `pipelines-<...>.writing-<pid>-<n>` (see [`WriteDirectory`]: the temporary file and the
+/// `<uuid>.metallib` that Metal makes in it) or, from an earlier form of this code, a file
+/// `pipelines-<...>.tmp<pid>-<n>` (the temporary file). The pid and the number are digits, the extension is the
+/// part of the name after its last dot (`<...>` has dots of its own: the version of the system). Nothing else is
+/// one, in a directory that is shared and chosen by the user: not a `<uuid>.metallib` of another program, nor
+/// `pipelines-ci.tmp-cache` or `pipelines-deploy.tmpl` of somebody else, nor a file that has the name of a write
+/// directory or a directory that has the name of a temporary file.
+fn is_leftover(name: &str, is_directory: bool) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let kind = if is_directory { "writing-" } else { "tmp" };
+    stem.starts_with("pipelines-")
+        && extension
+            .strip_prefix(kind)
+            .and_then(|numbers| numbers.split_once('-'))
+            .is_some_and(|(pid, n)| digits(pid) && digits(n))
 }
 
 /// Deletes the archives in `directory` that were used least recently, keeping [`KEEP_FILES`] and
-/// `current`, and the leftovers of writes that were interrupted long ago.
+/// `current`, and the leftovers of writes that were interrupted long ago (see `is_leftover`: a directory is
+/// removed with what is in it only when its name is the one of a write directory).
 fn prune(directory: &Path, current: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -753,9 +845,11 @@ fn prune(directory: &Path, current: &Path) {
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
-        if is_leftover(&name) {
+        // (the kind of the entry itself: a symbolic link is not a directory here, and is never followed)
+        let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_leftover(&name, is_directory) {
             if now.duration_since(modified).unwrap_or_default() > STALE_TEMPORARY_FILE {
-                if path.is_dir() {
+                if is_directory {
                     let _ = std::fs::remove_dir_all(&path);
                 } else {
                     let _ = std::fs::remove_file(&path);
@@ -1514,6 +1608,19 @@ mod tests {
             ("pipelines-gpu-os-id.writing-123-5", true, now, true),
             ("pipelines-gpu-os-id.tmp123-4", false, old, false),
             ("pipelines-gpu-os-id.tmp123-5", false, now, true),
+            // (the names of a real cache have dots of their own: the version of the system)
+            (
+                "pipelines-applegpu_g17s-Version-26.7.1--Build-25G241--abc.writing-4242-17",
+                true,
+                old,
+                false,
+            ),
+            (
+                "pipelines-applegpu_g17s-Version-26.7.1--Build-25G241--abc.tmp4242-17",
+                false,
+                old,
+                false,
+            ),
             // what is not this cache's, old as it is: a library with a name like the ones that Metal makes
             // (the cache used to delete these: a directory chosen by the user can hold anybody's)
             (metallib.as_str(), false, old, true),
@@ -1523,6 +1630,21 @@ mod tests {
             ("writing-123-4", true, old, true),
             ("other.writing-123-4", true, old, true),
             ("other.tmp123-4", false, old, true),
+            // what has our prefix and a name that merely contains ours (a directory of somebody's CI, a
+            // deployment file: the cache deleted both once, the directory with what was in it)
+            ("pipelines-ci.tmp-cache", true, old, true),
+            ("pipelines-deploy.tmpl", false, old, true),
+            // the right name and the wrong kind: a file where a write directory would be, a directory where a
+            // temporary file would be
+            ("pipelines-gpu-os-id.writing-123-6", false, old, true),
+            ("pipelines-gpu-os-id.tmp123-6", true, old, true),
+            // the numbers missing, or not numbers, or more than there are
+            ("pipelines-gpu-os-id.writing-123", true, old, true),
+            ("pipelines-gpu-os-id.writing-x-4", true, old, true),
+            ("pipelines-gpu-os-id.writing-123-4-5", true, old, true),
+            ("pipelines-gpu-os-id.tmp123", false, old, true),
+            ("pipelines-gpu-os-id.tmp-4", false, old, true),
+            ("pipelines-gpu-os-id.tmp123-4.bak", false, old, true),
         ];
         let set_age = |path: &Path, modified: SystemTime| {
             // (a directory is opened to read: setting the time needs no more)
@@ -1556,16 +1678,39 @@ mod tests {
             .join(&metallib)
             .exists());
         assert!(dir.0.join("writing-123-4").join(&metallib).exists());
-        // the names that are the cache's
-        assert!(is_leftover("pipelines-gpu-os-id.writing-123-4"));
-        assert!(is_leftover("pipelines-gpu-os-id.tmp123-4"));
-        for foreign in [
-            metallib.as_str(),
-            "other.writing-1-1",
-            "pipelines-gpu-os-id.metalar",
-        ] {
-            assert!(!is_leftover(foreign), "{foreign}");
+        // (a foreign directory keeps what it has: it is not removed with its content)
+        for foreign in ["pipelines-ci.tmp-cache", "pipelines-gpu-os-id.tmp123-6"] {
+            assert!(
+                dir.0.join(foreign).join("archive.metalar").exists(),
+                "{foreign}"
+            );
+            assert!(dir.0.join(foreign).join(&metallib).exists(), "{foreign}");
         }
+        // the names that are the cache's, by kind
+        assert!(is_leftover("pipelines-gpu-os-id.writing-123-4", true));
+        assert!(is_leftover("pipelines-gpu-os-id.tmp123-4", false));
+        assert!(is_leftover("pipelines-a.b.c.writing-1-2", true));
+        for (foreign, is_directory) in [
+            (metallib.as_str(), false),
+            ("other.writing-1-1", true),
+            ("pipelines-gpu-os-id.metalar", false),
+            ("pipelines-gpu-os-id.writing-123-4", false),
+            ("pipelines-gpu-os-id.tmp123-4", true),
+            ("pipelines-ci.tmp-cache", true),
+            ("pipelines-ci.tmp-cache", false),
+            ("pipelines-deploy.tmpl", false),
+            ("pipelines-", true),
+            ("pipelines-.writing-1-", true),
+            ("pipelines-.writing--2", true),
+            ("pipelines-.tmp1-2", true),
+        ] {
+            assert!(
+                !is_leftover(foreign, is_directory),
+                "{foreign} {is_directory}"
+            );
+        }
+        assert!(is_leftover("pipelines-.writing-1-2", true));
+        assert!(is_leftover("pipelines-.tmp1-2", false));
     }
 
     /// The names of the first and the second batch of pipelines of the tests that make a write fail.
@@ -1634,6 +1779,10 @@ mod tests {
     #[test]
     fn a_write_that_fails_inside_metal_loses_nothing() {
         skip_under_validation!();
+        // (the failure is made by a read-only directory, which does not stop a process that may write anywhere)
+        if !a_read_only_directory_stops_writes() {
+            return;
+        }
         let dir = TempDir::new("fails-in-metal");
         let device = device();
         let (first, second) = two_batches();
@@ -1672,6 +1821,7 @@ mod tests {
     #[test]
     fn a_write_that_cannot_replace_the_file_loses_nothing() {
         skip_under_validation!();
+        // (no permission is involved: a directory with something in it cannot be replaced by a file, whoever asks)
         let dir = TempDir::new("cannot-replace");
         let device = device();
         let (first, second) = two_batches();
@@ -1782,5 +1932,211 @@ mod tests {
             None,
             "returns, does not wait"
         );
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Whether making a directory read-only keeps this process from writing to it. It does not for a process
+    /// that may write anywhere (root): the tests that make a write fail that way have nothing to test there,
+    /// and say so.
+    fn a_read_only_directory_stops_writes() -> bool {
+        let dir = TempDir::new("read-only-probe");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        set_mode(&dir.0, 0o555);
+        let stops = std::fs::write(dir.0.join("probe"), b"x").is_err();
+        set_mode(&dir.0, 0o755);
+        if !stops {
+            eprintln!("skipped: this process can write to a read-only directory");
+        }
+        stops
+    }
+
+    /// A write that fails because its directory cannot be made leaves no timer behind. The writer thread writes
+    /// the caches that are due, so a cache that is due again at once after a failure is tried again at once,
+    /// for as long as the cause lasts (a directory that stays read-only, a disk that stays full): that kept a
+    /// core busy and printed 14,500 lines a second.
+    #[test]
+    fn a_failed_write_is_not_due_again_at_once() {
+        if !a_read_only_directory_stops_writes() {
+            return;
+        }
+        let dir = TempDir::new("not-due-again");
+        let device = device();
+        let library = Kernels::new().load_library(&device, Source::Unary).unwrap();
+        let function = library.get_function("cos_f32", None).unwrap();
+        let cache = PipelineCache::open(&device, &dir.0, "test").unwrap();
+        // (the writer thread, which comes for the pipeline when it is due, fails the same way as the flush below)
+        set_mode(&dir.0, 0o555);
+        cache.pipeline(&device, &function).unwrap();
+        {
+            // added a long time ago: due, as it is when the writer thread comes for it
+            let mut pending = lock(&cache.inner.pending);
+            assert_eq!(pending.unwritten, 1);
+            let long_ago = Instant::now() - Duration::from_secs(10);
+            pending.first_unwritten = Some(long_ago);
+            pending.last_added = Some(long_ago);
+        }
+        let failed = cache.flush();
+        let due = cache.inner.due();
+        set_mode(&dir.0, 0o755);
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            due.is_none_or(|due| due > Instant::now()),
+            "due again at once: {due:?}"
+        );
+        // Nothing is lost: the pipeline is written by the next write that is asked for, or by the writer thread,
+        // which may have decided to come for it (the timer was in the past) before the failure took the timer away
+        // and writes it as soon as the directory can be written again.
+        cache.flush().unwrap();
+        assert_eq!(cache.stats().writes, 1);
+        cache.close().unwrap();
+    }
+
+    /// The writer thread tells a failure that goes on once for a cache (the message of a write that cannot make
+    /// its directory is the same at every try), and tells it again when it comes back after a write that worked.
+    #[test]
+    fn the_writer_thread_tells_a_failure_that_goes_on_once() {
+        if !a_read_only_directory_stops_writes() {
+            return;
+        }
+        let dir = TempDir::new("told-once");
+        let device = device();
+        let library = Kernels::new().load_library(&device, Source::Unary).unwrap();
+        let function = library.get_function("cos_f32", None).unwrap();
+        let cache = PipelineCache::open(&device, &dir.0, "test").unwrap();
+        // (a pipeline that is counted and has no time of addition is not due: the writer thread leaves the cache
+        // alone, and the calls below are the only writes)
+        let count_one = || lock(&cache.inner.pending).unwritten = 1;
+        set_mode(&dir.0, 0o555);
+        count_one();
+        let line = cache
+            .inner
+            .write_in_background()
+            .expect("the first failure is told");
+        assert!(
+            line.starts_with("candle-metal: ") && line.contains("Permission denied"),
+            "{line}"
+        );
+        // the same failure again and again: not told, and nothing was written
+        for _ in 0..3 {
+            assert_eq!(cache.inner.write_in_background(), None);
+        }
+        assert_eq!(cache.stats().writes, 0);
+        // a message that is not the one that was told is told
+        *lock(&cache.inner.reported) = Some("candle-metal: another failure".to_string());
+        assert_eq!(cache.inner.write_in_background().as_deref(), Some(&*line));
+        assert_eq!(cache.inner.write_in_background(), None);
+        // a write that worked ends the failure (the pipeline is written by the flush, or by the writer thread
+        // when it comes for it first)
+        set_mode(&dir.0, 0o755);
+        cache.pipeline(&device, &function).unwrap();
+        cache.flush().unwrap();
+        assert_eq!(cache.stats().writes, 1);
+        // and the same failure is told again when it comes back
+        set_mode(&dir.0, 0o555);
+        count_one();
+        let again = cache.inner.write_in_background();
+        set_mode(&dir.0, 0o755);
+        assert_eq!(again.as_deref(), Some(&*line));
+    }
+
+    /// CPU time of this process in nanoseconds (`CLOCK_PROCESS_CPUTIME_ID`).
+    fn process_cpu_ns() -> u64 {
+        extern "C" {
+            fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+        }
+        unsafe { clock_gettime_nsec_np(12) }
+    }
+
+    /// The writer thread does not spin on a directory that cannot be written, as a process: it is run in a
+    /// process of its own (the writer thread of this process belongs to every test) with one cache whose
+    /// directory is read-only, one pipeline to write, and a window of two and a half seconds in which the
+    /// writer thread is watched. On the unfixed code it went round its loop tens of thousands of times in
+    /// such a window, using 0.9 of a core (the passes are what is asserted: they do not depend on how much CPU
+    /// time a loaded machine gives the thread, the CPU time is a second check).
+    #[test]
+    fn a_directory_that_cannot_be_written_does_not_keep_the_writer_thread_busy() {
+        if !a_read_only_directory_stops_writes() {
+            return;
+        }
+        let dir = TempDir::new("spin");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pipeline_cache::tests::spin_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CANDLE_METAL_SPIN_CHILD_DIR", &dir.0)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let report = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(output.status.success(), "{report}");
+        let number = |key: &str| -> u64 {
+            let value = stdout.lines().find_map(|line| line.strip_prefix(key));
+            value
+                .unwrap_or_else(|| panic!("no {key:?} in the output of the child: {report}"))
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let (passes, cpu_ms) = (number("WRITER_PASSES "), number("CPU_MS "));
+        eprintln!(
+            "[writer thread, directory read-only, 2.5 s] {passes} passes, {cpu_ms} ms of CPU"
+        );
+        assert!(
+            passes <= 10,
+            "the writer thread spins: {passes} passes in 2.5 s: {report}"
+        );
+        assert!(
+            cpu_ms < 500,
+            "the writer thread spins: {cpu_ms} ms of CPU in 2.5 s: {report}"
+        );
+        // The write was tried and failed, once, and the failure was told.
+        let told = stderr
+            .lines()
+            .filter(|line| line.starts_with("candle-metal: "))
+            .count();
+        assert_eq!(told, 1, "{report}");
+    }
+
+    /// The child process of the test above.
+    #[test]
+    #[ignore = "run by a_directory_that_cannot_be_written_does_not_keep_the_writer_thread_busy in a child process"]
+    fn spin_child() {
+        let Some(dir) = std::env::var_os("CANDLE_METAL_SPIN_CHILD_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let device = device();
+        let (first, second) = two_batches();
+        let kernels = Kernels::new();
+        kernels.enable_pipeline_cache(&device, Some(dir)).unwrap();
+        // the first batch is in the file, and no write is going on
+        load_all(&kernels, &device, &first);
+        assert!(kernels.flush_pipeline_cache().is_ok());
+        let written = kernels.pipeline_cache_stats().unwrap().writes;
+        assert!(written >= 1);
+        set_mode(dir, 0o555);
+        // a pipeline that is not in the file: the writer thread comes for it 300 ms later and cannot make the
+        // directory of its write
+        load_all(&kernels, &device, &second[..1]);
+        let (passes, cpu) = (WRITER_PASSES.load(Ordering::Relaxed), process_cpu_ns());
+        std::thread::sleep(Duration::from_millis(2500));
+        let passes = WRITER_PASSES.load(Ordering::Relaxed) - passes;
+        let cpu = process_cpu_ns() - cpu;
+        set_mode(dir, 0o755);
+        assert_eq!(kernels.pipeline_cache_stats().unwrap().writes, written);
+        println!("WRITER_PASSES {passes}");
+        println!("CPU_MS {}", cpu / 1_000_000);
+        // the next write that is asked for writes it
+        assert!(kernels.flush_pipeline_cache().unwrap());
     }
 }
