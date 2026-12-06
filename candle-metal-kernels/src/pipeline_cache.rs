@@ -2029,10 +2029,17 @@ mod tests {
         *lock(&cache.inner.reported) = Some("candle-metal: another failure".to_string());
         assert_eq!(cache.inner.write_in_background().as_deref(), Some(&*line));
         assert_eq!(cache.inner.write_in_background(), None);
-        // a write that worked ends the failure (the pipeline is written by the flush, or by the writer thread
-        // when it comes for it first)
+        // a write that worked ends the failure
         set_mode(&dir.0, 0o755);
         cache.pipeline(&device, &function).unwrap();
+        {
+            // (the addition set a timer and woke the writer thread: with no timer it does not come for this cache, and
+            // cannot tell a failure of its own below)
+            let mut pending = lock(&cache.inner.pending);
+            pending.first_unwritten = None;
+            pending.last_added = None;
+        }
+        // (written by this flush, or by the writer thread if it came for the pipeline before the timer went)
         cache.flush().unwrap();
         assert_eq!(cache.stats().writes, 1);
         // and the same failure is told again when it comes back
