@@ -109,6 +109,35 @@ mod metal {
         Ok(())
     }
 
+    /// A read that is dropped before it is waited for loses its values and nothing else: the copy it started
+    /// goes on in the queue and the memory it wrote is not handed to later work before the work in front of it
+    /// has run (the buffers of results that are dropped are recycled by the allocator at once).
+    #[test]
+    fn a_read_that_is_dropped_corrupts_nothing() -> Result<()> {
+        let (device, _) = metal()?;
+        let mut expected = Vec::new();
+        let mut later = Vec::new();
+        for i in 0..300usize {
+            let x = Tensor::from_vec(values(512), 512, &device)?.affine(1.0, i as f64)?;
+            // dropped at once: nobody ever waits for it
+            drop(x.to_vec1_async::<f32>()?);
+            drop(x);
+            // fresh tensors of the same size class, which may take the buffers that were just given back
+            let y = Tensor::from_vec(values(512), 512, &device)?.affine(2.0, i as f64)?;
+            expected.push(
+                values(512)
+                    .iter()
+                    .map(|v| v * 2.0 + i as f32)
+                    .collect::<Vec<f32>>(),
+            );
+            later.push(y);
+        }
+        for (y, want) in later.iter().zip(&expected) {
+            assert_eq!(&y.to_vec1::<f32>()?, want);
+        }
+        Ok(())
+    }
+
     /// A handle of nothing is complete, and a handle can be cloned and asked from any thread.
     #[test]
     fn a_handle_of_idle_device_work_is_complete() -> Result<()> {
