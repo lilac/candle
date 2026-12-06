@@ -43,11 +43,12 @@
 use anyhow::{bail, Result};
 use candle_metal_kernels::metal::{CommandBuffer, Device};
 use candle_metal_kernels::{
-    affine_fused_matmul_supported, affine_matmul_t_kernel_name, affine_matmul_t_workspace_bytes,
-    call_affine_dequantize, call_affine_gather_dequantize, call_affine_matmul_t,
-    call_affine_matmul_t_fused, call_affine_matmul_t_rows, call_binary_contiguous, call_rms_norm,
-    call_unary_contiguous, unary, AffineAct, AffineFusion, AffineFusionArgs, AffineQuantSpec,
-    BufferOffset, DType, Kernels, RESOURCE_OPTIONS,
+    affine_fused_matmul_kernel_name, affine_fused_matmul_supported, affine_matmul_t_kernel_name,
+    affine_matmul_t_workspace_bytes, call_affine_dequantize, call_affine_gather_dequantize,
+    call_affine_matmul_t, call_affine_matmul_t_fused, call_affine_matmul_t_rows,
+    call_binary_contiguous, call_rms_norm, call_unary_contiguous, set_few_override, unary,
+    AffineAct, AffineFusion, AffineFusionArgs, AffineQuantSpec, BufferOffset, DType, FewOverride,
+    Kernels, RESOURCE_OPTIONS,
 };
 use clap::Parser;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
@@ -85,6 +86,12 @@ struct Args {
     /// `gated_norm`, `bias_gelu`.
     #[arg(long, default_value = "norm,residual,gated,gated_norm,bias_gelu")]
     fusions: String,
+    /// Variants of the few-vector kernel timed by `--op fused` next to the planner's choice and the
+    /// separate kernels, comma separated: `RxS` is the kernel with `R` columns of the result per
+    /// simdgroup and `S` simdgroups per threadgroup, `off` the planner without the few-vector kernel
+    /// (the simdgroup-matrix and accelerator kernels it chose before there was one).
+    #[arg(long, default_value = "")]
+    few: String,
     /// Numbers of rows looked up by `gather` and scored by `rows`.
     #[arg(long, default_value = "1,16,64,512,2000")]
     ids: String,
@@ -523,6 +530,7 @@ fn run_fused_op(
     for name in args.fusions.split(',') {
         let none = AffineFusion::default();
         let fusion = match name {
+            "none" => none,
             "norm" => AffineFusion { norm: true, ..none },
             "bias" => AffineFusion { bias: true, ..none },
             "residual" => AffineFusion {
@@ -562,20 +570,44 @@ fn run_fused_op(
             } else {
                 None
             };
-            // `variant` 0: fused kernel, 1: separate kernels, one command buffer of each after the other.
-            let mut gpus: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+            // `variant` 0: fused kernel, 1: separate kernels, 2 and more: the few-vector kernel in the
+            // shapes of `--few`, one command buffer of each after the other.
+            let few: Vec<(String, FewOverride)> = args
+                .few
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    if s == "off" {
+                        return (s.to_string(), FewOverride::Off);
+                    }
+                    let (r, g) = s.split_once('x').expect("RxS or off");
+                    (
+                        s.to_string(),
+                        FewOverride::Shape {
+                            r: r.parse().unwrap(),
+                            nsg: g.parse().unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let mut gpus: Vec<Vec<f64>> = vec![Vec::new(); 2 + few.len()];
             let warm_until = Instant::now() + Duration::from_millis(args.warmup_ms);
             let mut rep = 0usize;
             while gpus[0].len() < args.reps {
                 let measuring = rep >= 20 && Instant::now() >= warm_until;
                 rep += 1;
                 for (variant, samples) in gpus.iter_mut().enumerate() {
+                    set_few_override(
+                        variant
+                            .checked_sub(2)
+                            .map_or(FewOverride::Planner, |i| few[i].1),
+                    );
                     let cb = CommandBuffer::new(queue.commandBuffer().expect("command buffer"));
                     let encoder = cb.compute_command_encoder_no_fence();
                     for i in 0..args.chain {
                         let (w, s, b) = &weights[i % weights.len()];
                         let (x, y) = (&acts[i % 2], &acts[(i + 1) % 2]);
-                        if variant == 0 {
+                        if variant != 1 {
                             let fargs = AffineFusionArgs {
                                 norm_weight: fusion.norm.then(|| at(&norm_weight)),
                                 norm_eps: 1e-6,
@@ -725,16 +757,26 @@ fn run_fused_op(
                     }
                 }
             }
+            set_few_override(FewOverride::Planner);
             for (variant, gpu) in gpus.iter_mut().enumerate() {
                 println!(
-                    "{{\"op\":\"fused\",\"fusion\":\"{name}\",\"how\":\"{}\",\"n\":{n},\"k\":{k},\"m\":{m},\"bits\":{},\"group\":{},\"dtype\":\"{}\",\"chain\":{},\"gpu_us\":{:.2},\"gpu_p10_us\":{:.2}}}",
-                    if variant == 0 { "fused" } else { "separate" },
+                    "{{\"op\":\"fused\",\"fusion\":\"{name}\",\"how\":\"{}\",\"kernel\":\"{}\",\"n\":{n},\"k\":{k},\"m\":{m},\"bits\":{},\"group\":{},\"dtype\":\"{}\",\"chain\":{},\"gpu_us\":{:.2},\"gpu_p10_us\":{:.2},\"gpu_min_us\":{:.2}}}",
+                    match variant {
+                        0 => "fused".to_string(),
+                        1 => "separate".to_string(),
+                        v => format!("few{}", few[v - 2].0),
+                    },
+                    if variant == 1 { "-".to_string() } else {
+                        set_few_override(variant.checked_sub(2).map_or(FewOverride::Planner, |i| few[i].1));
+                        affine_fused_matmul_kernel_name(device, spec, (m, n, k), &fusion).to_string()
+                    },
                     args.bits,
                     args.group,
                     args.dtype,
                     args.chain,
                     quantile(gpu, 0.5),
-                    quantile(gpu, 0.1)
+                    quantile(gpu, 0.1),
+                    quantile(gpu, 0.0)
                 );
             }
         }

@@ -10,6 +10,7 @@ use core::ffi::c_void;
 use half::{bf16, f16};
 use std::sync::Arc;
 
+mod few;
 mod nax_bounds;
 
 fn device() -> Device {
@@ -1152,33 +1153,48 @@ fn reference_fused(
     let mut want = vec![0f64; m * n_out];
     let mut err = vec![0f64; m * n_out];
     let depth = (q.spec.group_size / 8 + k / q.spec.group_size + 8) as f64;
-    for mi in 0..m {
-        let xr = &p.x[mi * k..(mi + 1) * k];
-        let xn: Vec<f64> = if fusion.norm {
-            let ms = xr.iter().map(|v| v * v).sum::<f64>() / k as f64;
-            let inv = 1.0 / (ms + f64::from(p.eps)).sqrt();
-            xr.iter()
-                .zip(&p.norm_weight)
-                .map(|(v, w)| v * inv * w)
-                .collect()
-        } else {
-            xr.to_vec()
-        };
-        let dot = |row: usize| -> (f64, f64) {
-            let mut y = 0.0;
-            let mut budget = 0.0;
-            for (i, xv) in xn.iter().enumerate() {
+    // The normalized activations of every row, and the dequantized rows of the matrix (and their absolute
+    // values) once for all the activation rows.
+    let xns: Vec<Vec<f64>> = (0..m)
+        .map(|mi| {
+            let xr = &p.x[mi * k..(mi + 1) * k];
+            if fusion.norm {
+                let ms = xr.iter().map(|v| v * v).sum::<f64>() / k as f64;
+                let inv = 1.0 / (ms + f64::from(p.eps)).sqrt();
+                xr.iter()
+                    .zip(&p.norm_weight)
+                    .map(|(v, w)| v * inv * w)
+                    .collect()
+            } else {
+                xr.to_vec()
+            }
+        })
+        .collect();
+    let dequantized = |row: usize| -> (Vec<f64>, Vec<f64>) {
+        (0..k)
+            .map(|i| {
                 let w = q.scale(row, i) * q.q(row, i) as f64 + q.bias(row, i);
                 let wabs = q.scale(row, i).abs() * q.q(row, i) as f64 + q.bias(row, i).abs();
-                y += xv * w;
-                budget += xv.abs() * wabs;
-            }
-            (y, (depth * 2f64.powi(-24) + weight_rounding) * budget)
-        };
-        for c in 0..n_out {
-            let (mut v, mut e) = dot(c);
-            if gated {
-                let (u, eu) = dot(n_out + c);
+                (w, wabs)
+            })
+            .unzip()
+    };
+    for c in 0..n_out {
+        let gate_row = dequantized(c);
+        let up_row = gated.then(|| dequantized(n_out + c));
+        for (mi, xn) in xns.iter().enumerate() {
+            let dot = |(w, wabs): &(Vec<f64>, Vec<f64>)| -> (f64, f64) {
+                let mut y = 0.0;
+                let mut budget = 0.0;
+                for (i, xv) in xn.iter().enumerate() {
+                    y += xv * w[i];
+                    budget += xv.abs() * wabs[i];
+                }
+                (y, (depth * 2f64.powi(-24) + weight_rounding) * budget)
+            };
+            let (mut v, mut e) = dot(&gate_row);
+            if let Some(up_row) = &up_row {
+                let (u, eu) = dot(up_row);
                 // d(silu(g) * u) = silu'(g) u dg + silu(g) du, |silu'| <= 1.1.
                 e = 1.1 * u.abs() * e + silu(v).abs() * eu;
                 v = silu(v) * u;
@@ -1557,7 +1573,7 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
         // apply to that one)
         for (n, k) in [(96usize, 128usize), (128, 192)] {
             let q = HostQ::random(&mut rng, spec, n, k);
-            for m in [1usize, 2, 4, 8, 17, 33, 49, 64, 100] {
+            for m in [1usize, 2, 3, 4, 8, 17, 33, 49, 64, 100] {
                 for fusion in fusions() {
                     let gated = fusion.act == AffineAct::GatedSilu;
                     let n_out = fusion.out_columns(n);
@@ -1582,6 +1598,14 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
                             wk: 8,
                             bn: if gated { 16 } else { 8 },
                             tm: m.div_ceil(8),
+                        }));
+                    }
+                    // (the few-vector kernel with every fusion and every buffer a fusion adds)
+                    if m <= 3 {
+                        plans.push(Some(Plan::Few {
+                            mt: m,
+                            r: 1,
+                            nsg: 2,
                         }));
                     }
                     if nax_in_use(&device) {
@@ -1622,7 +1646,7 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
             }
         }
     }
-    // (3240 products with the accelerators, 564 without: only the simdgroup-matrix kernels)
+    // (about 3800 products with the accelerators, 800 without: only the simdgroup-matrix and few-vector kernels)
     assert!(
         products > if nax_in_use(&device) { 3000 } else { 500 },
         "{products}"
@@ -1716,9 +1740,12 @@ fn fused_norm_of_activations_beyond_the_range_of_the_dtype() {
         let q = HostQ::random(&mut rng, spec, n, k);
         // (the f16 rows are the ones that matter: fewer for the dtypes that cannot overflow)
         let (case_ids, row_counts): (&[usize], &[usize]) = if dtype == DType::F16 {
-            (&[0, 1, 2, 3, 4, 5, 6], &[1, 4, 8, 16, 17, 24, 48, 100])
+            (
+                &[0, 1, 2, 3, 4, 5, 6],
+                &[1, 2, 3, 4, 8, 16, 17, 24, 48, 100],
+            )
         } else {
-            (&[2, 5], &[8, 100])
+            (&[2, 5], &[1, 3, 8, 100])
         };
         for &case in case_ids {
             let (rows, norm_weight, eps) = all_cases[case];
@@ -1759,6 +1786,15 @@ fn fused_norm_of_activations_beyond_the_range_of_the_dtype() {
                             }
                             plans.push(Some(Plan::Nax { wk, bn }));
                         }
+                    }
+                    // The few-vector kernel by name for the rows it takes with every fusion (the host chooses it
+                    // for one row, and for two and three without the norm and the gated activation).
+                    if m <= 3 {
+                        plans.push(Some(Plan::Few {
+                            mt: m,
+                            r: 1,
+                            nsg: 2,
+                        }));
                     }
                     if plans.is_empty() {
                         // (more rows than the simdgroup-matrix kernel takes, and no accelerators here)

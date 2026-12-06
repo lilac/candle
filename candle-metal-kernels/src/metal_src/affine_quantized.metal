@@ -1626,6 +1626,230 @@ instantiate_qmv_wide(7)
 instantiate_qmv_wide(8)
 
 ///////////////////////////////////////////////////////////////////////////////
+// Matrix-vector products for one to four vectors with the work of a decode step fused around
+///////////////////////////////////////////////////////////////////////////////
+
+// The 8 values `i .. i + 8` (`i` a multiple of 8) of a chunk of 32 values held in the BITS words `wq`,
+// as floats.
+METAL_FUNC void chunk_values8(const thread uint* wq, int i, thread float* q) {
+AFFINE_UNROLL
+  for (int j = 0; j < 8; j++) {
+    const int bit = (i + j) * BITS;
+    const int wi = bit / 32;
+    const int sh = bit % 32;
+    uint v = wq[wi] >> sh;
+    if (sh + BITS > 32) {
+      v |= wq[wi + 1] << (32 - sh);
+    }
+    q[j] = float(v & ((1u << BITS) - 1));
+  }
+}
+
+// y[m, c] for `MT` activation rows (`M <= MT` of them are used) and the output columns `c` of a
+// quantized matrix `W[N, K]`, with the work of `AffineFusion` around the product (the function constants
+// `fuse_norm`, `fuse_act`, `fuse_bias`, `fuse_res`, see `affine_qmv_mma`).
+//
+// A simdgroup produces `R` consecutive output columns (the gated activation: `R` columns of the result, the
+// gate row and the up row `N / 2` rows further of each of them) for all the activation rows, and the
+// threadgroup has `NSG` simdgroups. The 32 lanes of a simdgroup take consecutive chunks of 32 values of K
+// (a lane loads the BITS words of a chunk of a row with one or two wide loads, the same chunk of the
+// activations and of the norm weight with vector loads), so K can be any multiple of the group size.
+// Everything is accumulated in float: the norm is not applied to the activations, the sum of their squares is
+// accumulated on the way next to the products with `x * norm_weight` and the sum of every output is scaled by
+// `rsqrt(sum / K + eps)` at the end, so that no rounded intermediate depends on the size of the activations.
+// grid = (ceil(N_OUT / (R * NSG)), 1, 1), threadgroup = (32 * NSG, 1, 1).
+template <int MT, int R, int NSG>
+[[kernel]] void affine_qmv_few(
+    const device uint32_t* w [[buffer(0)]],
+    const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    device T* y [[buffer(4)]],
+    const constant int& K [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& M [[buffer(7)]],
+    AFFINE_FUSION_ARGS,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int RW = 2 * R;
+  const bool gated = fuse_act == 1;
+  const int n_out = gated ? N / 2 : N;
+  const int col0 = (int(tid.x) * NSG + int(simd_gid)) * R;
+  if (col0 >= n_out) {
+    return;
+  }
+  const int chunks = K / 32;
+  const int words_per_row = K * BITS / 32;
+  const int groups_per_row = K / GROUP_SIZE;
+
+  const device uint* wp[RW];
+  const device S* sp[RW];
+  const device S* bp[RW];
+AFFINE_UNROLL
+  for (int r = 0; r < R; r++) {
+    const int c = min(col0 + r, n_out - 1);
+    wp[r] = w + (size_t)c * words_per_row;
+    sp[r] = scales + (size_t)c * groups_per_row;
+    bp[r] = biases + (size_t)c * groups_per_row;
+    // The up row of the same column (read only by the gated activation).
+    wp[R + r] = w + (size_t)(c + n_out) * words_per_row;
+    sp[R + r] = scales + (size_t)(c + n_out) * groups_per_row;
+    bp[R + r] = biases + (size_t)(c + n_out) * groups_per_row;
+  }
+
+  float acc[MT][RW];
+  float sq[MT];
+AFFINE_UNROLL
+  for (int m = 0; m < MT; m++) {
+    sq[m] = 0;
+AFFINE_UNROLL
+    for (int rr = 0; rr < RW; rr++) {
+      acc[m][rr] = 0;
+    }
+  }
+
+  for (int c = simd_lid; c < chunks; c += SIMD_SIZE) {
+    const int g = (c * 32) / GROUP_SIZE;
+    uint wq[RW][BITS];
+    float sc[RW];
+    float bi[RW];
+AFFINE_UNROLL
+    for (int rr = 0; rr < RW; rr++) {
+      if (rr < R || gated) {
+        load_chunk(wp[rr] + c * BITS, wq[rr]);
+        sc[rr] = float(sp[rr][g]);
+        bi[rr] = float(bp[rr][g]);
+      }
+    }
+    float part[MT][RW];
+    float sumx[MT];
+AFFINE_UNROLL
+    for (int m = 0; m < MT; m++) {
+      sumx[m] = 0;
+AFFINE_UNROLL
+      for (int rr = 0; rr < RW; rr++) {
+        part[m][rr] = 0;
+      }
+    }
+AFFINE_UNROLL
+    for (int i = 0; i < 32; i += 8) {
+      vec<T, 8> nw;
+      if (fuse_norm) {
+        nw = *(const device vec<T, 8>*)(norm_w + c * 32 + i);
+      }
+      float xv[MT][8];
+AFFINE_UNROLL
+      for (int m = 0; m < MT; m++) {
+        const vec<T, 8> t =
+            *(const device vec<T, 8>*)(x + (size_t)min(m, M - 1) * K + c * 32 + i);
+AFFINE_UNROLL
+        for (int j = 0; j < 8; j++) {
+          float v = float(t[j]);
+          if (fuse_norm) {
+            sq[m] = fma(v, v, sq[m]);
+            v *= float(nw[j]);
+          }
+          xv[m][j] = v;
+          sumx[m] += v;
+        }
+      }
+AFFINE_UNROLL
+      for (int rr = 0; rr < RW; rr++) {
+        if (rr < R || gated) {
+          float q[8];
+          chunk_values8(wq[rr], i, q);
+AFFINE_UNROLL
+          for (int j = 0; j < 8; j++) {
+AFFINE_UNROLL
+            for (int m = 0; m < MT; m++) {
+              part[m][rr] = fma(q[j], xv[m][j], part[m][rr]);
+            }
+          }
+        }
+      }
+    }
+AFFINE_UNROLL
+    for (int m = 0; m < MT; m++) {
+AFFINE_UNROLL
+      for (int rr = 0; rr < RW; rr++) {
+        if (rr < R || gated) {
+          acc[m][rr] += sc[rr] * part[m][rr] + bi[rr] * sumx[m];
+        }
+      }
+    }
+  }
+
+  float inv_rms[MT];
+AFFINE_UNROLL
+  for (int m = 0; m < MT; m++) {
+    inv_rms[m] = 1.0f;
+    if (fuse_norm) {
+      inv_rms[m] = rsqrt(simd_sum(sq[m]) / float(K) + norm_eps);
+    }
+AFFINE_UNROLL
+    for (int rr = 0; rr < RW; rr++) {
+      if (rr < R || gated) {
+        acc[m][rr] = simd_sum(acc[m][rr]);
+      }
+    }
+  }
+  if (simd_lid == 0) {
+AFFINE_UNROLL
+    for (int m = 0; m < MT; m++) {
+      if (m < M) {
+AFFINE_UNROLL
+        for (int r = 0; r < R; r++) {
+          const int col = col0 + r;
+          if (col < n_out) {
+            float out = acc[m][r] * inv_rms[m];
+            if (gated) {
+              out = affine_silu(out) * (acc[m][R + r] * inv_rms[m]);
+            } else {
+              if (fuse_bias) {
+                out += float(bias_v[col]);
+              }
+              if (fuse_act == 2) {
+                out = 0.5f * out * (1.0f + affine_erf(out * 0.70710678118654752f));
+              } else if (fuse_act == 3) {
+                out = affine_silu(out);
+              }
+            }
+            if (fuse_res) {
+              out += float(res[(size_t)m * n_out + col]);
+            }
+            y[(size_t)m * n_out + col] = static_cast<T>(out);
+          }
+        }
+      }
+    }
+  }
+}
+
+#define instantiate_qmv_few(mt, r, nsg)                                                    \
+  template [[host_name("affine_qmv_few_m" #mt "_r" #r "_s" #nsg)]] [[kernel]] decltype( \
+      affine_qmv_few<mt, r, nsg>) affine_qmv_few<mt, r, nsg>;
+
+// One column of the result per simdgroup, two simdgroups per threadgroup for one to three vectors (the shapes
+// the host uses; the benchmarks compared the others, which AFFINE_EXPLORE_INSTANCES compiles as well).
+instantiate_qmv_few(1, 1, 2)
+instantiate_qmv_few(2, 1, 2)
+instantiate_qmv_few(3, 1, 2)
+#ifdef AFFINE_EXPLORE_INSTANCES
+instantiate_qmv_few(1, 1, 1)
+instantiate_qmv_few(1, 1, 4)
+instantiate_qmv_few(1, 2, 1)
+instantiate_qmv_few(1, 2, 2)
+instantiate_qmv_few(1, 2, 4)
+instantiate_qmv_few(1, 4, 1)
+instantiate_qmv_few(1, 4, 2)
+instantiate_qmv_few(2, 2, 2)
+instantiate_qmv_few(3, 2, 2)
+instantiate_qmv_few(4, 1, 2)
+instantiate_qmv_few(4, 2, 2)
+#endif
+
+///////////////////////////////////////////////////////////////////////////////
 // Matrix-matrix product for larger M (tile kernels with simdgroup matrices)
 ///////////////////////////////////////////////////////////////////////////////
 
