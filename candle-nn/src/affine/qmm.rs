@@ -12,10 +12,48 @@
 //!
 //! Parts of the design (factored dot product, group-wise processing) follow the MLX CPU and Metal
 //! quantized kernels (MIT License, Copyright (c) 2023-2026 Apple Inc.).
+//!
+//! # What the products gained, measured
+//!
+//! On an Apple M5 Max (6 performance + 12 efficiency cores, AC power) against the code before the
+//! series (df6b4f4d: the same function on the 18 threads of rayon). "In-process" means the
+//! versions ran alternately in one process, so that whatever else the machine did hit them alike;
+//! a ratio of the best numbers of separate runs, or of numbers from rounds that the machine
+//! loaded differently, is not one (the figures of the first message of the wide plan were, and
+//! are withdrawn: a kernel sum 1.5 times faster, an audio tower 1.4 times faster, a tagger 1.5
+//! times faster).
+//! * The steps of the Pinyin model (half precision, 1 to 12 rows) on 6 threads, best p10 of
+//!   several runs (independent re-review): one row 5.36 -> 1.98 ms, 8 rows with different parents
+//!   15.1 -> 8.35 ms, 12 rows 22.7 -> 12.3 ms; a sentence of the beam search p50 566 -> 293 ms on
+//!   6 threads and 812 -> 292 ms on the default threads.
+//! * The big f32 products of a prefill, a tagger and an audio encoder (the 11 shapes of the
+//!   rewrite, tagger and encoder models at 64, 128 and 208 rows, 33 cells, the sum of the p10 of
+//!   the cells, in-process): 1.19, 1.23 and 1.21 times faster than before in the three sessions of
+//!   the re-review, 1.23 times (160.8 -> 130.6 ms) in a session of this branch's author (quiet,
+//!   AC power; load 3 at the start); the series without the wide plan was 1.5 to 1.65 times
+//!   *slower* than before at these sizes (1.6 times, 258.1 ms, in that session), which the wide
+//!   plan fixes.
+//! * The products of one row of the heads of the language models (151936 x 2048 with 4 bits,
+//!   51648 x 2048 with 6, 51648 x 1024 with 8), in-process: equal to before the series (1.0 times,
+//!   plus or minus 0.05), against 1.2 to 2.9 times slower without the wide plan.
+//! * The time to the first token of the rewrite model (prompts of 128 tokens, f32, p50), a
+//!   quiet-machine pair of the re-review: 834 -> 646 ms (1.29 times); two further rounds at a
+//!   load of about 20: 0.95 and 0.89 of the time before. A decode step of that model: 44.7 ->
+//!   26.7 ms per token in the quiet pair.
+//! * The edit tagger (f32, p50 per call, the best of several rounds at a load of 15 to 35, the
+//!   re-review): 128 tokens 83.5 -> 71.9 ms (1.16 times), 47 tokens 36.5 -> 29.5 ms (1.24
+//!   times), 256 tokens the same as before (0.9 to 1.05 times the time).
+//! * The audio tower on a clip of 15 s: the same as before. Medians of 5 or 6 runs each on a
+//!   loaded machine (the re-review): the 0.6B voice pack 378 ms before the series and 388 ms now,
+//!   the 1.7B pack 637 and 639 ms.
 
 use super::cpu::CpuQ;
 use super::format::{dispatch_bits, unpack32, FloatElem, CHUNK};
-use crate::par::{parallel_for, parallel_ranges, rayon_ranges, threads, wide_threads, SharedMut};
+#[cfg(test)]
+use crate::par::WIDE_LIMIT_NS;
+use crate::par::{
+    parallel_for, parallel_ranges, rayon_ranges, threads, wide_limit_ns, wide_threads, SharedMut,
+};
 use candle::Result;
 use std::sync::OnceLock;
 
@@ -344,31 +382,8 @@ const NS_PER_BYTE: f64 = 0.1;
 /// The least time of work worth a thread: the start and the end of a job on the pool cost a few
 /// microseconds.
 const MIN_THREAD_NS: f64 = 6_000.0;
-/// Time of a product for one core, in nanoseconds (as the kernel that runs it takes it), from
-/// which it runs on every core (the global rayon pool) instead of the barrier pool, when there are
-/// more cores than the pool has threads (the performance cores of a CPU that has other cores
-/// too). The pool is for the products of a model step, a few hundred microseconds: its threads
-/// spin and answer within microseconds, but there are only a few of them. A product of
-/// milliseconds (a prefill, a long text, an audio encoder) is worth waking all the cores for: a
-/// fork/join of rayon with sleeping workers costs a few hundred microseconds (the workers wake
-/// one after the other), the work of the product spread over three times as many threads (of
-/// which two thirds are the slower cores) saves the more the longer it is, and the work stealing
-/// of rayon hands what a slower core or a core taken by the system leaves undone to the others.
-/// Measured on an Apple M5 Max (6 + 12 cores): the 3 ms are about where a product of the f32
-/// kernel starts to be faster on every core than on the pool in a model that runs many other
-/// operations in between, a product of 2 ms is not. `CANDLE_AFFINE_WIDE_NS` changes the limit
-/// (`0`: every product that is big enough for the pool, a huge number: none).
-const WIDE_NS: f64 = 3_000_000.0;
-
 fn wide_ns() -> f64 {
-    static LIMIT: OnceLock<f64> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("CANDLE_AFFINE_WIDE_NS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
-            .unwrap_or(WIDE_NS)
-    })
+    wide_limit_ns()
 }
 
 /// How a product is spread over the threads.
@@ -390,11 +405,57 @@ const WIDE_RANGES_PER_THREAD: usize = 8;
 /// multiply-accumulate (43 against 25 to 30 GMAC/s on one core).
 const FAST16_FACTOR: f64 = 0.6;
 
+/// What a [`plan`] depends on besides the product: the thread counts of the two pools and the size
+/// from which a product goes wide. The plan of the process takes them from [`Pools::current`]; the
+/// tests give the pools of other machines.
+#[derive(Clone, Copy)]
+pub(crate) struct Pools<'a> {
+    /// Threads of the barrier pool, the calling thread included.
+    pub pool: usize,
+    /// Threads of the rayon pool a wide product would run on (see [`wide_threads`]). Asked for
+    /// only when a product is big enough to go there: reading the size of the global pool of
+    /// rayon starts it.
+    pub wide: &'a dyn Fn() -> usize,
+    /// Time of a product for one core, in nanoseconds, from which it goes wide.
+    pub wide_ns: f64,
+}
+
+impl Pools<'static> {
+    /// The pools of this process.
+    pub(crate) fn current() -> Self {
+        Self {
+            pool: threads(),
+            wide: &wide_threads,
+            wide_ns: wide_ns(),
+        }
+    }
+}
+
 /// The plan for a product of `r` columns by `m` rows with `k` inputs of `bits` bits (`fast16`: on
 /// the half precision kernel): every thread of the pool must get at least [`MIN_THREAD_NS`] of
-/// work, and a product of [`WIDE_NS`] goes to rayon if that has more threads than the pool.
+/// work, and a product of [`WIDE_LIMIT_NS`] goes to rayon if that has more threads than the pool.
+///
+/// The time of a product is the larger of its arithmetic and of the time to read its weights
+/// (0.1 ns per byte), so a product of one row can be wide: the head of a language model (`n` in
+/// the tens of thousands, 4 to 8 bits) reads 50 to 150 MB, which is 5 to 15 ms for one core. On an
+/// Apple M5 Max (6 + 12 cores) the one-row heads of the rewrite model (151936 x 2048, 4 bits), of
+/// the 1.7B voice model (51648 x 2048, 6 bits) and of the 0.6B one (51648 x 1024, 8 bits) are wide
+/// (126 of 126 calls of a rewrite run), the projections of the layers of a one-row step (up to
+/// 12288 x 2048 with 4 bits, 1.3 ms) stay on the barrier pool.
 pub(crate) fn plan(r: usize, m: usize, k: usize, bits: usize, fast16: bool) -> Plan {
-    let t = threads();
+    plan_in(Pools::current(), r, m, k, bits, fast16)
+}
+
+/// [`plan`] for the given pools.
+pub(crate) fn plan_in(
+    pools: Pools,
+    r: usize,
+    m: usize,
+    k: usize,
+    bits: usize,
+    fast16: bool,
+) -> Plan {
+    let t = pools.pool;
     let macs = (r * m * k) as f64;
     let bytes = (r * k * bits / 8) as f64;
     let one_thread_ns = (macs * NS_PER_MAC).max(bytes * NS_PER_BYTE);
@@ -404,8 +465,8 @@ pub(crate) fn plan(r: usize, m: usize, k: usize, bits: usize, fast16: bool) -> P
     } else {
         one_thread_ns
     };
-    if real_ns >= wide_ns() && one_thread_ns >= MIN_THREAD_NS * t as f64 {
-        let w = wide_threads();
+    if real_ns >= pools.wide_ns && one_thread_ns >= MIN_THREAD_NS * t as f64 {
+        let w = (pools.wide)();
         if w > t {
             return Plan::Wide(r.div_ceil(w * WIDE_RANGES_PER_THREAD).clamp(4, 256).min(r));
         }
@@ -651,7 +712,12 @@ mod tests {
     }
 
     /// Inline, on the barrier pool and on rayon (with a range of columns that divides them evenly
-    /// or not) give the same bits, for every kernel.
+    /// or not) give the same bits, for every kernel and every kind of activations: f32, and half
+    /// precision values read by the FMLAL kernel where the CPU has it (the plan of a product with
+    /// those is computed with another time per multiply-accumulate, and no other test runs that
+    /// kernel under the wide plan on a machine whose rayon pool is not bigger than the barrier
+    /// pool); with all the weight rows and with a selection of them. The plans are forced, so
+    /// that the wide one, which a machine of this size would not choose, is tested everywhere.
     #[test]
     fn every_plan_gives_the_same_bits() {
         let mut rng = Rng(7);
@@ -670,60 +736,228 @@ mod tests {
             biases: FloatSlice::F32(&biases),
         };
         let x: Vec<f32> = (0..m * k).map(|_| rng.normal_f32()).collect();
-        let sumx = group_sums(&x, m, k, group);
-        let p = Problem {
-            q: &q,
-            x: &x,
-            x16: None,
-            sumx: &sumx,
-            m,
-            rows: None,
+        let selected: Vec<usize> = (0..n).rev().step_by(3).chain([5, 5, 0]).collect();
+        // (a pool of 3 threads: a wide product runs on the rayon pool the caller is in)
+        let small = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let check = |p: &Problem, label: &str| {
+            let r = p.rows.map_or(n, <[usize]>::len);
+            for kernel in test_kernels() {
+                let run = |plan: Plan| {
+                    let mut out = vec![0f32; m * r];
+                    // SAFETY: `out` has `m * r` elements.
+                    unsafe { qmm_planned(kernel, p, out.as_mut_ptr(), plan).unwrap() };
+                    out
+                };
+                let want = run(Plan::Inline);
+                for plan in [
+                    Plan::Pool,
+                    Plan::Wide(1),
+                    Plan::Wide(4),
+                    Plan::Wide(7),
+                    Plan::Wide(1000),
+                ] {
+                    assert_eq!(run(plan), want, "{label} {kernel:?} {plan:?}");
+                }
+                for plan in [Plan::Wide(3), Plan::Wide(16)] {
+                    let got = small.install(|| run(plan));
+                    assert_eq!(got, want, "{label} {kernel:?} {plan:?} on a pool of 3");
+                }
+            }
         };
-        for kernel in test_kernels() {
-            let run = |plan: Plan| {
-                let mut out = vec![0f32; m * n];
-                // SAFETY: `out` has `m * n` elements.
-                unsafe { qmm_planned(kernel, &p, out.as_mut_ptr(), plan).unwrap() };
-                out
+        let sumx = group_sums(&x, m, k, group);
+        for rows in [None, Some(&selected[..])] {
+            let p = Problem {
+                q: &q,
+                x: &x,
+                x16: None,
+                sumx: &sumx,
+                m,
+                rows,
             };
-            let want = run(Plan::Inline);
-            for plan in [
-                Plan::Pool,
-                Plan::Wide(1),
-                Plan::Wide(4),
-                Plan::Wide(7),
-                Plan::Wide(1000),
-            ] {
-                assert_eq!(run(plan), want, "{kernel:?} {plan:?}");
+            check(&p, &format!("f32 rows={}", rows.is_some()));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if super::super::qmm_neon_f16::available() {
+            use half::f16;
+            let h: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+            let xh: Vec<f32> = h.iter().map(|v| v.to_f32()).collect();
+            let bits16: Vec<u16> = h.iter().map(|v| v.to_bits()).collect();
+            let sumh = group_sums(&xh, m, k, group);
+            for rows in [None, Some(&selected[..])] {
+                let p = Problem {
+                    q: &q,
+                    x: &xh,
+                    x16: Some(&bits16),
+                    sumx: &sumh,
+                    m,
+                    rows,
+                };
+                check(&p, &format!("f16 rows={}", rows.is_some()));
             }
         }
     }
 
     /// Products too small for the pool run inline, products of milliseconds go to rayon when it
-    /// has more threads than the pool, and the ones in between to the pool.
+    /// has more threads than the pool, and the ones in between to the pool: for pools of 1 to
+    /// 512 threads, on any machine (the thread counts are given; the plan is not a function of
+    /// the machine that runs the test).
     #[test]
     fn the_plan_follows_the_size_of_the_product() {
-        assert_eq!(plan(1, 1, 64, 4, false), Plan::Inline);
-        assert_eq!(plan(0, 1, 64, 4, false), Plan::Inline);
+        // The time for one core is the time to read the weights here (0.1 ns per byte against
+        // 0.04 ns per multiply-accumulate): a one-row product of 1024 inputs of 4 bits.
+        const PER_COLUMN_NS: f64 = 1024.0 / 2.0 * NS_PER_BYTE;
+        let columns = |ns: f64| (ns / PER_COLUMN_NS).ceil() as usize;
+        let rank = |p: Plan| match p {
+            Plan::Inline => 0,
+            Plan::Pool => 1,
+            Plan::Wide(_) => 2,
+        };
+        for pool in [1usize, 2, 6, 7, 24, 40, 48, 52, 53, 64, 128, 512] {
+            for extra in [0usize, 12] {
+                let wide = move || pool + extra;
+                let pools = Pools {
+                    pool,
+                    wide: &wide,
+                    wide_ns: WIDE_LIMIT_NS,
+                };
+                let plan_of = |ns: f64| plan_in(pools, columns(ns), 1, 1024, 4, false);
+                let what = format!("pool of {pool}, rayon pool of {}", pool + extra);
+                assert_eq!(plan_in(pools, 0, 1, 64, 4, false), Plan::Inline, "{what}");
+                assert_eq!(plan_in(pools, 1, 1, 64, 4, false), Plan::Inline, "{what}");
+                // the least work that every thread of the pool must get, and the one from which a
+                // product goes to rayon (when that has more threads)
+                let (floor, limit) = (MIN_THREAD_NS * pool as f64, WIDE_LIMIT_NS);
+                // the plan only grows with the product, from 1 us to 1 s of one core
+                let (mut last, mut ns) = (0, 1e3);
+                while ns < 1e9 {
+                    let p = plan_of(ns);
+                    assert!(
+                        rank(p) >= last,
+                        "{what}: {p:?} at {ns} ns after rank {last}"
+                    );
+                    last = rank(p);
+                    ns *= 1.07;
+                }
+                for (ns, want_pool) in [(0.95 * floor, false), (1.05 * floor, true)] {
+                    if ns >= limit {
+                        continue; // (for pools so big that the floor is above the limit)
+                    }
+                    let p = plan_of(ns);
+                    let ok = if want_pool && pool > 1 {
+                        p == Plan::Pool
+                    } else {
+                        p == Plan::Inline
+                    };
+                    assert!(ok, "{what}: {p:?} at {ns} ns");
+                }
+                // from the limit on, the plan is wide if rayon has more threads, and never before
+                let start = limit.max(floor);
+                let (below, above) = (plan_of(0.95 * start), plan_of(1.05 * start));
+                assert!(
+                    !matches!(below, Plan::Wide(_)),
+                    "{what}: {below:?} below the limit"
+                );
+                if extra > 0 {
+                    let r = columns(1.05 * start);
+                    let Plan::Wide(chunk) = above else {
+                        panic!("{what}: {above:?} above the limit");
+                    };
+                    assert!(
+                        (1..=256usize.min(r)).contains(&chunk),
+                        "{what}: chunk {chunk} of {r} columns"
+                    );
+                } else {
+                    let pooled = if pool > 1 { Plan::Pool } else { Plan::Inline };
+                    assert_eq!(above, pooled, "{what}: above the limit");
+                }
+            }
+        }
+    }
+
+    /// The products of the engines at the pools of an Apple M5 Max (6 + 12 cores: a barrier pool
+    /// of 6 threads, 18 threads of rayon): the heads of the language models are wide even for one
+    /// row (they read 50 to 150 MB), the projections of the layers of a one-row step are not, and
+    /// the half precision kernel, which takes 0.6 times as long per multiply-accumulate, keeps
+    /// the products of 12 rows on the pool that the f32 kernel sends to rayon.
+    #[test]
+    fn the_plan_of_the_products_of_the_engines() {
+        let wide = || 18;
+        let m5 = Pools {
+            pool: 6,
+            wide: &wide,
+            wide_ns: WIDE_LIMIT_NS,
+        };
+        // rewrite (151936 x 2048, 4 bits), voice 1.7B (51648 x 2048, 6 bits), voice 0.6B (51648 x 1024, 8 bits)
+        for (n, k, bits) in [
+            (151_936usize, 2048usize, 4usize),
+            (51_648, 2048, 6),
+            (51_648, 1024, 8),
+        ] {
+            let p = plan_in(m5, n, 1, k, bits, false);
+            assert!(
+                matches!(p, Plan::Wide(_)),
+                "head {n} x {k}, {bits} bits: {p:?}"
+            );
+        }
+        // gate + up of the rewrite model, its o_proj, its down projection, the Pinyin model's gate + up
+        for (n, k) in [
+            (12_288usize, 2048usize),
+            (2048, 2048),
+            (2048, 6144),
+            (6144, 1024),
+        ] {
+            assert_eq!(
+                plan_in(m5, n, 1, k, 4, false),
+                Plan::Pool,
+                "layer {n} x {k}"
+            );
+        }
+        // 12 rows of the fused gate + up projection of a layer of 1024 inputs: 3 ms for the f32
+        // kernel, 1.8 ms for the half precision one
+        assert_eq!(plan_in(m5, 6144, 12, 1024, 4, true), Plan::Pool);
+        assert!(matches!(
+            plan_in(m5, 6144, 12, 1024, 4, false),
+            Plan::Wide(_)
+        ));
+        assert!(matches!(
+            plan_in(m5, 6144, 24, 1024, 4, true),
+            Plan::Wide(_)
+        ));
+        // a prefill
+        assert!(matches!(
+            plan_in(m5, 6144, 128, 2048, 4, false),
+            Plan::Wide(_)
+        ));
+    }
+
+    /// The plan of this process is the plan of its pools.
+    #[test]
+    fn the_plan_of_this_process_uses_its_own_pools() {
+        for (r, m, k, bits, fast16) in [
+            (0usize, 1usize, 64usize, 4usize, false),
+            (1, 1, 64, 4, false),
+            (6144, 1, 1024, 4, false),
+            (4096, 256, 1024, 4, false),
+            (6144, 12, 1024, 4, true),
+            (151_936, 1, 2048, 4, false),
+        ] {
+            assert_eq!(
+                plan(r, m, k, bits, fast16),
+                plan_in(Pools::current(), r, m, k, bits, fast16),
+                "{r} x {m} x {k}, {bits} bits"
+            );
+        }
+        // 43 ms for one core
         let big = plan(4096, 256, 1024, 4, false);
-        if wide_threads() > threads() && wide_ns() <= 1e9 {
+        if wide_threads() > threads() && wide_ns() <= 4e7 {
             assert!(matches!(big, Plan::Wide(chunk) if (1..=4096).contains(&chunk)));
         } else if threads() > 1 {
             assert_eq!(big, Plan::Pool);
-        }
-        // the work of a product of one row of a layer of a model step stays on the pool
-        if threads() > 1 && wide_ns() >= WIDE_NS {
-            assert_eq!(plan(6144, 1, 1024, 4, false), Plan::Pool);
-        }
-        // the same product takes 0.6 times as long on the half precision kernel: 12 rows of the
-        // fused gate and up projection of a layer of 1024 inputs are about 3 ms for the f32 kernel
-        // and 1.8 ms for the half precision one
-        if threads() > 1 && wide_ns() == WIDE_NS {
-            assert_eq!(plan(6144, 12, 1024, 4, true), Plan::Pool);
-            if wide_threads() > threads() {
-                assert!(matches!(plan(6144, 12, 1024, 4, false), Plan::Wide(_)));
-                assert!(matches!(plan(6144, 24, 1024, 4, true), Plan::Wide(_)));
-            }
+        } else {
+            assert_eq!(big, Plan::Inline);
         }
     }
 
@@ -861,23 +1095,26 @@ mod tests {
     }
 
     /// A copy of `data` placed so that its last byte is the last readable byte before an
-    /// inaccessible page: any read past the end of the packed weights faults.
+    /// inaccessible page: any read past the end of the buffer faults.
     #[cfg(unix)]
-    struct GuardedWords {
+    struct Guarded<T: Copy> {
         base: *mut libc::c_void,
         total: usize,
-        ptr: *const u32,
+        ptr: *const T,
         len: usize,
     }
 
     #[cfg(unix)]
-    impl GuardedWords {
-        fn new(data: &[u32]) -> Self {
+    impl<T: Copy> Guarded<T> {
+        fn new(data: &[T]) -> Self {
             // SAFETY: plain mmap / mprotect calls on a mapping owned by this value; the copy stays
-            // inside the readable pages.
+            // inside the readable pages, and its address is a multiple of `size_of::<T>()`, the
+            // alignment of the types used here (`u16`, `u32`, `f32`), because the guard page
+            // starts at a multiple of the page size.
             unsafe {
                 let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-                let bytes = data.len() * 4;
+                let bytes = std::mem::size_of_val(data);
+                assert!(bytes > 0, "an empty buffer has no last byte to guard");
                 let pages = bytes.div_ceil(page) + 1;
                 let total = pages * page;
                 let base = libc::mmap(
@@ -891,7 +1128,7 @@ mod tests {
                 assert_ne!(base, libc::MAP_FAILED, "mmap failed");
                 let guard = base.cast::<u8>().add(total - page);
                 assert_eq!(libc::mprotect(guard.cast(), page, libc::PROT_NONE), 0);
-                let ptr = guard.sub(bytes).cast::<u32>();
+                let ptr = guard.sub(bytes).cast::<T>();
                 std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
                 Self {
                     base,
@@ -902,14 +1139,14 @@ mod tests {
             }
         }
 
-        fn words(&self) -> &[u32] {
+        fn slice(&self) -> &[T] {
             // SAFETY: `ptr..ptr + len` is the initialized, readable part of the mapping.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
 
     #[cfg(unix)]
-    impl Drop for GuardedWords {
+    impl<T: Copy> Drop for Guarded<T> {
         fn drop(&mut self) {
             // SAFETY: unmaps the mapping created in `new`.
             unsafe { libc::munmap(self.base, self.total) };
@@ -917,10 +1154,30 @@ mod tests {
     }
 
     /// The SIMD kernels must not read past the end of the packed weights (the last chunk of the
-    /// last row is the end of the allocation): run them on weights followed by an inaccessible page.
+    /// last row is the end of the allocation), nor past the end of the activations, of their group
+    /// sums or, for the half precision kernel (FMLAL), of the half precision values that it reads
+    /// instead of the activations: run them on buffers followed by an inaccessible page and
+    /// compare with the same products on ordinary buffers (the half precision kernel with the f32
+    /// kernel: same bits).
     #[cfg(unix)]
     #[test]
-    fn simd_kernels_do_not_read_past_the_weights() {
+    fn simd_kernels_do_not_read_past_their_buffers() {
+        fn make<'a>(
+            (bits, group_size, n, k): (usize, usize, usize, usize),
+            words: &'a [u32],
+            sc: &'a [f32],
+            bi: &'a [f32],
+        ) -> CpuQ<'a> {
+            CpuQ {
+                bits,
+                group_size,
+                n,
+                k,
+                words,
+                scales: FloatSlice::F32(sc),
+                biases: FloatSlice::F32(bi),
+            }
+        }
         let mut rng = Rng(7);
         for bits in [1usize, 2, 3, 4, 5, 6, 8] {
             for group in [32usize, 64, 128] {
@@ -929,34 +1186,19 @@ mod tests {
                 let words: Vec<u32> = (0..n * rw).map(|_| rng.next() as u32).collect();
                 let scales: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32() * 0.1).collect();
                 let biases: Vec<f32> = (0..n * gpr).map(|_| rng.normal_f32()).collect();
-                let guarded = GuardedWords::new(&words);
+                let guarded = Guarded::new(&words);
                 let (sc, bi) = (&scales[..], &biases[..]);
-                fn make<'a>(
-                    (bits, group_size, n, k): (usize, usize, usize, usize),
-                    words: &'a [u32],
-                    sc: &'a [f32],
-                    bi: &'a [f32],
-                ) -> CpuQ<'a> {
-                    CpuQ {
-                        bits,
-                        group_size,
-                        n,
-                        k,
-                        words,
-                        scales: FloatSlice::F32(sc),
-                        biases: FloatSlice::F32(bi),
-                    }
-                }
                 let shape = (bits, group, n, k);
                 for m in [1usize, 3, 8, 13] {
                     let x: Vec<f32> = (0..m * k).map(|_| rng.normal_f32()).collect();
                     let sumx = group_sums(&x, m, k, group);
-                    let run = |q: &CpuQ| {
+                    let (gx, gsum) = (Guarded::new(&x), Guarded::new(&sumx));
+                    let run = |q: &CpuQ, x: &[f32], sumx: &[f32]| {
                         let p = Problem {
                             q,
-                            x: &x,
+                            x,
                             x16: None,
-                            sumx: &sumx,
+                            sumx,
                             m,
                             rows: None,
                         };
@@ -965,10 +1207,46 @@ mod tests {
                         out
                     };
                     assert_eq!(
-                        run(&make(shape, guarded.words(), sc, bi)),
-                        run(&make(shape, &words, sc, bi)),
+                        run(
+                            &make(shape, guarded.slice(), sc, bi),
+                            gx.slice(),
+                            gsum.slice()
+                        ),
+                        run(&make(shape, &words, sc, bi), &x, &sumx),
                         "bits={bits} g={group} m={m}"
                     );
+                    // the half precision kernel, on activations that are half precision values
+                    #[cfg(target_arch = "aarch64")]
+                    if super::super::qmm_neon_f16::available() {
+                        use half::f16;
+                        let h: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+                        let xh: Vec<f32> = h.iter().map(|v| v.to_f32()).collect();
+                        let bits16: Vec<u16> = h.iter().map(|v| v.to_bits()).collect();
+                        let sumh = group_sums(&xh, m, k, group);
+                        let (g16, gsumh) = (Guarded::new(&bits16), Guarded::new(&sumh));
+                        let run16 = |q: &CpuQ, x16: Option<&[u16]>, sumx: &[f32]| {
+                            let p = Problem {
+                                q,
+                                x: &xh,
+                                x16,
+                                sumx,
+                                m,
+                                rows: None,
+                            };
+                            let mut out = vec![0f32; m * n];
+                            qmm_with(Kernel::Simd, &p, &mut out).unwrap();
+                            out
+                        };
+                        assert_eq!(
+                            run16(
+                                &make(shape, guarded.slice(), sc, bi),
+                                Some(g16.slice()),
+                                gsumh.slice()
+                            ),
+                            run16(&make(shape, &words, sc, bi), None, &sumh),
+                            "half precision kernel: bits={bits} g={group} m={m}"
+                        );
+                    }
                 }
             }
         }

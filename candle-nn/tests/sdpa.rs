@@ -1868,6 +1868,42 @@ mod sdpa_reference_tests {
                 softcap: 1.0,
                 slack: 8,
             },
+            // many queries (from 64 positions the CPU kernel is tiled): a prefill, and a mask that
+            // removes keys, with a past
+            Case {
+                b: 1,
+                h: 16,
+                hk: 8,
+                q: 96,
+                kv: 96,
+                d: 128,
+                mask: Mask::Causal,
+                softcap: 1.0,
+                slack: 0,
+            },
+            Case {
+                b: 2,
+                h: 4,
+                hk: 2,
+                q: 70,
+                kv: 130,
+                d: 64,
+                mask: Mask::Rows,
+                softcap: 1.0,
+                slack: 8,
+            },
+            // softcapping on the tiled CPU kernel (the Metal ones do not support it with several queries)
+            Case {
+                b: 1,
+                h: 8,
+                hk: 4,
+                q: 70,
+                kv: 70,
+                d: 64,
+                mask: Mask::Causal,
+                softcap: 20.0,
+                slack: 0,
+            },
             // beam search: the rows of a step are the queries of one batch row, each with its own mask
             Case {
                 b: 1,

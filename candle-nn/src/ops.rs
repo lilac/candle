@@ -798,6 +798,18 @@ impl candle::CustomOp2 for SiluMul {
 /// (the two halves of a fused gate/up projection). On the CPU one kernel does it row by row in
 /// the arithmetic of the dtype (the exponential, the sum, the quotient and the product are each
 /// rounded to the dtype, like `gate.silu()?.mul(up)`); other devices run those two operations.
+///
+/// # Rounding of `bf16` on the CPU
+///
+/// The kernel rounds every operation to nearest, ties to even, which is what the scalar
+/// arithmetic of the `half` crate does. The vectorized multiplication of two `bf16` tensors of
+/// candle-core on aarch64 (NEON, `vec_mul_bf16`) does not: it narrows the `f32` product by
+/// dropping its low 16 bits, which is a truncation, so for `bf16` `gate.silu()?.mul(up)?` and
+/// `silu_mul` differ by one unit in the last place in about half of the elements (1987 of 4096
+/// random values on an Apple M5 Max; the truncated product matched all of them, `silu_mul` the
+/// round-to-nearest one in all). `f32` and `f16` are not affected. A caller whose results were
+/// calibrated with the truncating multiplication, and who needs them unchanged, runs the two
+/// operations instead of this function for `bf16`.
 pub fn silu_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     let fused = gate.device().is_cpu()
         && gate.dims() == up.dims()
@@ -1603,6 +1615,43 @@ impl candle::CustomOp3 for Sdpa {
 /// Apart from rounding and from the cases described for `mask` (the K / V rows of the removed
 /// keys, the smallest `f32` / `bf16` mask values), the two kinds of kernels give the same
 /// results, in particular a zero output for a query without any visible key.
+///
+/// ## On the CPU:
+/// - `f32`, `f16` and `bf16` run on a kernel of this crate (`cpu/sdpa.rs`) on the barrier pool of
+///   candle-core (`CANDLE_NUM_THREADS`, else `RAYON_NUM_THREADS`, else the performance cores).
+///   Any head size works, and the mask, `do_causal` and `softcapping` mean what they do above.
+///   Scores, softmax and the accumulation of the values are `f32`, the result is rounded once to
+///   the dtype of `q`, and it does not depend on the number of threads.
+/// - A task is a batch row, a key/value head and a block of query positions (with the query heads
+///   that share the head). A key that no query of a task sees (a `-inf` in the mask of each of its
+///   queries, or beyond the causal limit) is not read: a cache longer than `kv_seq`, and the
+///   keys that the tree mask of a beam search removes, cost nothing.
+/// - Up to 63 query positions in the call (decode steps, the rows of a beam search, a short
+///   prefill) the kernel does one dot product per query and key: the right one for a few queries.
+///   From 64 positions on a tiled kernel works on four queries against four keys (the scores) and
+///   on four queries against sixteen columns of the values with the accumulators in registers; one
+///   core does 3.3 to 3.6 times as many multiply-accumulates per second with it (attention of 128
+///   to 512 tokens, `f32`, one thread of an Apple M5 Max, the two kernels alternating in one
+///   process). The result of a query is the same, to rounding, whichever of the two kernels
+///   computed it. A tiled call of milliseconds for one core (attention of a few hundred tokens and
+///   more) goes to every core of the rayon pool of the caller where that has more threads than the
+///   barrier pool (an Apple CPU: 18 cores against 6), the limit of the quantized products
+///   (`CANDLE_AFFINE_WIDE_NS`).
+/// - Which is faster, this kernel or `matmul`, `softmax` and `matmul` composed of the tensor
+///   operations, depends on the machine and on the threads. Measured with the two alternating in
+///   one process (`f32`, p10, quiet windows of a shared machine; the Apple M5 Max has 6
+///   performance and 12 efficiency cores and runs the matrix products on Accelerate, which
+///   candle-core uses when it is built with the `accelerate` feature): on every core of the rayon
+///   pool this kernel is faster at every size from 128 queries on, 1.3 to 1.4 times at 128 queries
+///   without a mask, 1.4 to 1.7 times at 256, 1.5 to 1.9 times at 512, 2.0 to 2.7 times with a
+///   causal mask (128 to 512 queries); on the 6 threads of the barrier pool alone (with
+///   `CANDLE_NUM_THREADS`, or inside `Device::with_context`, where the call does not go wide) it
+///   is as fast as Accelerate at 256 and at 512 queries without a mask (1.0 to 1.1 times) and
+///   faster at the other sizes; on one thread Accelerate is 1.7 to 3.4 times faster from 128
+///   queries on, which is what the matrix unit of one core does. On aarch64 Linux (6 cores, the
+///   products of the `gemm` crate) this kernel is faster at every size: 1.7 times at 47 queries,
+///   1.8 to 2.8 times for the tagger at 128 to 512, 4.0 to 8.9 times with a causal mask, 3.7 to
+///   5.9 times for windows of 104 queries. Other CPUs were not measured.
 pub fn sdpa(
     q: &Tensor,
     k: &Tensor,

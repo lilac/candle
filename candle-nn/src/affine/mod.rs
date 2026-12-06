@@ -49,6 +49,22 @@
 //!   below). The results are not those of MLX bit for bit, and not always within the same
 //!   distance of MLX's, see below.
 //!
+//! # Differences from the generic CPU code
+//!
+//! The CPU kernels of this crate (the quantized products, and the row kernels of `rms_norm`,
+//! `silu_mul`, `rope_rows` and `sdpa`) add up in another order than the generic code that they
+//! replaced, and compute the exponential with a vectorized routine that is a unit or two in the
+//! last place from libm's. A model that ran on the generic code gets last-bit differences from
+//! them, within the bounds above, and they add up through the layers. What that did to a whole
+//! model, measured on a Pinyin reranker (12 layers, half precision activations) on 300
+//! sentences of a development set, with a beam search of width 8 whose candidate lists were
+//! dumped before and after the series: the first candidate is the same for all 300 sentences,
+//! the list of candidates is not the same for 6 of them, and over the candidates that both
+//! lists have, the scores differ by at most 0.28 (for the first 60 sentences, whose lists are all
+//! the same, by at most 0.034). The results of the kernels of the series among themselves do
+//! not depend on the number of threads of the pools, and the lists are the same on macOS and on
+//! aarch64 Linux.
+//!
 //! # Comparing with MLX
 //!
 //! MLX does not compute `mx.quantized_matmul` with one accuracy: it picks a kernel from the number of
@@ -121,13 +137,18 @@
 //! microseconds, and a fork/join through rayon pays more than that to wake its sleeping workers.
 //! A product that is small runs on the calling thread. A product of milliseconds (a prefill, a
 //! long text, an audio encoder: from 3 ms of work for one core, as the kernel that runs it takes
-//! it, on) runs on every core of the global rayon pool instead, where that has more threads than
-//! the barrier pool (a CPU with cores of two kinds, where the default barrier pool leaves the
-//! second kind idle) and `CANDLE_NUM_THREADS` does not fix the number of threads: the work
-//! stealing of rayon hands what a slower core leaves to the others, and the wake-up of the cores
-//! is small next to such a product. `CANDLE_AFFINE_WIDE_NS` changes that size (`0`: every
-//! product that is big enough for the barrier pool, a huge number: none). Which threads compute a
-//! column does not change a result, see the numerics above.
+//! it, on) runs on every core of the rayon pool that its caller is in instead, where that has
+//! more threads than the barrier pool (a CPU with cores of two kinds, where the default barrier
+//! pool leaves the second kind idle) and `CANDLE_NUM_THREADS` does not fix the number of threads:
+//! the work stealing of rayon hands what a slower core leaves to the others, and the wake-up of
+//! the cores is small next to such a product. For a plain call that pool is the global one (every
+//! logical core); inside `Device::with_context`, which installs candle's private pool of the
+//! performance cores, it is that pool, which has no more threads than the barrier pool, so the
+//! product stays on the barrier pool there (a caller that wants more cores installs a bigger pool
+//! around the product). The head of a language model is big enough to go wide even for one
+//! activation row: it reads tens of megabytes of weights. `CANDLE_AFFINE_WIDE_NS` changes that
+//! size (`0`: every product that is big enough for the barrier pool, a huge number: none). Which
+//! threads compute a column does not change a result, see the numerics above.
 //!
 //! Metal tensors (feature `metal`) use dedicated GPU kernels (`candle_metal_kernels`) for every
 //! operation: matrix-vector kernels for one activation row and for a few (the weights are read once
