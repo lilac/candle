@@ -17,6 +17,18 @@
 //! `--cpu-time` reports the CPU time of the calling thread instead of the wall time (meaningful
 //! for one thread: `RAYON_NUM_THREADS=1`; it is not disturbed by other processes taking the core).
 //! `--dtype` is the dtype of the activations and of the scales.
+//!
+//! Build flags. This workspace builds with `-C target-cpu=native` (its `.cargo/config.toml`), and
+//! so did the runs whose numbers the commit messages of this series quote (an Apple M5 Max: the
+//! `apple-m5` target, which has `bf16` and `i8mm` that the default `apple-m1` target of
+//! `aarch64-apple-darwin` has not). A program that depends on candle is built with the flags of its
+//! own workspace, usually none. The NEON, AVX2 and FMLAL kernels choose their instructions at run
+//! time and their intrinsics are the same in both builds; what the compiler chooses the
+//! instructions of does change (the portable kernel, the exponential and the other loops of the
+//! row kernels, and the `bf16` dot products of candle-core, which use `BFDOT` only when the
+//! target has `bf16`). Compare numbers between builds with the same flags: setting
+//! `RUSTFLAGS="-C target-cpu=..."` replaces the flags of the config, `RUSTFLAGS="-C
+//! target-cpu=apple-m1"` builds what a consumer gets on that machine.
 
 use anyhow::{bail, Result};
 use candle::{DType, Device, Tensor};
