@@ -621,14 +621,43 @@ impl Allocator {
     /// still queued on it, and exact-sized buffers (weights, constants) would only pollute the
     /// size classes. Small blocks come from heaps, larger ones are standalone buffers.
     pub fn alloc_with_data(&self, data: &[u8]) -> Result<Arc<Buffer>, MetalKernelError> {
+        self.alloc_exact(data.len(), Some(data))
+    }
+
+    /// Returns a shared buffer of *exactly* `size` bytes (one minimum block when `size` is 0) for
+    /// the CPU to fill, like [`Allocator::alloc_with_data`] without the copy: a program that
+    /// produces the bytes itself (reads them from a file, decodes them) writes them into the
+    /// buffer through [`Buffer::contents`] instead of building them in a host buffer first.
+    ///
+    /// The contents are unspecified (in poison mode: all of the poison byte): zeros when the
+    /// memory is new, bytes of an earlier block when it comes from a heap. The block is freshly
+    /// created, never taken from the recycling cache (so no queued kernel can still read the
+    /// bytes the CPU is about to write: a heap block is only handed out again once the work
+    /// that could use its previous contents has completed, as for [`Allocator::alloc_with_data`])
+    /// and released, not cached, when dropped. The CPU may write the block until it makes it
+    /// visible to a kernel (binds it to a dispatch); the kernels see what was written before.
+    ///
+    /// Fresh memory is populated by the system when it is first touched, which is where most of
+    /// the time of filling a buffer goes, and the population of one buffer scales poorly with
+    /// the number of threads that touch it: a program that fills many buffers from several
+    /// threads gets more out of them than one that fills one big buffer.
+    pub fn alloc_for_host_write(&self, size: usize) -> Result<Arc<Buffer>, MetalKernelError> {
+        let buffer = self.alloc_exact(size, None)?;
+        self.poison_block(&buffer)?;
+        Ok(buffer)
+    }
+
+    /// The body of [`Allocator::alloc_with_data`] and [`Allocator::alloc_for_host_write`]: the
+    /// exact-size shared block of `size` bytes, a copy of `data` when there is one.
+    fn alloc_exact(
+        &self,
+        size: usize,
+        data: Option<&[u8]>,
+    ) -> Result<Arc<Buffer>, MetalKernelError> {
         let sh = &self.shared;
         let k = StorageKind::Shared as usize;
         // Metal does not create empty buffers.
-        let len = if data.is_empty() {
-            MIN_BLOCK
-        } else {
-            data.len()
-        };
+        let len = if size == 0 { MIN_BLOCK } else { size };
         let mut ready = Vec::new();
         let mut victims = Vec::new();
         let mut st = sh.lock();
@@ -656,9 +685,11 @@ impl Allocator {
             heap,
             recycle: false,
         };
+        // The bytes to copy: none for an empty source and for a block the caller fills.
+        let data = data.filter(|d| !d.is_empty());
         match from_heap {
             Some(raw) => {
-                if !data.is_empty() {
+                if let Some(data) = data {
                     // SAFETY: `raw` is a shared buffer of at least `data.len()` bytes.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -671,10 +702,9 @@ impl Allocator {
                 Ok(sh.wrap(raw, meta(true)))
             }
             None => {
-                let created = if data.is_empty() {
-                    sh.create_device_buffer(k, len)
-                } else {
-                    sh.create_device_buffer_with_data(data)
+                let created = match data {
+                    Some(data) => sh.create_device_buffer_with_data(data),
+                    None => sh.create_device_buffer(k, len),
                 };
                 match created {
                     Ok(raw) => Ok(sh.wrap(raw, meta(false))),

@@ -3325,6 +3325,87 @@ fn allocator_data_blocks_are_exact_and_never_recycled() {
     assert_eq!(alloc.stats().cache_bytes, 0);
 }
 
+/// A block for the CPU to fill has the exact size, is shared, holds what the CPU wrote and is
+/// never recycled.
+#[test]
+fn allocator_host_write_blocks_are_exact_and_never_recycled() {
+    let dev = device();
+    let alloc = test_allocator(&dev, 64 << 20);
+    for len in [0usize, 1, 5, 3000, 300_000, 5_000_000] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let buf = alloc.alloc_for_host_write(len).unwrap();
+        if len > 0 {
+            assert_eq!(buf.length(), len, "exact length is part of the contract");
+            // SAFETY: a shared block of `len` bytes that nothing else uses yet.
+            unsafe { std::slice::from_raw_parts_mut(buf.contents(), len) }.copy_from_slice(&data);
+            assert_eq!(read_to_vec::<u8>(&buf, len), data);
+        } else {
+            assert!(
+                buf.length() > 0,
+                "Metal has no empty buffers: one minimum block"
+            );
+        }
+        assert_eq!(alloc.stats().active_buffers, 1);
+        drop(buf);
+        let stats = alloc.stats();
+        assert_eq!((stats.active_buffers, stats.active_bytes), (0, 0));
+        assert_eq!(
+            stats.cache_bytes, 0,
+            "host-written blocks never enter the cache"
+        );
+    }
+}
+
+/// What the CPU wrote into a block is what a kernel (here a blit) reads, also for blocks that
+/// are given up and created again right away (small ones come back from the same heap).
+#[test]
+fn allocator_host_written_block_is_what_a_kernel_reads() {
+    let dev = device();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    let alloc = Allocator::with_clock(
+        &dev,
+        &residency_set,
+        AllocatorConfig::for_device(&dev),
+        commands.clock(),
+    );
+    for round in 0..8u8 {
+        let len = 1000 + usize::from(round);
+        let buf = alloc.alloc_for_host_write(len).unwrap();
+        // SAFETY: a shared block of `len` bytes that no kernel has seen yet.
+        unsafe { std::slice::from_raw_parts_mut(buf.contents(), len) }.fill(round + 1);
+        // a kernel reads it and the block is given up with the work still queued
+        let seen = read_block(&dev, &commands, &buf);
+        assert!(seen[..len].iter().all(|&b| b == round + 1), "round {round}");
+        drop(buf);
+    }
+    commands.wait_until_completed().unwrap();
+    alloc.reap();
+    assert_eq!(alloc.stats().active_buffers, 0);
+}
+
+/// In poison mode a block that the CPU has not written is the poison, so that a loader that
+/// leaves a gap is found.
+#[test]
+fn allocator_host_write_blocks_are_poisoned_in_poison_mode() {
+    let dev = device();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::new(queue, &residency_set).unwrap();
+    let mut config = AllocatorConfig::for_device(&dev);
+    config.poison = Some(0xA5);
+    let alloc = Allocator::with_clock(&dev, &residency_set, config, commands.clock());
+    for len in [5usize, 3000, 300_000] {
+        let buf = alloc.alloc_for_host_write(len).unwrap();
+        assert_eq!(buf.length(), len);
+        assert!(read_block(&dev, &commands, &buf).iter().all(|&b| b == 0xA5));
+        // SAFETY: a shared block of `len` bytes, no kernel is running on it.
+        unsafe { std::slice::from_raw_parts_mut(buf.contents(), len) }.fill(7);
+        assert!(read_to_vec::<u8>(&buf, len).iter().all(|&b| b == 7));
+    }
+}
+
 #[test]
 fn allocator_cloned_buffer_value_is_not_recycled() {
     let dev = device();
