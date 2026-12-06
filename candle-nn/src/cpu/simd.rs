@@ -13,8 +13,9 @@ pub(crate) trait Isa {
     /// The 16 dot products `sum(a[i][c] * b[j][c])` of four rows with four rows, over the first
     /// `len` values of each (every slice has at least that many), with the registers of the CPU
     /// as the accumulators: the loads of a row are shared by four products, which is what makes
-    /// it faster per multiply-accumulate than 16 calls of [`Isa::dot`] (1.7 times, on one core of
-    /// an Apple M5 Max, for 16 queries against 512 keys of 128 values that are in the cache).
+    /// it faster per multiply-accumulate than 16 calls of [`Isa::dot`] (what the whole tiled
+    /// attention gains from it, with the tiles of the values and the vectorized softmax, is in
+    /// the documentation of `cpu/sdpa.rs`).
     fn dot4x4(a: [&[f32]; 4], b: [&[f32]; 4], len: usize) -> [[f32; 4]; 4];
     /// `acc[i][c] += sum_j p[i][j] * v[j * stride + c]` for four rows `i`, the 16 columns `c` of
     /// `acc[i]` and `keys` rows `j` of `v`: the weighted sum of the rows of a block of values,
