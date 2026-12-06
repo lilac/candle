@@ -200,6 +200,14 @@ directory in one process:
   archive again from the file and the descriptors of the pipelines that were not written, and the next write (`flush`,
   the end of the cache, the exit of the program; not a timer: a failure that goes on would be tried again and again)
   writes them.
+* Opening the file takes about 1.8 ms per MB (8 to 10 ms for 5 MB, 37 to 44 ms for the 23 MB that a
+  program with many kernels ends up with: `MetalDevice::enable_pipeline_cache` of a fresh process, M5 Max,
+  loaded machine, indicative). A program that has other work to do while it starts (reading a model, creating
+  buffers) calls `MetalDevice::enable_pipeline_cache_in_background(directory)` instead: it returns at once,
+  and every pipeline that is created before the thread is done waits for it
+  (`Kernels::begin_pipeline_cache_opening`, a counter that is taken on the calling thread before the other
+  one starts, so that no pipeline is compiled without the cache and left out of the file); the path, the
+  counters and the flush of the cache wait as well.
 
 ### What it buys
 

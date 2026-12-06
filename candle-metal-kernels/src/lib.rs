@@ -10,7 +10,7 @@ pub mod source;
 pub mod utils;
 
 pub use err::MetalKernelError;
-pub use kernel::{Kernels, KernelsStats, PrewarmReport};
+pub use kernel::{Kernels, KernelsStats, PipelineCacheOpening, PrewarmReport};
 pub use pipeline_spec::{merge_manifests, parse_manifest, write_manifest, PipelineSpec};
 
 pub use kernels::{

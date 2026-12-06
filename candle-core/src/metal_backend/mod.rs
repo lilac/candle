@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 mod device;
 use device::Inner;
 pub use device::{DeviceId, MetalDevice};
+mod pipeline_cache;
+mod residency;
 
 pub fn buffer_o<'a>(buffer: &'a Buffer, l: &Layout, dtype: DType) -> BufferOffset<'a> {
     BufferOffset {
