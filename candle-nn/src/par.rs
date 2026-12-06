@@ -13,6 +13,17 @@
 //! the pool (the workers wake one after the other), which is small next to such a job, and its
 //! work stealing hands the share of a core that the system took away, or that is slower than the
 //! others, to the other cores.
+//!
+//! "Every core" is the rayon pool that the calling thread is in: the global pool for a plain call
+//! (every logical core, unless `RAYON_NUM_THREADS` says otherwise), but candle's private pool of
+//! the performance cores inside `Device::with_context` (which installs it), or the pool of the
+//! caller's own inside its `ThreadPool::install`. Where that pool is not bigger than the barrier
+//! pool, as inside `with_context`, as with `CANDLE_NUM_THREADS` or with `RAYON_NUM_THREADS` of the
+//! size of the barrier pool, no job goes wide and the big ones run on the barrier pool: the six
+//! threads of an Apple M5 Max instead of its 18 cores. (The code that these kernels replaced took
+//! the threads of the rayon pool of the caller as well, so the big products of a model wrapped in
+//! `with_context` ran on the six threads of the private pool before too.) A caller that wants the
+//! big products on more cores there installs a bigger pool around them.
 
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -22,9 +33,11 @@ pub(crate) fn threads() -> usize {
     candle::utils::barrier_pool().n_workers() + 1
 }
 
-/// The number of threads that a job of many milliseconds may use: the threads of the global rayon
-/// pool (every core, unless `RAYON_NUM_THREADS` says otherwise), or those of the barrier pool when
-/// `CANDLE_NUM_THREADS` fixes the number of threads of the CPU kernels.
+/// The number of threads that a job of many milliseconds may use: the threads of the rayon pool
+/// that the caller is in (the global pool, every core unless `RAYON_NUM_THREADS` says otherwise,
+/// for a plain call; see the module documentation for the pools of `Device::with_context` and of
+/// a `ThreadPool::install`), or those of the barrier pool when `CANDLE_NUM_THREADS` fixes the
+/// number of threads of the CPU kernels. Reading the size of the global pool starts it.
 pub(crate) fn wide_threads() -> usize {
     static FIXED: OnceLock<bool> = OnceLock::new();
     let fixed = *FIXED.get_or_init(|| {
@@ -142,6 +155,47 @@ mod tests {
                 assert_eq!(ranges.len(), total.div_ceil(chunk));
             }
         }
+    }
+
+    /// The wide plan runs on the rayon pool that the calling thread is in: `wide_threads` is the
+    /// size of that pool (never less than the barrier pool, and the barrier pool's when
+    /// `CANDLE_NUM_THREADS` fixes the number of threads). Inside `Device::with_context`, which
+    /// installs candle's private pool of the performance cores, that is the size of the private
+    /// pool, so a product there does not go wide unless it is given a bigger pool to run on.
+    #[test]
+    fn the_wide_threads_are_those_of_the_pool_the_caller_is_in() {
+        let fixed = std::env::var("CANDLE_NUM_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|n| n > 0);
+        let bigger = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads() + 3)
+            .build()
+            .unwrap();
+        let inside = bigger.install(|| (rayon::current_num_threads(), wide_threads()));
+        assert_eq!(inside.0, threads() + 3);
+        assert_eq!(inside.1, if fixed { threads() } else { threads() + 3 });
+        // candle's private pool: what `Device::with_context` runs the closure in
+        let private =
+            candle::utils::with_threadpool(|| (rayon::current_num_threads(), wide_threads()));
+        assert_eq!(
+            private.1,
+            if fixed {
+                threads()
+            } else {
+                private.0.max(threads())
+            }
+        );
+        // a range that runs in a pool runs on it: every call sees the pool's own thread count
+        let counts = std::sync::Mutex::new(Vec::new());
+        bigger.install(|| {
+            rayon_ranges(64, 1, |_| {
+                counts.lock().unwrap().push(rayon::current_num_threads());
+            })
+        });
+        let counts = counts.into_inner().unwrap();
+        assert_eq!(counts.len(), 64);
+        assert!(counts.iter().all(|&c| c == threads() + 3));
     }
 
     #[test]
