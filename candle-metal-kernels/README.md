@@ -369,9 +369,13 @@ What the layer does:
   with a check at every access), nor with `MTL_DEBUG_LAYER=1` alone; with the accelerators switched off
   (`CANDLE_METAL_DISABLE_NAX=1`) the same 120 products (three scans, 30 runs each, with
   `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0`, the setting with the highest rate) were stable and reported nothing, and
-  so were the random dependency chains (50 of 50 seeds in each of four settings; 47 of 50 before the arrays of the
-  threadgroup memory were made smaller, the 3 others aborted on the debug layer's own limit of it), apart from the
-  simdgroup-matrix kernels named above;
+  so were most of the random dependency chains: with both layers and the accelerators off 47 to 48 of 50 seeds pass in
+  each of four settings (50 of 50 in each of four settings without the layers). The 2 to 3 seeds that fail, "two
+  serialized runs differ", are the simdgroup-matrix kernels named above: a 48 rows 4 bit product (`tm6`, seed 23, in
+  all four settings) and `f32` products of 10 to 12 rows (seeds 1, 22, 24 and 48, one or two per setting); without the
+  layers all of them pass. Before the arrays of the threadgroup memory were made smaller 3 seeds (12, 23, 24)
+  aborted on the debug layer's own limit of it in every setting. An earlier measurement of the same tree gave 50 of 50
+  in each setting: the layers' results vary from run to run;
   the kernels as their author delivered them, before any merge, do the same;
 * how often depends on the layer's own checks, the number of threadgroups and the timing: 7 of 120 products
   differed with the default checks and 67 with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` in 8 scans of 30 runs each (3
