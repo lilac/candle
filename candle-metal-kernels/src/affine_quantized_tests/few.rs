@@ -12,7 +12,9 @@
 //!   window short changes the result;
 //! * `few_kernels_planner_choices`: which products the host gives the kernel (and which it does not);
 //! * `precompiled_few_kernels_give_bit_identical_products`: the libraries compiled ahead of time against the ones
-//!   compiled from source.
+//!   compiled from source;
+//! * `few_kernels_give_the_same_bits_run_after_run` (and `..._when_compiled_anew`, ignored): the same product gives
+//!   the same bits every time, which is what the validation layers' instrumented build of the kernel did not.
 //!
 //! The activations beyond the range of the dtype are in `fused_norm_of_activations_beyond_the_range_of_the_dtype`,
 //! and the binding of every buffer to the encoder in `every_buffer_of_a_fused_product_is_known_to_the_encoder`
@@ -571,9 +573,18 @@ fn few_kernels_planner_choices() {
     assert_eq!(name((2, 128, 1024), &residual), "affine_qmv_few_m2_r1_s2");
 }
 
+/// Whether the Metal shader validation layer is on (`MTL_SHADER_VALIDATION=1`): the kernels that run are then the
+/// layer's instrumented builds of the sources, compiled for every pipeline.
+fn under_shader_validation() -> bool {
+    crate::utils::get_env_bool("MTL_SHADER_VALIDATION", false)
+}
+
 /// The kernel that was compiled ahead of time gives bit for bit the results of the one compiled from source, for
 /// every fusion and for 1 to 3 rows, whether the host chooses it or not (without precompiled libraries in the build
-/// both sides are the same compile and there is nothing to check).
+/// both sides are the same compile and there is nothing to check). Under `MTL_SHADER_VALIDATION=1` the two are
+/// two instrumented builds, and a bit-for-bit comparison would hold the layer to more than it promises: both are
+/// compared with the f64 reference instead (`few_kernels_give_the_same_bits_run_after_run` is the test that asks
+/// for the same bits under the layer).
 #[test]
 fn precompiled_few_kernels_give_bit_identical_products() {
     let device = device();
@@ -608,10 +619,17 @@ fn precompiled_few_kernels_give_bit_identical_products() {
                 let (a, _) =
                     run_fused(&device, &precompiled, q, m, fusion, false, Some(few(m)), &p);
                 let (b, _) = run_fused(&device, &compiled, q, m, fusion, false, Some(few(m)), &p);
-                assert!(
-                    a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
-                    "{bits} bits g{group_size} {dtype:?} m={m} {fusion:?}"
-                );
+                if under_shader_validation() {
+                    let (want, acc_err) = reference_fused(q, &p, m, fusion, 0.0);
+                    for (got, what) in [(&a, "precompiled"), (&b, "compiled")] {
+                        compare_fused(q, &p, m, fusion, got, &want, &acc_err, what);
+                    }
+                } else {
+                    assert!(
+                        a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "{bits} bits g{group_size} {dtype:?} m={m} {fusion:?}"
+                    );
+                }
                 compared += 1;
             }
         }
@@ -620,6 +638,147 @@ fn precompiled_few_kernels_give_bit_identical_products() {
         "[few precompiled] {compared} products compared, {} libraries from precompiled data, {} compiled",
         precompiled.stats().aot_libraries,
         compiled.stats().source_libraries
+    );
+}
+
+/// How many times the tests that compare runs of one product with each other run it: `CANDLE_METAL_TEST_RUNS`, `default`
+/// when it is not set (the matrix under the validation layers asks for more: what the layer's build of a kernel does
+/// wrong happens in a few runs of a hundred).
+fn runs_per_product(default: usize) -> usize {
+    std::env::var("CANDLE_METAL_TEST_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 2)
+        .unwrap_or(default)
+}
+
+/// Runs every product of the formats, shapes and rows `runs` times, with the kernel of the host's choice for the rows
+/// (by name: whatever the planner would pick) and every fusion, and returns the number of products, the number of
+/// runs, and a description of every product whose results differ in any bit between two of its runs. With `fresh`
+/// every run takes a pipeline of its own, compiled anew; without it all the runs of a product share one.
+fn same_bits_run_after_run(
+    formats: &[(usize, usize)],
+    shapes: &[(usize, usize)],
+    rows: &[usize],
+    fresh: bool,
+    runs: usize,
+) -> (usize, usize, Vec<String>) {
+    let device = device();
+    let mut rng = Rng(0xF9);
+    let all = fusions();
+    let (mut products, mut runs_done) = (0usize, 0usize);
+    let mut differing = Vec::new();
+    for dtype in DTYPES {
+        for &(bits, group_size) in formats {
+            let spec = AffineQuantSpec {
+                bits,
+                group_size,
+                dtype,
+                scale_dtype: dtype,
+            };
+            for &(n_out, k) in shapes {
+                let plain = HostQ::random(&mut rng, spec, n_out, k);
+                let gated = HostQ::random(&mut rng, spec, 2 * n_out, k);
+                for &m in rows {
+                    for fusion in &all {
+                        let q = if fusion.act == AffineAct::GatedSilu {
+                            &gated
+                        } else {
+                            &plain
+                        };
+                        let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+                        let shared = (!fresh).then(Kernels::new);
+                        let mut first: Option<Vec<f64>> = None;
+                        products += 1;
+                        for run_index in 0..runs {
+                            let anew;
+                            let kernels = match &shared {
+                                Some(shared) => shared,
+                                None => {
+                                    anew = Kernels::new();
+                                    &anew
+                                }
+                            };
+                            let (got, _) =
+                                run_fused(&device, kernels, q, m, fusion, false, Some(few(m)), &p);
+                            runs_done += 1;
+                            let Some(first) = &first else {
+                                first = Some(got);
+                                continue;
+                            };
+                            let width = fusion.out_columns(q.n);
+                            let bad: Vec<usize> = (0..got.len())
+                                .filter(|&i| first[i].to_bits() != got[i].to_bits())
+                                .collect();
+                            if let Some(&i) = bad.first() {
+                                differing.push(format!(
+                                    "{bits} bits g{group_size} {dtype:?} n={n_out} k={k} m={m} {fusion:?}: run {run_index} differs \
+                                     from the first in {} of {} values, e.g. row {} column {}: {} then {}",
+                                    bad.len(),
+                                    got.len(),
+                                    i / width,
+                                    i % width,
+                                    first[i],
+                                    got[i]
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (products, runs_done, differing)
+}
+
+/// The same product gives the same bits, run after run: the kernel has no atomics, no threadgroup memory and no race,
+/// so a difference between two runs would be a read of memory that nobody wrote, or a compiler at fault (the
+/// validation layer's instrumented build of the kernel is the compiler that runs under `MTL_SHADER_VALIDATION=1`: the
+/// first versions of this kernel gave a few wrong values in a few percent of their products there, only for 2 or 3
+/// rows and for the gated activation, see the README). Every dtype, 1 to 3 rows, every fusion, a number of columns
+/// that no tile divides and a wide product with many threadgroups, `CANDLE_METAL_TEST_RUNS` runs of each (3 by
+/// default; the matrix under the layers takes 100).
+#[test]
+fn few_kernels_give_the_same_bits_run_after_run() {
+    let runs = runs_per_product(3);
+    let (products, runs_done, differing) = same_bits_run_after_run(
+        &[(3, 64), (4, 64), (6, 32), (8, 128)],
+        &[(131, 1024), (1536, 1024)],
+        &[1, 2, 3],
+        false,
+        runs,
+    );
+    eprintln!(
+        "[few determinism] {products} products, {runs_done} runs, {} products whose bits differ between runs",
+        differing.len()
+    );
+    assert!(
+        differing.is_empty(),
+        "{} of {products} products give different bits from run to run, e.g. {:?}",
+        differing.len(),
+        &differing[..differing.len().min(3)]
+    );
+}
+
+/// The same with a pipeline compiled anew for every run (under the validation layer the instrumented build is part
+/// of what is compiled), for the formats and rows where the layer used to show what it does wrong. Slow (the
+/// library of a format is compiled for every run: minutes under the layers).
+#[test]
+#[ignore = "compiles the kernel for every run: cargo test --release -- --ignored few_kernels_give_the_same_bits_when_compiled_anew"]
+fn few_kernels_give_the_same_bits_when_compiled_anew() {
+    let runs = runs_per_product(3);
+    let (products, runs_done, differing) =
+        same_bits_run_after_run(&[(3, 64), (6, 32)], &[(1536, 1024)], &[1, 3], true, runs);
+    eprintln!(
+        "[few determinism, compiled anew] {products} products, {runs_done} runs, {} products whose bits differ between runs",
+        differing.len()
+    );
+    assert!(
+        differing.is_empty(),
+        "{} of {products} products give different bits from run to run, e.g. {:?}",
+        differing.len(),
+        &differing[..differing.len().min(3)]
     );
 }
 
