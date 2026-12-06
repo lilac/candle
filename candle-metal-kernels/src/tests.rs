@@ -4288,6 +4288,58 @@ fn flush_async_waits_for_its_own_work_only() {
     assert!(again.is_complete());
 }
 
+/// A readback that finds its work already committed (by `flush_async`, or by the thread of another reader) commits an
+/// empty command buffer and waits for it: that must not return before the work in front of it has finished, or the
+/// reader would read a result that is not there yet.
+#[test]
+fn a_readback_of_committed_work_waits_for_that_work() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 50, 4).unwrap();
+    let n = 8192;
+    let lhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let rhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let out = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let mut early = 0;
+    for round in 0..6 {
+        {
+            let encoder = commands.command_encoder().unwrap();
+            call_mlx_gemm(
+                &dev,
+                &encoder,
+                &kernels,
+                GemmDType::F32,
+                (1, n, n, n),
+                &[n * n, n, 1],
+                0,
+                &lhs,
+                &[n * n, n, 1],
+                0,
+                &rhs,
+                &out,
+            )
+            .unwrap();
+        }
+        // the work is committed by someone else (here: a handle of flush_async), and nothing is encoded since
+        let work = commands.flush_async().unwrap();
+        assert!(
+            !work.is_complete(),
+            "round {round}: the product finished at once"
+        );
+        commands.flush_and_wait_current().unwrap();
+        if !work.is_complete() {
+            early += 1;
+        }
+        commands.wait_until_completed().unwrap();
+    }
+    assert_eq!(
+        early, 0,
+        "{early} of 6 readbacks returned while the work that they read was still running"
+    );
+}
+
 /// The handle of `flush_async` is that of the last commit even when another thread's wait has taken the
 /// list of the buffers in flight.
 #[test]
