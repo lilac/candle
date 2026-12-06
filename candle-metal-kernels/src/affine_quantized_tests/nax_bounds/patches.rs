@@ -63,7 +63,7 @@ METAL_FUNC P nax_probe(NaxChk c, P p, ulong bytes, ulong align) {
 
 #define NAXC(site, buf) \
   NaxChk{report, buf##_base, bounds.buf, who, site, bounds.mut_site, bounds.mut_bytes}
-#define NAXV(site, buf, ptr, bytes, align) nax_probe(NAXC(site, buf), (ptr), (bytes), (align))
+#define NAXD(site, buf, ptr, bytes, align) nax_probe(NAXC(site, buf), (ptr), (bytes), (align))
 // The same for the arrays of threadgroup memory (`Ps`, `Ws`: `buf##_base` and `buf##_len` are made where they are declared).
 #define NAXTC(site, buf) \
   NaxChk{report, buf##_base, buf##_len, who, site, bounds.mut_site, bounds.mut_bytes}
@@ -162,73 +162,73 @@ pub(super) fn affine_source(build: Build) -> String {
     patch(
         &mut s,
         "const vec<T, 8> v = nax_load8(x + 8 * r * static_cast<int64_t>(K) + k + 8 * i);",
-        "const vec<T, 8> v = nax_load8(NAXV(0, x, (x + 8 * r * static_cast<int64_t>(K) + k + 8 * i), 8 * sizeof(T), 16));",
+        "const vec<T, 8> v = nax_load8(NAXD(0, x, (x + 8 * r * static_cast<int64_t>(K) + k + 8 * i), 8 * sizeof(T), 16));",
         1,
     );
     patch(
         &mut s,
         "xs[r][i] = x_rows[r] ? nax_load8(x + 8 * r * static_cast<int64_t>(K) + k + 8 * i) : vec<T, 8>(T(0));",
-        "xs[r][i] = x_rows[r] ? nax_load8(NAXV(1, x, (x + 8 * r * static_cast<int64_t>(K) + k + 8 * i), 8 * sizeof(T), 16)) : vec<T, 8>(T(0));",
+        "xs[r][i] = x_rows[r] ? nax_load8(NAXD(1, x, (x + 8 * r * static_cast<int64_t>(K) + k + 8 * i), 8 * sizeof(T), 16)) : vec<T, 8>(T(0));",
         1,
     );
     patch(
         &mut s,
         "nws[i] = nax_load8(norm_w + k + k_lane + 8 * i);",
-        "nws[i] = nax_load8(NAXV(2, norm_w, (norm_w + k + k_lane + 8 * i), 8 * sizeof(T), 16));",
+        "nws[i] = nax_load8(NAXD(2, norm_w, (norm_w + k + k_lane + 8 * i), 8 * sizeof(T), 16));",
         1,
     );
     patch(
         &mut s,
         "const uint4 v = *(const device uint4*)(wt + l);",
-        "const uint4 v = *(const device uint4*)NAXV(3, w, (wt + l), 16, 16);",
+        "const uint4 v = *(const device uint4*)NAXD(3, w, (wt + l), 16, 16);",
         1,
     );
     patch(
         &mut s,
         "ws[t][r][l] = wt[l];",
-        "ws[t][r][l] = *NAXV(4, w, (wt + l), 4, 4);",
+        "ws[t][r][l] = *NAXD(4, w, (wt + l), 4, 4);",
         1,
     );
     patch(
         &mut s,
         "ss[t][r] = float(sl[t][sg]);",
-        "ss[t][r] = float(*NAXV(5, scales, (sl[t] + sg), sizeof(S), sizeof(S)));",
+        "ss[t][r] = float(*NAXD(5, scales, (sl[t] + sg), sizeof(S), sizeof(S)));",
         1,
     );
     patch(
         &mut s,
         "bs[t][r] = float(bl[t][sg]);",
-        "bs[t][r] = float(*NAXV(6, biases, (bl[t] + sg), sizeof(S), sizeof(S)));",
+        "bs[t][r] = float(*NAXD(6, biases, (bl[t] + sg), sizeof(S), sizeof(S)));",
         1,
     );
     patch(
         &mut s,
         "out += float(res[16 * static_cast<int64_t>(tid.y) * n_out + out_row + y_col + coord.x + j]);",
-        "out += float(*NAXV(7, res, (res + (16 * static_cast<int64_t>(tid.y) * n_out + out_row + y_col + coord.x + j)), sizeof(T), sizeof(T)));",
+        "out += float(*NAXD(7, res, (res + (16 * static_cast<int64_t>(tid.y) * n_out + out_row + y_col + coord.x + j)), sizeof(T), sizeof(T)));",
         1,
     );
     patch(
         &mut s,
         "*(device vec<T, 4>*)(y + out_row + y_col + coord.x) = v;",
-        "*(device vec<T, 4>*)NAXV(8, y, (y + out_row + y_col + coord.x), 4 * sizeof(T), 4 * sizeof(T)) = v;",
+        "*(device vec<T, 4>*)NAXD(8, y, (y + out_row + y_col + coord.x), 4 * sizeof(T), 4 * sizeof(T)) = v;",
         1,
     );
     patch(
         &mut s,
         "out += float(bias_v[col + j]);",
-        "out += float(*NAXV(9, bias_v, (bias_v + (col + j)), sizeof(T), sizeof(T)));",
+        "out += float(*NAXD(9, bias_v, (bias_v + (col + j)), sizeof(T), sizeof(T)));",
         1,
     );
     patch(
         &mut s,
         "out += float(res[16 * static_cast<int64_t>(tid.y) * n_out + out_row + col + j]);",
-        "out += float(*NAXV(10, res, (res + (16 * static_cast<int64_t>(tid.y) * n_out + out_row + col + j)), sizeof(T), sizeof(T)));",
+        "out += float(*NAXD(10, res, (res + (16 * static_cast<int64_t>(tid.y) * n_out + out_row + col + j)), sizeof(T), sizeof(T)));",
         1,
     );
     patch(
         &mut s,
         "*(device vec<T, 4>*)(y + out_row + col) = v;",
-        "*(device vec<T, 4>*)NAXV(11, y, (y + out_row + col), 4 * sizeof(T), 4 * sizeof(T)) = v;",
+        "*(device vec<T, 4>*)NAXD(11, y, (y + out_row + col), 4 * sizeof(T), 4 * sizeof(T)) = v;",
         1,
     );
     // The threadgroup memory of the matrix-vector kernel: the partial results of the simdgroups and the sums of squares.
@@ -314,37 +314,37 @@ pub(super) fn affine_source(build: Build) -> String {
     patch(
         &mut s,
         "const float scale = float(sp[kk / GROUP_SIZE]);",
-        "const float scale = float(*NAXV(14, scales, (sp + kk / GROUP_SIZE), sizeof(S), sizeof(S)));",
+        "const float scale = float(*NAXD(14, scales, (sp + kk / GROUP_SIZE), sizeof(S), sizeof(S)));",
         1,
     );
     patch(
         &mut s,
         "const float bias = float(bp[kk / GROUP_SIZE]);",
-        "const float bias = float(*NAXV(15, biases, (bp + kk / GROUP_SIZE), sizeof(S), sizeof(S)));",
+        "const float bias = float(*NAXD(15, biases, (bp + kk / GROUP_SIZE), sizeof(S), sizeof(S)));",
         1,
     );
     patch(
         &mut s,
         "nax_store8(wd + 8 * c, nax_dequantize8(wp + (kk + 8 * c) * BITS / 8, scale, bias));",
-        "nax_store8(wd + 8 * c, nax_dequantize8(NAXV(16, w, (wp + (kk + 8 * c) * BITS / 8), (NAX_HALF_DEQUANT ? (BITS == 4 ? 4 : 8) : BITS), (NAX_HALF_DEQUANT ? (BITS == 4 ? 4 : 8) : 1)), scale, bias));",
+        "nax_store8(wd + 8 * c, nax_dequantize8(NAXD(16, w, (wp + (kk + 8 * c) * BITS / 8), (NAX_HALF_DEQUANT ? (BITS == 4 ? 4 : 8) : BITS), (NAX_HALF_DEQUANT ? (BITS == 4 ? 4 : 8) : 1)), scale, bias));",
         1,
     );
     patch(
         &mut s,
         "out += float(bias_v[y_col + tn + col]);",
-        "out += float(*NAXV(17, bias_v, (bias_v + (y_col + tn + col)), sizeof(T), sizeof(T)));",
+        "out += float(*NAXD(17, bias_v, (bias_v + (y_col + tn + col)), sizeof(T), sizeof(T)));",
         1,
     );
     patch(
         &mut s,
         "out += float(res[base + row * static_cast<int64_t>(N) + col]);",
-        "out += float(*NAXV(18, res, (res + (base + row * static_cast<int64_t>(N) + col)), sizeof(T), sizeof(T)));",
+        "out += float(*NAXD(18, res, (res + (base + row * static_cast<int64_t>(N) + col)), sizeof(T), sizeof(T)));",
         1,
     );
     patch(
         &mut s,
         "yp[row * static_cast<int64_t>(N) + col] = static_cast<T>(out);",
-        "*NAXV(19, y, (yp + (row * static_cast<int64_t>(N) + col)), sizeof(T), sizeof(T)) = static_cast<T>(out);",
+        "*NAXD(19, y, (yp + (row * static_cast<int64_t>(N) + col)), sizeof(T), sizeof(T)) = static_cast<T>(out);",
         1,
     );
     // The threadgroup memory of the tile kernel: the decoded tile of the matrix.
@@ -442,13 +442,13 @@ pub(super) fn gemm_source(build: Build) -> String {
     patch(
         &mut s,
         "*(device vec<T, 4>*)dst = v;",
-        "*(device vec<T, 4>*)NAXV(24, d, dst, 4 * sizeof(T), 4 * sizeof(T)) = v;",
+        "*(device vec<T, 4>*)NAXD(24, d, dst, 4 * sizeof(T), 4 * sizeof(T)) = v;",
         1,
     );
     patch(
         &mut s,
         "dst[e] = static_cast<T>(acc[i][j][4 * r + e]);",
-        "*NAXV(25, d, (dst + e), sizeof(T), sizeof(T)) = static_cast<T>(acc[i][j][4 * r + e]);",
+        "*NAXD(25, d, (dst + e), sizeof(T), sizeof(T)) = static_cast<T>(acc[i][j][4 * r + e]);",
         1,
     );
     s

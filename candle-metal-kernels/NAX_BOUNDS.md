@@ -197,7 +197,8 @@ use this module for the accelerators.
 cd candle-metal-kernels
 cargo test --lib nax_bounds                                       # the checks, 10 tests, about a minute
 cargo test --lib -- --ignored --nocapture affine_kernels_stay_in_bounds_full gemm_nax_stays_in_bounds_full
-                                                                  # NAXV_SEED / NAXV_PER_PIPELINE / NAXV_PER_TILE change the matrix
+                                                                  # (CANDLE_METAL_NAX_BOUNDS_SEED, _PER_PIPELINE and
+                                                                  # _PER_TILE change the matrix; _SWEEP the sweeps)
 cargo test --lib -- --ignored --nocapture nax_kernels_under_shader_validation   # children under the layer, ten minutes
 cargo test --lib -- --ignored --nocapture gpu_does_not_fault_on_invalid_addresses
 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_RESOURCE_USAGE=0 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
