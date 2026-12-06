@@ -5,6 +5,7 @@ use super::*;
 use crate::kernels::affine_quantized::{
     dispatch_matmul, nax_choice, nax_tile_plan, reset_nax_failed, splitk_plan, Plan, Rows,
 };
+use crate::metal::hazard::Use;
 use crate::metal::{Commands, ResidencySet};
 use core::ffi::c_void;
 use half::{bf16, f16};
@@ -80,21 +81,22 @@ fn bo(buffer: &Buffer) -> BufferOffset<'_> {
     }
 }
 
-/// The buffers among `buffers` that the hazard tracking of `encoder` was not told about since `clear_seen`: a read of a
-/// buffer that an earlier dispatch of the same encoder writes needs a barrier, and the encoder only puts one where its
-/// setters were told (a buffer bound through the raw encoder goes unordered, which no result of a product can show
-/// unless the timing is unlucky, because the weights, the norm weight and the bias of a model are written long
-/// before). Not an assertion: the encoder has to be ended before a failure unwinds through the test.
+/// The buffers among `buffers` that the hazard tracking of `encoder` was not told about since `clear_seen`, in the role
+/// that the kernel has for them (`name (read)`, `name (written)`): a read of a buffer that an earlier dispatch of the
+/// same encoder writes needs a barrier, and the encoder only puts one where its setters were told, and told right (a
+/// buffer bound through the raw encoder goes unordered, and so does one that a kernel writes and that is reported as an
+/// input, which no result of a product can show unless the timing is unlucky, because the weights, the norm weight
+/// and the bias of a model are written long before). Not an assertion: the encoder has to be ended before a failure
+/// unwinds through the test.
 fn untracked_buffers(
     encoder: &crate::metal::ComputeCommandEncoder,
-    buffers: &[(&str, &Buffer)],
+    buffers: &[(&str, &Buffer, Use)],
 ) -> Vec<String> {
-    let state = encoder.state.borrow();
-    buffers
+    let buffers: Vec<_> = buffers
         .iter()
-        .filter(|(_, buffer)| !state.knows(buffer.raw_ptr() as usize))
-        .map(|(name, _)| name.to_string())
-        .collect()
+        .map(|&(name, buffer, role)| (name, buffer.raw_ptr() as usize, role))
+        .collect();
+    encoder.state.borrow().untold(&buffers)
 }
 
 /// SplitMix64.
@@ -460,51 +462,85 @@ fn check_product(
     } else {
         workspace(device, spec, mnk)
     };
-    run(device, |encoder| match (forced, &ids) {
-        (None, None) => call_affine_matmul_t(
-            device,
-            encoder,
-            kernels,
-            spec,
-            mnk,
-            bo(&xb),
-            bo(&w),
-            bo(&s),
-            bo(&b),
-            bo(&out),
-            workspace.as_ref(),
-        ),
-        (None, Some(ids)) => call_affine_matmul_t_rows(
-            device,
-            encoder,
-            kernels,
-            spec,
-            mnk,
-            q.n,
-            bo(&xb),
-            (bo(&w), bo(&s), bo(&b)),
-            bo(ids),
-            bo(&out),
-            workspace.as_ref(),
-        ),
-        (Some(plan), ids) => dispatch_matmul(
-            device,
-            &encoder,
-            kernels,
-            spec,
-            plan,
-            mnk,
-            bo(&xb),
-            (bo(&w), bo(&s), bo(&b)),
-            ids.as_ref().map(|ids| Rows {
-                ids: bo(ids),
-                n_src: q.n,
-            }),
-            None,
-            bo(&out),
-            workspace.as_ref(),
-        ),
+    let mut untracked = Vec::new();
+    run(device, |encoder| {
+        let raw_encoder: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+        raw_encoder.state.borrow_mut().clear_seen();
+        let result = match (forced, &ids) {
+            (None, None) => call_affine_matmul_t(
+                device,
+                encoder,
+                kernels,
+                spec,
+                mnk,
+                bo(&xb),
+                bo(&w),
+                bo(&s),
+                bo(&b),
+                bo(&out),
+                workspace.as_ref(),
+            ),
+            (None, Some(ids)) => call_affine_matmul_t_rows(
+                device,
+                encoder,
+                kernels,
+                spec,
+                mnk,
+                q.n,
+                bo(&xb),
+                (bo(&w), bo(&s), bo(&b)),
+                bo(ids),
+                bo(&out),
+                workspace.as_ref(),
+            ),
+            (Some(plan), ids) => dispatch_matmul(
+                device,
+                &encoder,
+                kernels,
+                spec,
+                plan,
+                mnk,
+                bo(&xb),
+                (bo(&w), bo(&s), bo(&b)),
+                ids.as_ref().map(|ids| Rows {
+                    ids: bo(ids),
+                    n_src: q.n,
+                }),
+                None,
+                bo(&out),
+                workspace.as_ref(),
+            ),
+        };
+        if result.is_ok() {
+            let mut bound = vec![
+                ("activations", &xb, Use::Read),
+                ("weights", &w, Use::Read),
+                ("scales", &s, Use::Read),
+                ("biases", &b, Use::Read),
+                ("result", &out, Use::Write),
+            ];
+            if let Some(ids) = &ids {
+                bound.push(("row numbers", ids, Use::Read));
+            }
+            // (only the tile kernel splits K, and the workspace is what its partial products go through)
+            if let (Some(workspace), true) = (&workspace, matches!(forced, None | Some(Plan::Qmm)))
+            {
+                bound.push((
+                    "workspace (written by the partial products)",
+                    workspace,
+                    Use::Write,
+                ));
+                bound.push(("workspace (read by the reduction)", workspace, Use::Read));
+            }
+            untracked = untracked_buffers(raw_encoder, &bound);
+        }
+        result
     });
+    assert!(
+        untracked.is_empty(),
+        "{untracked:?} bound without telling the encoder, or told in the wrong role: {spec:?} {mnk:?} {forced:?} \
+         splitk={splitk}"
+    );
     let got_all = to_f64(spec.dtype, &out, m * n_out);
     // The columns that are checked: all of them, or the first and last ones and random ones.
     let mut cols: Vec<usize> = (0..n_out.min(6))
@@ -1350,20 +1386,25 @@ fn run_fused(
         };
         if result.is_ok() {
             let mut bound = vec![
-                ("activations", &xb),
-                ("weights", &w),
-                ("scales", &s),
-                ("biases", &b),
-                ("result", &outb),
+                ("activations", &xb, Use::Read),
+                ("weights", &w, Use::Read),
+                ("scales", &s, Use::Read),
+                ("biases", &b, Use::Read),
+                ("result", &outb, Use::Write),
             ];
             if fusion.norm {
-                bound.push(("norm weight", &nwb));
+                bound.push(("norm weight", &nwb, Use::Read));
             }
             if fusion.bias {
-                bound.push(("bias", &biasb));
+                bound.push(("bias", &biasb, Use::Read));
             }
-            if fusion.residual && !in_place_residual {
-                bound.push(("residual", &resb));
+            if fusion.residual {
+                // (in place, the residual is the buffer of the result: read and written)
+                bound.push(if in_place_residual {
+                    ("residual (the result's buffer)", &outb, Use::Read)
+                } else {
+                    ("residual", &resb, Use::Read)
+                });
             }
             untracked = untracked_buffers(raw_encoder, &bound);
         }
@@ -1371,7 +1412,7 @@ fn run_fused(
     });
     assert!(
         untracked.is_empty(),
-        "{untracked:?} bound without telling the encoder: {spec:?} m={m} n={} k={} {fusion:?} {forced:?}",
+        "{untracked:?} bound without telling the encoder, or told in the wrong role: {spec:?} m={m} n={} k={} {fusion:?} {forced:?}",
         q.n,
         q.k
     );
@@ -1630,6 +1671,131 @@ fn every_buffer_of_a_fused_product_is_known_to_the_encoder() {
     eprintln!(
         "[affine fused buffers] {products} products, the kernels the host chose: {kernel_names:?}"
     );
+}
+
+/// A split-K product of the tile kernel has a buffer that no operand names: the workspace that the caller passes in
+/// (`affine_matmul_t_workspace_bytes`), which the first dispatch writes (the partial sums, one slice per partition of K)
+/// and the second one reads (the reduction `affine_splitk_reduce`, which writes the result). The encoder has to be told
+/// about it with both roles and to the right dispatches, so that the reduction gets a barrier after the partial
+/// products: a workspace that is bound through the raw encoder in the first dispatch, or that is reported as an input
+/// there, makes the reduction read what is not written yet, which a result only shows when the timing is unlucky. The
+/// operands are checked in their roles too.
+#[test]
+fn a_split_k_product_tells_the_encoder_about_its_workspace_in_both_roles() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0x5911);
+    let mut products = 0;
+    for (bits, group_size, dtype) in [
+        (4usize, 64usize, DType::F16),
+        (8, 64, DType::F16),
+        (3, 32, DType::F32),
+        (4, 128, DType::BF16),
+    ] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        // few 32 x 32 tiles and a deep K: the product splits
+        for (m, n, k) in [
+            (40usize, 64usize, 1024usize),
+            (33, 96, 2048),
+            (96, 32, 1024),
+        ] {
+            let Some((split, _)) = splitk_plan(spec, (m, n, k)) else {
+                panic!(
+                    "{spec:?} {:?} does not split: the test is not testing",
+                    (m, n, k)
+                );
+            };
+            assert!(split > 1);
+            let q = HostQ::random(&mut rng, spec, n, k);
+            let (w, s, b) = q.buffers(&device);
+            let x: Vec<f64> = (0..m * k).map(|_| round_to(dtype, rng.normal())).collect();
+            let xb = from_f64(dtype, &device, &x);
+            let out = zero_buffer(&device, m * n * dtype_size(dtype));
+            let workspace = forced_workspace(&device, spec, (m, n, k)).unwrap();
+            let workspace_address = workspace.raw_ptr() as usize;
+            let mut untracked = Vec::new();
+            let mut order = Vec::new();
+            run(&device, |encoder| {
+                let raw_encoder: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+                raw_encoder.state.borrow_mut().clear_seen();
+                let result = dispatch_matmul(
+                    &device,
+                    &encoder,
+                    &kernels,
+                    spec,
+                    Plan::Qmm,
+                    (m, n, k),
+                    bo(&xb),
+                    (bo(&w), bo(&s), bo(&b)),
+                    None,
+                    None,
+                    bo(&out),
+                    Some(&workspace),
+                );
+                if result.is_ok() {
+                    untracked = untracked_buffers(
+                        raw_encoder,
+                        &[
+                            ("activations", &xb, Use::Read),
+                            ("weights", &w, Use::Read),
+                            ("scales", &s, Use::Read),
+                            ("biases", &b, Use::Read),
+                            ("result", &out, Use::Write),
+                            (
+                                "workspace (written by the partial products)",
+                                &workspace,
+                                Use::Write,
+                            ),
+                            ("workspace (read by the reduction)", &workspace, Use::Read),
+                        ],
+                    );
+                    // the dispatches: the partial products write the workspace, the reduction reads it after a
+                    // barrier and writes the result
+                    let state = raw_encoder.state.borrow();
+                    let log = state.dispatch_log();
+                    if log.len() != 2 {
+                        order.push(format!(
+                            "{} dispatches instead of the 2 of a split product",
+                            log.len()
+                        ));
+                    } else {
+                        let (partial, reduce) = (&log[0], &log[1]);
+                        if !partial.writes.contains(&workspace_address) {
+                            order.push("the first dispatch (the partial products) does not write the workspace".to_string());
+                        }
+                        if partial.reads.contains(&workspace_address) {
+                            order.push(
+                                "the first dispatch (the partial products) reads the workspace"
+                                    .to_string(),
+                            );
+                        }
+                        if !reduce.reads.contains(&workspace_address) {
+                            order.push(
+                                "the second dispatch (the reduction) does not read the workspace"
+                                    .to_string(),
+                            );
+                        }
+                        if !reduce.barrier {
+                            order.push("the reduction reads the workspace that the first dispatch writes, with no barrier before it".to_string());
+                        }
+                    }
+                }
+                result
+            });
+            assert!(
+                untracked.is_empty() && order.is_empty(),
+                "{untracked:?} bound without telling the encoder, or told in the wrong role; {order:?}: {spec:?} {:?}",
+                (m, n, k)
+            );
+            products += 1;
+        }
+    }
+    assert_eq!(products, 12);
 }
 
 /// The residual may be the buffer of the result (`y += x W^T`).

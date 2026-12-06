@@ -207,10 +207,47 @@ pub struct EncoderState {
     next_inputs: Vec<usize>,
     /// The dispatch being encoded needs a barrier before it.
     needs_barrier: bool,
-    /// Every buffer that was reported since `clear_seen`, whatever the segment: what a test asks
-    /// to know whether a kernel told the encoder about all the buffers that it binds.
+    /// Every buffer that was reported since `clear_seen`, whatever the segment, with the roles it
+    /// was reported in: what a test asks to know whether a kernel told the encoder about all the
+    /// buffers that it binds, and in the role that the kernel has for each (a buffer that a kernel
+    /// writes and that is reported as a read gives the dispatches that read it afterwards no barrier).
     #[cfg(test)]
-    seen: std::collections::HashSet<usize>,
+    seen: std::collections::HashMap<usize, Roles>,
+    /// The dispatches since `clear_seen`, in order. Only kept after a `clear_seen` (a test that
+    /// wants the log asks for it, and the tests that count the allocations of a dispatch function
+    /// do not: a record is two vectors).
+    #[cfg(test)]
+    dispatches: Vec<DispatchRecord>,
+    #[cfg(test)]
+    logging: bool,
+}
+
+/// What a kernel does with a buffer that it is bound to (tests).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Use {
+    /// The kernel reads it: reported with `read`.
+    Read,
+    /// The kernel writes it: reported with `write`.
+    Write,
+}
+
+/// The roles in which a buffer was reported since `clear_seen` (tests).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Roles {
+    pub(crate) read: bool,
+    pub(crate) written: bool,
+}
+
+/// What one dispatch told the tracker (tests): the addresses of the buffers it read and wrote, and
+/// whether a barrier was encoded before it.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DispatchRecord {
+    pub(crate) reads: Vec<usize>,
+    pub(crate) writes: Vec<usize>,
+    pub(crate) barrier: bool,
 }
 
 impl Default for EncoderState {
@@ -229,20 +266,59 @@ impl EncoderState {
             needs_barrier: false,
             #[cfg(test)]
             seen: Default::default(),
+            #[cfg(test)]
+            dispatches: Vec::new(),
+            #[cfg(test)]
+            logging: false,
         }
     }
 
-    /// Forgets which buffers were reported (tests).
+    /// Forgets which buffers were reported and the dispatches, and starts keeping the log of the
+    /// dispatches that follow, until the encoder ends (tests).
     #[cfg(test)]
     pub(crate) fn clear_seen(&mut self) {
         self.seen.clear();
+        self.dispatches.clear();
+        self.logging = true;
     }
 
     /// Whether a dispatch reported the buffer at `addr` since `clear_seen` (tests): every buffer
     /// that a kernel binds has to be, or a read of what an earlier dispatch writes goes unordered.
     #[cfg(test)]
     pub(crate) fn knows(&self, addr: usize) -> bool {
-        self.seen.contains(&addr)
+        self.seen.contains_key(&addr)
+    }
+
+    /// The roles in which the buffer at `addr` was reported since `clear_seen` (tests).
+    #[cfg(test)]
+    pub(crate) fn roles(&self, addr: usize) -> Roles {
+        self.seen.get(&addr).copied().unwrap_or_default()
+    }
+
+    /// The dispatches since `clear_seen`, with the buffers that each one reported (tests); empty
+    /// when `clear_seen` was never called.
+    #[cfg(test)]
+    pub(crate) fn dispatch_log(&self) -> &[DispatchRecord] {
+        &self.dispatches
+    }
+
+    /// The buffers among `buffers` (name, address, what the kernel does with it) that were not
+    /// reported since `clear_seen` in the role that the kernel has for them, as `name (role)` (tests):
+    /// a buffer that a kernel binds without telling the encoder, or tells as a read when the kernel
+    /// writes it (or the other way round), is a hazard that no result shows unless the timing is unlucky.
+    #[cfg(test)]
+    pub(crate) fn untold(&self, buffers: &[(&str, usize, Use)]) -> Vec<String> {
+        buffers
+            .iter()
+            .filter_map(|&(name, addr, role)| {
+                let roles = self.roles(addr);
+                match role {
+                    Use::Read if !roles.read => Some(format!("{name} (read)")),
+                    Use::Write if !roles.written => Some(format!("{name} (written)")),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// The dispatch that is being encoded reads the buffer at `addr`.
@@ -253,7 +329,9 @@ impl EncoderState {
         }
         self.next_inputs.push(addr);
         #[cfg(test)]
-        self.seen.insert(addr);
+        {
+            self.seen.entry(addr).or_default().read = true;
+        }
     }
 
     /// The dispatch that is being encoded writes the buffer at `addr`.
@@ -264,7 +342,9 @@ impl EncoderState {
         }
         self.next_outputs.push(addr);
         #[cfg(test)]
-        self.seen.insert(addr);
+        {
+            self.seen.entry(addr).or_default().written = true;
+        }
     }
 
     /// To be called right before a dispatch is encoded: returns whether a barrier has to be
@@ -273,6 +353,14 @@ impl EncoderState {
     #[inline]
     pub(crate) fn dispatch(&mut self) -> bool {
         let barrier = self.needs_barrier;
+        #[cfg(test)]
+        if self.logging {
+            self.dispatches.push(DispatchRecord {
+                reads: self.next_inputs.clone(),
+                writes: self.next_outputs.clone(),
+                barrier,
+            });
+        }
         if barrier {
             self.outputs.clear();
             self.inputs.clear();
@@ -295,7 +383,11 @@ impl EncoderState {
         self.next_inputs.clear();
         self.needs_barrier = false;
         #[cfg(test)]
-        self.seen.clear();
+        {
+            self.seen.clear();
+            self.dispatches.clear();
+            self.logging = false;
+        }
     }
 }
 
@@ -500,6 +592,83 @@ mod tests {
         t.read(c);
         t.write(b);
         assert!(t.dispatch());
+    }
+
+    /// The test hook that the checks of the kernels rely on: the roles in which a buffer was reported, the
+    /// dispatches in order with what each read and wrote and whether a barrier came before it, and the list of the
+    /// buffers that were not reported in the role that a kernel has for them.
+    #[test]
+    fn the_hook_for_tests_records_roles_and_the_dispatches() {
+        let (a, b, c, d) = (0x1000, 0x2000, 0x3000, 0x4000);
+        let mut t = EncoderState::new();
+        // (no log until it is asked for: the tests that count allocations must not pay for one)
+        t.read(d);
+        t.write(d);
+        assert!(!t.dispatch());
+        assert!(t.dispatch_log().is_empty());
+        t.clear_seen();
+        t.read(a);
+        t.write(b);
+        assert!(!t.dispatch());
+        t.read(b);
+        t.write(c);
+        assert!(t.dispatch());
+        let log: Vec<_> = t
+            .dispatch_log()
+            .iter()
+            .map(|d| (d.reads.clone(), d.writes.clone(), d.barrier))
+            .collect();
+        assert_eq!(log, [(vec![a], vec![b], false), (vec![b], vec![c], true)]);
+        // b was written by the first dispatch and read by the second
+        assert_eq!(
+            t.roles(a),
+            Roles {
+                read: true,
+                written: false
+            }
+        );
+        assert_eq!(
+            t.roles(b),
+            Roles {
+                read: true,
+                written: true
+            }
+        );
+        assert_eq!(
+            t.roles(c),
+            Roles {
+                read: false,
+                written: true
+            }
+        );
+        assert_eq!(t.roles(d), Roles::default());
+        // a buffer that is reported, but not in the role of the kernel, is as missing as one that is not reported
+        let untold = t.untold(&[
+            ("a", a, Use::Read),
+            ("b", b, Use::Write),
+            ("b again", b, Use::Read),
+            ("c", c, Use::Read),
+            ("d", d, Use::Write),
+            ("a as an output", a, Use::Write),
+        ]);
+        assert_eq!(
+            untold,
+            ["c (read)", "d (written)", "a as an output (written)"]
+        );
+        t.clear_seen();
+        assert!(t.dispatch_log().is_empty() && !t.knows(a) && t.roles(b) == Roles::default());
+        // the segment is not what the hook forgets: a read of what the segment wrote still needs a barrier
+        t.read(c);
+        t.write(d);
+        assert!(t.dispatch());
+        assert_eq!(t.dispatch_log().len(), 1);
+        t.reset();
+        assert!(t.dispatch_log().is_empty() && !t.knows(c));
+        // a new encoder does not log until it is asked to
+        t.read(c);
+        t.write(d);
+        t.dispatch();
+        assert!(t.dispatch_log().is_empty());
     }
 
     #[test]

@@ -1476,19 +1476,20 @@ fn where_cond_u32_f32() {
     assert_eq!(approx(results, 4), vec![-1.0f32, 2.0, -3.0, -4.0, 5.0, 6.0]);
 }
 
-/// The buffers among `buffers` that the hazard tracking of `encoder` was not told about since `clear_seen` (a buffer
-/// that the kernel reads and that was bound through the raw encoder gets no barrier after the dispatch that wrote it).
+/// The buffers among `buffers` that the hazard tracking of `encoder` was not told about since `clear_seen`, in the role
+/// that the kernel has for them (`name (read)`, `name (written)`): a buffer that the kernel reads and that was bound
+/// through the raw encoder gets no barrier after the dispatch that wrote it, and a buffer that the kernel writes and
+/// that is reported as an input gives its readers none.
 /// Not an assertion: the encoder has to be ended before a failure unwinds through the test.
 fn untracked_gemm_buffers(
     encoder: &crate::metal::CommandsGuard<'_>,
-    buffers: [(&str, &Buffer); 3],
+    buffers: [(&str, &Buffer, crate::metal::hazard::Use); 3],
 ) -> Vec<String> {
-    let state = encoder.as_ref().state.borrow();
-    buffers
+    let buffers: Vec<_> = buffers
         .into_iter()
-        .filter(|(_, buffer)| !state.knows(buffer.raw_ptr() as usize))
-        .map(|(name, _)| name.to_string())
-        .collect()
+        .map(|(name, buffer, role)| (name, buffer.raw_ptr() as usize, role))
+        .collect();
+    encoder.as_ref().state.borrow().untold(&buffers)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1544,13 +1545,17 @@ fn run_mlx_gemm<T: Clone>(
     .unwrap();
     let untracked = untracked_gemm_buffers(
         &encoder,
-        [("lhs", &lhs), ("rhs", &rhs), ("output", &output)],
+        [
+            ("lhs", &lhs, crate::metal::hazard::Use::Read),
+            ("rhs", &rhs, crate::metal::hazard::Use::Read),
+            ("output", &output, crate::metal::hazard::Use::Write),
+        ],
     );
     drop(encoder);
     commands.wait_until_completed().unwrap();
     assert!(
         untracked.is_empty(),
-        "{untracked:?} bound without telling the encoder: {dtype:?} {:?}",
+        "{untracked:?} bound without telling the encoder, or told in the wrong role: {dtype:?} {:?}",
         (b, m, n, k)
     );
 
@@ -1572,18 +1577,27 @@ fn the_encoder_knows_the_buffers_of_its_setters_and_not_the_others() {
     inner.set_input_buffer(0, Some(&input), 0);
     inner.set_output_buffer(1, Some(&output), 0);
     unsafe { inner.raw.setBuffer_offset_atIndex(Some(raw.as_ref()), 0, 2) };
-    let known: Vec<bool> = {
+    let (known, roles): (Vec<bool>, Vec<(bool, bool)>) = {
         let state = inner.state.borrow();
         [&input, &output, &raw, &other]
             .iter()
-            .map(|b| state.knows(b.raw_ptr() as usize))
-            .collect()
+            .map(|b| {
+                let addr = b.raw_ptr() as usize;
+                let roles = state.roles(addr);
+                (state.knows(addr), (roles.read, roles.written))
+            })
+            .unzip()
     };
     inner.state.borrow_mut().clear_seen();
     let forgotten = !inner.state.borrow().knows(input.raw_ptr() as usize);
     drop(encoder);
     commands.wait_until_completed().unwrap();
     assert_eq!(known, [true, true, false, false]);
+    // an input is reported as read and an output as written, and nothing else is
+    assert_eq!(
+        roles,
+        [(true, false), (false, true), (false, false), (false, false)]
+    );
     assert!(forgotten);
 }
 
@@ -1778,13 +1792,17 @@ fn mlx_gemm_linear_layout_matches_reference() {
                 .unwrap();
                 let untracked = untracked_gemm_buffers(
                     &encoder,
-                    [("lhs", &lhs), ("rhs", &rhs), ("output", &output)],
+                    [
+                        ("lhs", &lhs, crate::metal::hazard::Use::Read),
+                        ("rhs", &rhs, crate::metal::hazard::Use::Read),
+                        ("output", &output, crate::metal::hazard::Use::Write),
+                    ],
                 );
                 drop(encoder);
                 commands.wait_until_completed().unwrap();
                 assert!(
                     untracked.is_empty(),
-                    "{untracked:?} bound without telling the encoder: {dtype:?} {:?}",
+                    "{untracked:?} bound without telling the encoder, or told in the wrong role: {dtype:?} {:?}",
                     (b, m, n, k)
                 );
                 let raw: Vec<u16> = read_to_vec(&output, b * m * n);
@@ -1900,16 +1918,16 @@ fn precompiled_nax_gemm_gives_bit_identical_products() {
                 let untracked = untracked_gemm_buffers(
                     &encoder,
                     [
-                        ("lhs", &lhs_buffer),
-                        ("rhs", &rhs_buffer),
-                        ("output", &output),
+                        ("lhs", &lhs_buffer, crate::metal::hazard::Use::Read),
+                        ("rhs", &rhs_buffer, crate::metal::hazard::Use::Read),
+                        ("output", &output, crate::metal::hazard::Use::Write),
                     ],
                 );
                 drop(encoder);
                 commands.wait_until_completed().unwrap();
                 assert!(
                     untracked.is_empty(),
-                    "{untracked:?} bound without telling the encoder: {dtype:?} {:?}",
+                    "{untracked:?} bound without telling the encoder, or told in the wrong role: {dtype:?} {:?}",
                     (b, m, n, k)
                 );
                 read_to_vec(&output, b * m * n)
