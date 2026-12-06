@@ -4670,3 +4670,98 @@ fn argmax_row_matches_the_reference() {
         }
     }
 }
+
+/// Both buffers of `argmax_row` are known to the hazard tracking of the encoder: the logits are read after the dispatch
+/// that wrote them, and the index is read by the dispatch of the next step (the embedding lookup) and by the
+/// host after the copy. A binding through the raw encoder would go unordered, which no result shows unless
+/// the timing is unlucky: this checks it directly.
+#[test]
+fn argmax_row_tells_the_encoder_about_its_buffers() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let input = new_buffer(&device, &vec![f16::from_f32(1.0); 4 * 1000]);
+    let output = new_buffer(&device, &[0u32; 4]);
+    let untracked = {
+        let encoder = commands.command_encoder().unwrap();
+        let raw: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+        raw.state.borrow_mut().clear_seen();
+        call_argmax_row(
+            &device,
+            &encoder,
+            &kernels,
+            DType::F16,
+            4,
+            1000,
+            BufferOffset {
+                buffer: &input,
+                offset_in_bytes: 0,
+            },
+            &output,
+        )
+        .unwrap();
+        let state = raw.state.borrow();
+        [("logits", &input), ("index", &output)]
+            .into_iter()
+            .filter(|(_, b)| !state.knows(b.raw_ptr() as usize))
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    commands.wait_until_completed().unwrap();
+    assert!(
+        untracked.is_empty(),
+        "{untracked:?} bound without telling the encoder"
+    );
+}
+
+/// `argmax_row` allocates nothing once its pipeline exists (the pipeline is looked up by name for every dispatch).
+/// (Not in a debug build, where the Objective-C bindings allocate for every message they send:
+/// `cargo test --release -- --ignored dispatching_`.)
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the Objective-C bindings allocate in debug builds: run with --release"
+)]
+fn dispatching_argmax_row_allocates_nothing() {
+    let device = device();
+    let kernels = Kernels::new();
+    for (dtype, rows, n) in [
+        (DType::F16, 1usize, 51648usize),
+        (DType::BF16, 2, 1001),
+        (DType::F32, 1, 151936),
+    ] {
+        let input = device
+            .new_buffer(rows * n * dtype.size_in_bytes(), RESOURCE_OPTIONS)
+            .unwrap();
+        let output = new_buffer(&device, &vec![0u32; rows]);
+        let commands = commands(&device);
+        let encoder = commands.command_encoder().unwrap();
+        let call = || {
+            call_argmax_row(
+                &device,
+                &encoder,
+                &kernels,
+                dtype,
+                rows,
+                n,
+                BufferOffset {
+                    buffer: &input,
+                    offset_in_bytes: 0,
+                },
+                &output,
+            )
+            .unwrap()
+        };
+        for _ in 0..8 {
+            call();
+        }
+        let ((), allocated) = crate::kernel::tests::counting::allocations(|| {
+            for _ in 0..100 {
+                call();
+            }
+        });
+        drop(encoder);
+        commands.wait_until_completed().unwrap();
+        assert_eq!(allocated, 0, "{dtype:?} rows={rows} n={n}");
+    }
+}
