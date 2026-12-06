@@ -150,7 +150,14 @@ that its function declares and needs (a manifest that was recorded before the ke
 that was written by hand) is counted in `PrewarmReport::failed`, the tool names the line and the
 constants, nothing is built from it and nothing ends. The same holds for `Kernels::load_pipeline`
 without constants for such a function: an error. A line that gives more than the function declares is
-harmless and is created as before.
+harmless and is created as before, as long as its index is one that Metal has: Metal aborts the process
+for a function constant at an index above 65535 (`failed assertion: Constant index (N) must be smaller
+than 65536`) just as it does for a function without its values, so such a line cannot be read
+(`parse_manifest` lists it as unreadable, `pipeline_manifest check` names it and fails, and
+`MetalDevice::prewarm_kernels` counts it as failed), `Kernels::check_pipeline_spec` refuses a `PipelineSpec`
+that was made in code with one, and the creation of the function constant values (`Library::get_function`,
+so every `load_pipeline*` of this crate) is an error for one: every value that this crate gives a function
+constant goes through that check.
 
 ### Keep the GPU code between runs: `CANDLE_METAL_PIPELINE_CACHE`
 

@@ -32,6 +32,8 @@ impl Library {
     /// the library gives for its plain name, and Metal does not fail when one is tried, it aborts
     /// the process (`Compute Pipeline Descriptor Validation: function ... cannot be used to
     /// build a pipeline state`). So asking for such a function without values is an error here.
+    /// So is a value for a function constant at an index that Metal cannot have (see
+    /// [`MAX_FUNCTION_CONSTANT_INDEX`]), which Metal does not report either.
     pub fn get_function(
         &self,
         name: &str,
@@ -42,7 +44,7 @@ impl Library {
                 .raw
                 .newFunctionWithName_constantValues_error(
                     &NSString::from_str(name),
-                    &constant_values.function_constant_values().raw,
+                    &constant_values.function_constant_values()?.raw,
                 )
                 .map_err(|e| MetalKernelError::LoadFunctionError(e.to_string()))?,
             None => self
@@ -144,6 +146,23 @@ impl AsRef<ProtocolObject<dyn MTLFunction>> for Function {
     }
 }
 
+/// The largest index that a function constant can have: Metal does not report a value for a larger
+/// one as an error, it ends the process (`failed assertion: Constant index (N) must be smaller than
+/// 65536`). Everything of this crate that gives a value to a function constant refuses a larger
+/// index with an error.
+pub const MAX_FUNCTION_CONSTANT_INDEX: usize = 65535;
+
+/// An error for an index that Metal cannot have for a function constant.
+pub(crate) fn check_constant_index(index: usize) -> Result<(), MetalKernelError> {
+    if index > MAX_FUNCTION_CONSTANT_INDEX {
+        return Err(MetalKernelError::InvalidInput(format!(
+            "the function constant index {index} does not exist: the largest index that Metal has is \
+             {MAX_FUNCTION_CONSTANT_INDEX}"
+        )));
+    }
+    Ok(())
+}
+
 pub struct FunctionConstantValues {
     raw: Retained<MTLFunctionConstantValues>,
 }
@@ -155,9 +174,18 @@ impl FunctionConstantValues {
         }
     }
 
-    pub fn set_constant_value_at_index<T>(&self, value: &T, dtype: MTLDataType, index: usize) {
+    /// Gives the constant at `index` its value. An index above [`MAX_FUNCTION_CONSTANT_INDEX`] is an
+    /// error: Metal ends the process for it.
+    pub fn set_constant_value_at_index<T>(
+        &self,
+        value: &T,
+        dtype: MTLDataType,
+        index: usize,
+    ) -> Result<(), MetalKernelError> {
+        check_constant_index(index)?;
         let value = ptr::NonNull::new(value as *const T as *mut c_void).unwrap();
-        unsafe { self.raw.setConstantValue_type_atIndex(value, dtype, index) }
+        unsafe { self.raw.setConstantValue_type_atIndex(value, dtype, index) };
+        Ok(())
     }
 }
 
@@ -215,25 +243,27 @@ impl ConstantValues {
         &self.0
     }
 
-    fn function_constant_values(&self) -> FunctionConstantValues {
+    /// The values for Metal; an error for an index that Metal cannot have (it does not report
+    /// one, it ends the process). Only a pipeline that does not exist yet needs this.
+    fn function_constant_values(&self) -> Result<FunctionConstantValues, MetalKernelError> {
         let f = FunctionConstantValues::new();
         for (index, value) in &self.0 {
             let ty = value.data_type();
             match value {
                 Value::USize(v) => {
-                    f.set_constant_value_at_index(v, ty, *index);
+                    f.set_constant_value_at_index(v, ty, *index)?;
                 }
                 Value::F32(v) => {
-                    f.set_constant_value_at_index(v, ty, *index);
+                    f.set_constant_value_at_index(v, ty, *index)?;
                 }
                 Value::U16(v) => {
-                    f.set_constant_value_at_index(v, ty, *index);
+                    f.set_constant_value_at_index(v, ty, *index)?;
                 }
                 Value::Bool(v) => {
-                    f.set_constant_value_at_index(v, ty, *index);
+                    f.set_constant_value_at_index(v, ty, *index)?;
                 }
             }
         }
-        f
+        Ok(f)
     }
 }

@@ -247,8 +247,9 @@ pub struct PrewarmReport {
     pub requested: usize,
     /// The pipelines that did not exist yet and were created.
     pub created: usize,
-    /// The pipelines that could not be created: a function that the library does not have, or a
-    /// line that gives no value to a function constant that the function needs (see
+    /// The pipelines that could not be created: a function that the library does not have, a
+    /// line that gives no value to a function constant that the function needs, or a value for a
+    /// function constant at an index that Metal does not have (see
     /// [`Kernels::check_pipeline_spec`]), for instance, in a manifest of another version of the
     /// crate or one that was written by hand.
     pub failed: usize,
@@ -819,7 +820,9 @@ impl Kernels {
     /// the kernel declares. A line that does not is stale (the kernel changed after the manifest
     /// was recorded: it has a constant more now) or was written by hand, and the pipeline that it
     /// would make is not the one that anything asks for. (More values than the function declares
-    /// are not a mistake: Metal ignores them.)
+    /// are not a mistake: Metal ignores them, as long as their index is one that Metal has, at
+    /// most [`MAX_FUNCTION_CONSTANT_INDEX`](crate::metal::MAX_FUNCTION_CONSTANT_INDEX). Metal ends
+    /// the process for a larger one, so that is an error here, whatever the function.)
     ///
     /// A line without any value for a function that declares constants would not be a failure
     /// of the call that creates the pipeline but the end of the process: Metal aborts when it
@@ -830,6 +833,10 @@ impl Kernels {
         device: &Device,
         spec: &PipelineSpec,
     ) -> Result<(), MetalKernelError> {
+        // (first: it needs no library, and Metal aborts the process for such an index)
+        for (index, _) in &spec.constants {
+            crate::metal::library::check_constant_index(*index)?;
+        }
         let defines = spec.defines.as_deref().map(intern);
         let library = self.load_library_with_defines(device, spec.source, defines)?;
         let declared = library
@@ -875,8 +882,9 @@ impl Kernels {
     /// second when the kernels are created one by one as the model needs them takes the time of
     /// the slowest one. Pipelines that cannot be created are counted in the report and skipped;
     /// they are tried again, and fail again, when something uses them. Every line is checked
-    /// first with [`Kernels::check_pipeline_spec`], so a stale or hand written line is a counted
-    /// failure and never ends the process.
+    /// first with [`Kernels::check_pipeline_spec`], so a stale or hand written line (also one that
+    /// names a function constant at an index that Metal does not have) is a counted failure and
+    /// never ends the process.
     pub fn prewarm(
         &self,
         device: &Device,
@@ -1435,6 +1443,162 @@ pub(crate) mod tests {
         // asking again: the pipelines exist, the stale lines fail again
         let again = kernels.prewarm(&device, &manifest, 2);
         assert_eq!((again.created, again.failed), (0, bad.len()));
+    }
+
+    /// Metal does not report a value for a function constant at an index above 65535 as an error: it
+    /// ends the process (`failed assertion: Constant index (N) must be smaller than 65536`), also
+    /// for a function without constants and for an otherwise complete line. Every way into Metal's
+    /// function constant values of this crate refuses such an index with an error (an abort here is
+    /// a crash of the whole test binary): the values themselves, `Library::get_function`, the
+    /// check of a line that was made in code, the prewarm, and the creation of a pipeline by the
+    /// dispatch paths (`load_pipeline_with_constants`, the borrowed lookup). The pair at the limit:
+    /// 65535 is an index that Metal has (a constant that the function does not declare is
+    /// ignored), 65536 is not.
+    #[test]
+    fn a_function_constant_index_that_metal_does_not_have_is_an_error_and_not_an_abort() {
+        use crate::metal::library::{FunctionConstantValues, MAX_FUNCTION_CONSTANT_INDEX};
+        use crate::Value;
+        assert_eq!(MAX_FUNCTION_CONSTANT_INDEX, 65535);
+        let too_big = [
+            MAX_FUNCTION_CONSTANT_INDEX + 1,
+            u32::MAX as usize,
+            u32::MAX as usize + 1,
+            usize::MAX,
+        ];
+        let device = Device::system_default().unwrap();
+        let kernels = Kernels::new();
+
+        // 1. the values of Metal
+        let values = FunctionConstantValues::new();
+        values
+            .set_constant_value_at_index(&true, objc2_metal::MTLDataType::Bool, 65535)
+            .unwrap();
+        for index in too_big {
+            let error = values
+                .set_constant_value_at_index(&true, objc2_metal::MTLDataType::Bool, index)
+                .expect_err(&format!("index {index}"))
+                .to_string();
+            assert!(
+                error.contains(&index.to_string()) && error.contains("65535"),
+                "{error}"
+            );
+        }
+
+        // 2. the function of a library, with every kind of value
+        let library = kernels.load_library(&device, Source::Unary).unwrap();
+        for value in [
+            Value::Bool(true),
+            Value::U16(3),
+            Value::USize(3),
+            Value::F32(1.5),
+        ] {
+            library
+                .get_function("cos_f32", Some(&ConstantValues::new(vec![(65535, value)])))
+                .unwrap_or_else(|e| panic!("{value:?} at 65535: {e}"));
+            for index in too_big {
+                let constants = ConstantValues::new(vec![(index, value)]);
+                let error = library
+                    .get_function("cos_f32", Some(&constants))
+                    .err()
+                    .unwrap_or_else(|| panic!("{value:?} at {index} gave a function"))
+                    .to_string();
+                assert!(error.contains(&index.to_string()), "{error}");
+            }
+        }
+
+        // 3. the check of a line, and the prewarm of lines that were made in code (the ones that
+        // are read from text are refused when they are read, see `pipeline_spec`)
+        let spec = |source, name: &str, constants: Vec<(usize, Value)>| PipelineSpec {
+            source,
+            defines: None,
+            name: name.to_string(),
+            constants,
+        };
+        // (the constants that `sdpa_vector_float16_t_128` needs)
+        let sdpa = |extra: Option<usize>| {
+            let mut constants = vec![(20, Value::Bool(true)), (22, Value::Bool(false))];
+            constants.extend(extra.map(|index| (index, Value::Bool(true))));
+            spec(Source::Sdpa, "sdpa_vector_float16_t_128", constants)
+        };
+        let unary = |index: usize| spec(Source::Unary, "cos_f32", vec![(index, Value::Bool(true))]);
+        let good = [sdpa(None), sdpa(Some(65535)), unary(65535), unary(5)];
+        let mut bad = Vec::new();
+        for index in too_big {
+            bad.push(unary(index));
+            // an otherwise complete line, and the index among the good ones in the other order
+            bad.push(sdpa(Some(index)));
+            let mut first = sdpa(Some(index));
+            first.constants.rotate_right(1);
+            bad.push(first);
+        }
+        for line in &good {
+            kernels
+                .check_pipeline_spec(&device, line)
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+        for line in &bad {
+            let error = kernels
+                .check_pipeline_spec(&device, line)
+                .expect_err(&line.to_string())
+                .to_string();
+            assert!(error.contains("65535"), "{line}: {error}");
+        }
+        // the lines in an order that mixes them
+        let mut manifest = Vec::new();
+        let (mut goods, mut bads) = (good.iter(), bad.iter());
+        loop {
+            let (first, line) = (bads.next(), goods.next());
+            if first.is_none() && line.is_none() {
+                break;
+            }
+            manifest.extend(first.cloned());
+            manifest.extend(line.cloned());
+        }
+        let report = kernels.prewarm(&device, &manifest, 4);
+        assert_eq!(report.requested, good.len() + bad.len());
+        assert_eq!(report.skipped, 0);
+        assert_eq!((report.created, report.failed), (good.len(), bad.len()));
+        assert_eq!(kernels.stats().pipelines, good.len() as u64);
+        assert_eq!(kernels.used_pipelines().len(), good.len());
+        // asking again: the good ones exist, the bad ones fail again
+        let again = kernels.prewarm(&device, &manifest, 2);
+        assert_eq!((again.created, again.failed), (0, bad.len()));
+
+        // 4. what the dispatch paths do to get a pipeline: an error, which leaves no trace
+        let stats = kernels.stats();
+        for index in too_big {
+            let constants = ConstantValues::new(vec![(index, Value::Bool(true))]);
+            for _ in 0..2 {
+                assert!(kernels
+                    .load_pipeline_with_constants(
+                        &device,
+                        Source::Unary,
+                        "cos_f32",
+                        Some(constants.clone())
+                    )
+                    .is_err());
+                assert!(kernels
+                    .load_pipeline_with_defines_ref(
+                        &device,
+                        Source::Unary,
+                        None,
+                        "cos_f32",
+                        Some(&constants)
+                    )
+                    .is_err());
+            }
+        }
+        assert_eq!(kernels.stats(), stats);
+        assert_eq!(kernels.used_pipelines().len(), good.len());
+        // (and the same function with the constants of the good lines is still there to be made)
+        kernels
+            .load_pipeline_with_constants(
+                &device,
+                Source::Unary,
+                "cos_f32",
+                Some(ConstantValues::new(vec![(65535, Value::Bool(false))])),
+            )
+            .unwrap();
     }
 
     #[test]

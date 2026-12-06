@@ -9,10 +9,12 @@
 //! A manifest is a text file with one pipeline per line, in the order in which they were created,
 //! four fields separated by tabs: the source (as [`Source::name`]), the function, the values of
 //! its function constants (`index=kind:value`, comma separated, kinds `b`ool, `u`size, `h` for
-//! u16 and `f` for an f32 given by its bits in hexadecimal) and the definitions that specialize
+//! u16 and `f` for an f32 given by its bits in hexadecimal; an index is at most 65535, the largest
+//! that Metal has: a line with a larger one cannot be read) and the definitions that specialize
 //! the library (with `\n` for a new line and `\\` for a backslash). Lines that start with `#` are
 //! comments.
 
+use crate::metal::MAX_FUNCTION_CONSTANT_INDEX;
 use crate::{ConstantValues, Source, Value};
 use std::fmt;
 use std::str::FromStr;
@@ -72,6 +74,13 @@ fn parse_constant(text: &str) -> Result<(usize, Value), String> {
     let (index, rest) = text.split_once('=').ok_or_else(bad)?;
     let (kind, value) = rest.split_once(':').ok_or_else(bad)?;
     let index = index.parse::<usize>().map_err(|_| bad())?;
+    // (Metal ends the process for a larger one: such a line is not a pipeline that can be made)
+    if index > MAX_FUNCTION_CONSTANT_INDEX {
+        return Err(format!(
+            "the function constant index {index} does not exist: the largest index that Metal \
+             has is {MAX_FUNCTION_CONSTANT_INDEX}"
+        ));
+    }
     let value = match kind {
         "b" => Value::Bool(match value {
             "0" => false,
@@ -230,6 +239,67 @@ mod tests {
             specs[1].constants,
             [(20, Value::Bool(true)), (22, Value::Bool(false))]
         );
+    }
+
+    /// Metal ends the process for a function constant at an index above 65535 (`failed assertion:
+    /// Constant index (N) must be smaller than 65536`), so a line that has one is not a pipeline
+    /// that can be made: it is a line that cannot be read, with a message that says why. The lines
+    /// are the ones that abort Metal (a huge index on a function without constants, on an
+    /// otherwise complete line, `usize::MAX`), the pair at the limit and the indices that do not
+    /// even parse.
+    #[test]
+    fn a_function_constant_index_that_metal_cannot_have_makes_the_line_unreadable() {
+        let usize_max = format!("Unary\tcos_f32\t{}=b:1\t\n", usize::MAX);
+        let above_u32 = format!("Unary\tcos_f32\t{}=b:1\t\n", u64::from(u32::MAX) + 1);
+        let complete_gemm = format!(
+            "GemmNax\tgemm_nax_nt_32x64_w1x2\t0=b:1,1=b:1,{}=b:1\t#define GEMM_T half\\n\n",
+            usize::MAX
+        );
+        // the pair at the limit: 65535 is an index that Metal has, 65536 is not
+        let (specs, rejected) =
+            parse_manifest("Unary\tcos_f32\t65535=b:1\t\nUnary\tcos_f32\t65536=b:1\t\n");
+        assert_eq!(specs.len(), 1, "{specs:?}");
+        assert_eq!(specs[0].constants, [(65535, Value::Bool(true))]);
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert!(
+            rejected[0].contains("65536") && rejected[0].contains("65535"),
+            "the message names the index and the limit: {}",
+            rejected[0]
+        );
+        for line in [
+            usize_max.as_str(),
+            above_u32.as_str(),
+            complete_gemm.as_str(),
+            // (more than a usize, negative, empty: unreadable for the older reason)
+            "Unary\tcos_f32\t99999999999999999999=b:1\t\n",
+            "Unary\tcos_f32\t-1=b:1\t\n",
+            "Unary\tcos_f32\t=b:1\t\n",
+            // the limit in the middle of a list of otherwise good values, in every position
+            "Sdpa\tsdpa_vector_float16_t_128\t20=b:1,65536=b:1,22=b:0\t\n",
+            "Sdpa\tsdpa_vector_float16_t_128\t65536=b:1,20=b:1,22=b:0\t\n",
+            "Sdpa\tsdpa_vector_float16_t_128\t20=b:1,22=b:0,65536=b:1\t\n",
+        ] {
+            let (specs, rejected) = parse_manifest(line);
+            assert!(specs.is_empty(), "{line:?} was read as {specs:?}");
+            assert_eq!(rejected.len(), 1, "{line:?}: {rejected:?}");
+            // such a line is not accepted by the parser of one line either
+            assert!(line.trim_end_matches('\n').parse::<PipelineSpec>().is_err());
+        }
+        // what is above the limit is refused for every kind of value
+        for kind in ["b:1", "u:7", "h:7", "f:3f800000"] {
+            assert!(
+                format!("Unary\tcos_f32\t65536={kind}\t")
+                    .parse::<PipelineSpec>()
+                    .is_err(),
+                "{kind}"
+            );
+            assert!(
+                format!("Unary\tcos_f32\t65535={kind}\t")
+                    .parse::<PipelineSpec>()
+                    .is_ok(),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

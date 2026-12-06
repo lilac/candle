@@ -63,6 +63,66 @@ fn a_manifest_prewarms_another_device_on_a_background_thread() -> Result<()> {
     Ok(())
 }
 
+/// A manifest line that cannot be read or created is a failed pipeline in the report of
+/// `prewarm_kernels`, never an error and never the end of the process. Metal ends the process for
+/// a function constant at an index above 65535 (`failed assertion: Constant index (N) must be
+/// smaller than 65536`), also in a function that has none and in an otherwise complete line:
+/// indices of `usize::MAX` and of 2^32 on a function without constants, 65536 and `usize::MAX`
+/// on a complete one, the pair at the limit, a line that lacks the constants of its function,
+/// and the lines that never could be made.
+#[test]
+fn a_manifest_line_that_cannot_be_read_or_created_is_a_failed_pipeline() -> Result<()> {
+    let (device, metal) = metal()?;
+    let good = [
+        "Unary\tcos_f32\t\t",
+        // (an index that Metal has, and a constant that the function does not declare: ignored)
+        "Unary\tcos_f32\t65535=b:1\t",
+        "Unary\tcos_f32\t5=b:1\t",
+        "Sdpa\tsdpa_vector_float16_t_128\t20=b:1,22=b:0\t",
+    ];
+    let bad = [
+        "Unary\tcos_f32\t18446744073709551615=b:1\t",
+        "Unary\tcos_f32\t4294967296=b:1\t",
+        "GemmNax\tgemm_nax_nt_32x64_w1x2\t0=b:1,1=b:1,18446744073709551615=b:1\t#define GEMM_T half\\n",
+        "Unary\tcos_f32\t65536=b:1\t",
+        "Sdpa\tsdpa_vector_float16_t_128\t20=b:1,65536=b:1,22=b:0\t",
+        // (a function that declares constants and a line that gives none of them)
+        "Sdpa\tsdpa_vector_float16_t_128\t\t",
+        "NoSuchSource\tx\t\t",
+        "Unary\tno_such_kernel\t\t",
+    ];
+    // the good ones and the bad ones mixed, with a comment, an empty line and CRLF line ends
+    let mut text = String::from("# candle-metal pipelines v1\n\n");
+    for i in 0..bad.len().max(good.len()) {
+        for line in [bad.get(i), good.get(i)].into_iter().flatten() {
+            text.push_str(line);
+            text.push_str(if i % 2 == 0 { "\n" } else { "\r\n" });
+        }
+    }
+    let report = metal.prewarm_kernels(&text, 2);
+    assert_eq!(report.requested, good.len() + bad.len(), "{report:?}");
+    assert_eq!(report.skipped, 0, "{report:?}");
+    assert_eq!((report.created, report.failed), (good.len(), bad.len()));
+    assert_eq!(report.created as u64, metal.kernel_stats().pipelines);
+    // the bad ones left nothing behind, the device works
+    assert_eq!(metal.kernels_manifest().lines().count() - 1, report.created);
+    assert_eq!(computation(&device)?.len(), 64);
+    // the whole of the bad ones, alone: nothing is created and nothing ends
+    let (_device, other) = metal_second()?;
+    let report = other.prewarm_kernels(&format!("{}\n", bad.join("\n")), 3);
+    assert_eq!(
+        (
+            report.requested,
+            report.created,
+            report.failed,
+            report.skipped
+        ),
+        (bad.len(), 0, bad.len(), 0)
+    );
+    assert_eq!(other.kernel_stats().pipelines, 0);
+    Ok(())
+}
+
 fn metal_second() -> Result<(Device, MetalDevice)> {
     // `Device::new_metal` makes a new device (new kernels, queue and allocator) every time
     metal()
