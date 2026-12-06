@@ -4031,6 +4031,177 @@ fn a_command_buffer_started_while_the_gpu_is_busy_has_the_usual_size() {
     commands.wait_until_completed().unwrap();
 }
 
+/// `flush_async` commits without waiting; the handle waits for the work encoded before it and nothing
+/// else, and a loop that commits for ever without waiting does not collect the command buffers.
+#[test]
+fn flush_async_waits_for_its_own_work_only() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 50, 4).unwrap();
+    // Nothing encoded: nothing to wait for.
+    let nothing = commands.flush_async().unwrap();
+    assert!(nothing.is_complete());
+    nothing.wait().unwrap();
+    // A product of two 4096 x 4096 matrices (137 GFLOP, tens of milliseconds) keeps the GPU busy.
+    let n = 4096;
+    let lhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let rhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let out = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_gemm(
+            &dev,
+            &encoder,
+            &kernels,
+            GemmDType::F32,
+            (1, n, n, n),
+            &[n * n, n, 1],
+            0,
+            &lhs,
+            &[n * n, n, 1],
+            0,
+            &rhs,
+            &out,
+        )
+        .unwrap();
+    }
+    let big = commands.flush_async().unwrap();
+    // The product is on the GPU, not finished (the call did not wait for it).
+    assert!(!big.is_complete());
+    // A small operation after it: its handle completes after the product's, whichever is asked first.
+    let x = new_buffer(&dev, &[1.0f32, 2.0, 3.0, 4.0]);
+    let y = new_buffer(&dev, &[0.0f32; 4]);
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_unary_contiguous(
+            &dev,
+            &encoder,
+            &kernels,
+            unary::contiguous::sqr::FLOAT,
+            4,
+            4,
+            BufferOffset {
+                buffer: &x,
+                offset_in_bytes: 0,
+            },
+            &y,
+        )
+        .unwrap();
+    }
+    let small = commands.flush_async().unwrap();
+    small.wait().unwrap();
+    assert!(small.is_complete());
+    assert_eq!(read_to_vec::<f32>(&y, 4), vec![1.0, 4.0, 9.0, 16.0]);
+    // The queue is a FIFO: the product has finished too, and waiting for it now returns at once.
+    assert!(big.is_complete());
+    big.wait().unwrap();
+    // A clone is the same work.
+    let again = small.clone();
+    assert!(again.is_complete());
+}
+
+/// The handle of `flush_async` is that of the last commit even when another thread's wait has taken the
+/// list of the buffers in flight.
+#[test]
+fn flush_async_handle_survives_a_concurrent_wait() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Arc::new(Commands::with_limits(queue, &residency_set, 50, 4).unwrap());
+    // 8192^3 multiply-adds in f32: hundreds of milliseconds, far longer than the start of a thread.
+    let n = 8192;
+    let lhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let rhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let out = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_gemm(
+            &dev,
+            &encoder,
+            &kernels,
+            GemmDType::F32,
+            (1, n, n, n),
+            &[n * n, n, 1],
+            0,
+            &lhs,
+            &[n * n, n, 1],
+            0,
+            &rhs,
+            &out,
+        )
+        .unwrap();
+    }
+    let first = commands.flush_async().unwrap();
+    assert!(!first.is_complete());
+    // Another thread waits for everything: it takes the list of the buffers in flight.
+    let waiter = {
+        let commands = Arc::clone(&commands);
+        std::thread::spawn(move || commands.wait_until_completed().unwrap())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // Nothing was encoded since: the handle is still the one of the product, which is running.
+    let second = commands.flush_async().unwrap();
+    assert!(
+        !second.is_complete(),
+        "the handle forgot the work in flight"
+    );
+    second.wait().unwrap();
+    assert!(first.is_complete());
+    waiter.join().unwrap();
+}
+
+/// A loop that commits one command buffer per step and never waits keeps no record of the buffers that
+/// completed (the record is bounded by what is in flight, not by the number of steps).
+#[test]
+fn a_loop_that_never_waits_does_not_collect_command_buffers() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 1, 1).unwrap();
+    let x = new_buffer(&dev, &[1.0f32; 64]);
+    let y = new_buffer(&dev, &[0.0f32; 64]);
+    let mut last = None;
+    for step in 0..3000 {
+        {
+            let encoder = commands.command_encoder().unwrap();
+            call_unary_contiguous(
+                &dev,
+                &encoder,
+                &kernels,
+                unary::contiguous::sqr::FLOAT,
+                4,
+                64,
+                BufferOffset {
+                    buffer: &x,
+                    offset_in_bytes: 0,
+                },
+                &y,
+            )
+            .unwrap();
+        }
+        let submission = commands.flush_async().unwrap();
+        // The host reads one step behind, like a pipelined decode loop.
+        if let Some(previous) = last.replace(submission) {
+            if step % 3 == 0 {
+                let previous: crate::metal::Submission = previous;
+                previous.wait().unwrap();
+            }
+        }
+    }
+    let in_flight = commands.in_flight_len();
+    assert!(
+        in_flight < 1000,
+        "{in_flight} of 3000 command buffers are remembered"
+    );
+    last.unwrap().wait().unwrap();
+    commands.wait_until_completed().unwrap();
+    assert_eq!(commands.in_flight_len(), 0);
+}
+
 /// The bytes of a slice of plain numbers.
 fn bytes_of<T>(v: &[T]) -> &[u8] {
     // SAFETY: the slice is valid for `size_of_val(v)` bytes and `u8` has no alignment or validity
