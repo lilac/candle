@@ -124,6 +124,35 @@ impl MetalDevice {
         Ok(())
     }
 
+    /// How many encoders the queue of this device has handed out so far: every launch of a kernel
+    /// takes one (a launch of several dispatches too) and so does every copy through the blit
+    /// encoder. The difference of two readings is the number of encoder acquisitions in between,
+    /// which is what `CANDLE_METAL_COMPUTE_PER_BUFFER` counts and what a Metal System Trace taken
+    /// with one command buffer per acquisition shows as one encoder each. For tests and
+    /// benchmarks.
+    pub fn encoders_acquired(&self) -> u64 {
+        self.inner.commands.clock().encoded()
+    }
+
+    /// Commits the work encoded so far without waiting for it and returns a handle to wait for it
+    /// ([`PendingWork::wait`]) or to ask whether it has finished ([`PendingWork::is_complete`]).
+    ///
+    /// This is what lets a loop that depends on a result of the device overlap its work with the
+    /// device's: encode and commit step `t + 1` (whose input is the device's own output of step `t`),
+    /// *then* wait for step `t` and read what the host needs of it (see [`crate::Tensor::to_vec1_async`]).
+    /// Only the returned work is waited for, not what is committed after it.
+    pub fn flush_async(&self) -> Result<PendingWork> {
+        let submission = self
+            .inner
+            .commands
+            .flush_async()
+            .map_err(MetalError::from)?;
+        Ok(PendingWork {
+            submission,
+            device: self.clone(),
+        })
+    }
+
     /// Commit and wait on the buffer holding the caller's work; safe for concurrent CPU readbacks.
     pub fn flush_and_wait_current(&self) -> Result<()> {
         self.inner
@@ -368,6 +397,31 @@ impl MetalDevice {
         capture
             .startCaptureWithDescriptor_error(&descriptor)
             .map_err(|e| MetalError::from(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Work that was committed to the queue of a [`MetalDevice`] by [`MetalDevice::flush_async`]: the work
+/// encoded up to that call. Cheap to clone and to send to another thread.
+#[derive(Clone, Debug)]
+pub struct PendingWork {
+    submission: candle_metal_kernels::metal::Submission,
+    device: MetalDevice,
+}
+
+impl PendingWork {
+    /// Whether the work has finished, successfully or not ([`PendingWork::wait`] tells which). Does not
+    /// block.
+    pub fn is_complete(&self) -> bool {
+        self.submission.is_complete()
+    }
+
+    /// Waits until the work has finished (returns at once if it has) and reports the error of the
+    /// command buffer if it failed. Everything that the work wrote is visible to the host when this
+    /// returns.
+    pub fn wait(&self) -> Result<()> {
+        self.submission.wait().map_err(MetalError::from)?;
+        self.device.inner.allocator.reap();
         Ok(())
     }
 }

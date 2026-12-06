@@ -1985,6 +1985,83 @@ impl Tensor {
         }
     }
 
+    /// Starts reading the data of a 1D tensor back to the host and returns at once: the values are
+    /// in the [`PendingVec`] when [`PendingVec::wait`] returns, which waits only for the work that produces
+    /// them, not for what is queued after it.
+    ///
+    /// [`Tensor::to_vec1`] on a device tensor commits everything that was encoded and waits for it, so that
+    /// the host cannot encode the next step of a loop while the device runs the previous one and the device
+    /// idles until the host has the result and has encoded what comes next. This commits the work (on Metal,
+    /// see [`crate::MetalDevice::flush_async`]), so that the device starts at once, and leaves the waiting to
+    /// the caller: encode and commit step `t + 1` (whose input may be the device's own output of step `t`:
+    /// nothing in it needs the host), then `wait` for step `t`. The caller reads one step behind the device.
+    ///
+    /// On Metal the values are copied into host-visible memory by a copy that is encoded after the
+    /// work (none when the tensor's own memory is shared with the host, see
+    /// [`crate::MetalStorage::is_shared`], which the argmax of `candle_nn::ops::argmax_last_dim` is). A
+    /// tensor that is not contiguous is made contiguous first. On the CPU and on CUDA the result is
+    /// ready at once.
+    pub fn to_vec1_async<S: crate::WithDType>(&self) -> Result<crate::PendingVec<S>> {
+        if self.rank() != 1 {
+            Err(Error::UnexpectedNumberOfDims {
+                expected: 1,
+                got: self.rank(),
+                shape: self.shape().clone(),
+            }
+            .bt())?
+        }
+        match &*self.storage() {
+            #[cfg(feature = "metal")]
+            Storage::Metal(_) => {}
+            _ => return Ok(crate::PendingVec::ready(self.to_vec1::<S>()?)),
+        }
+        #[cfg(feature = "metal")]
+        {
+            if self.dtype() != S::DTYPE {
+                Err(Error::UnexpectedDType {
+                    msg: "to_vec1_async",
+                    expected: S::DTYPE,
+                    got: self.dtype(),
+                }
+                .bt())?
+            }
+            let this = if self.layout.contiguous_offsets().is_some() {
+                self.clone()
+            } else {
+                self.contiguous()?
+            };
+            let (start, end) = this
+                .layout
+                .contiguous_offsets()
+                .ok_or_else(|| Error::Msg("to_vec1_async: the tensor is not contiguous".into()))?;
+            let storage = this.storage();
+            let Storage::Metal(metal) = &*storage else {
+                unreachable!("checked above")
+            };
+            let device = metal.device().clone();
+            let size = this.dtype().size_in_bytes();
+            let len = end - start;
+            if len == 0 {
+                return Ok(crate::PendingVec::ready(Vec::new()));
+            }
+            let (buffer, byte_offset) = if metal.is_shared() {
+                (metal.buffer_arc().clone(), start * size)
+            } else {
+                let staging = device.allocate_buffer(len * size)?;
+                {
+                    let mut blit = device.blit_command_encoder()?;
+                    blit.set_label("to_vec1_async");
+                    blit.copy_from_buffer(metal.buffer(), start * size, &staging, 0, len * size);
+                }
+                (staging, 0)
+            };
+            let work = device.flush_async()?;
+            Ok(crate::PendingVec::metal(work, buffer, byte_offset, len))
+        }
+        #[cfg(not(feature = "metal"))]
+        unreachable!("a Metal storage needs the metal feature")
+    }
+
     /// Returns the data contained in a 2D tensor as a vector of vector of scalar values.
     pub fn to_vec2<S: crate::WithDType>(&self) -> Result<Vec<Vec<S>>> {
         let (dim1, dim2) = self.dims2()?;
