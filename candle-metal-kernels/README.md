@@ -154,7 +154,9 @@ harmless and is created as before, as long as its index is one that Metal has: M
 for a function constant at an index above 65535 (`failed assertion: Constant index (N) must be smaller
 than 65536`) just as it does for a function without its values, so such a line cannot be read
 (`parse_manifest` lists it as unreadable, `pipeline_manifest check` names it and fails, and
-`MetalDevice::prewarm_kernels` counts it as failed), `Kernels::check_pipeline_spec` refuses a `PipelineSpec`
+`MetalDevice::prewarm_kernels` counts it in `PrewarmReport::failed` but not in `requested`, which
+is the number of lines that can be read: a text of three damaged lines is `requested: 0, failed: 3`),
+`Kernels::check_pipeline_spec` refuses a `PipelineSpec`
 that was made in code with one, and the creation of the function constant values (`Library::get_function`,
 so every `load_pipeline*` of this crate) is an error for one: every value that this crate gives a function
 constant goes through that check.
