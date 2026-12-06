@@ -1986,8 +1986,10 @@ impl Tensor {
     }
 
     /// Starts reading the data of a 1D tensor back to the host and returns at once: the values are
-    /// in the [`PendingVec`] when [`PendingVec::wait`] returns, which waits only for the work that produces
-    /// them, not for what is queued after it.
+    /// in the [`crate::PendingVec`] when [`crate::PendingVec::wait`] returns, which waits only for the work
+    /// that produces them, not for what is queued after it. (The documentation of [`crate::PendingVec`] has
+    /// the loop this is made for, and the contract of the host: the lag, the end of a sequence, what to keep
+    /// alive.)
     ///
     /// [`Tensor::to_vec1`] on a device tensor commits everything that was encoded and waits for it, so that
     /// the host cannot encode the next step of a loop while the device runs the previous one and the device
