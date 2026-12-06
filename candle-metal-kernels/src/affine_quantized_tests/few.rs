@@ -607,9 +607,11 @@ fn precompiled_few_kernels_give_bit_identical_products() {
     );
 }
 
-/// Dispatching the kernel allocates nothing once its pipeline exists, for every fusion and 1 to 3 rows (the host's
-/// choice for them is covered by `dispatching_the_products_allocates_nothing`; this names the kernel, which the host
-/// does not choose for a norm or a gated activation with 2 or 3 rows). (Not in a debug build, where the Objective-C
+/// Dispatching the kernel allocates nothing once its pipeline exists, for every combination of the four function
+/// constants of the kernel (`few_constants` has a table entry for each: 28 of the 32 are valid, the gated
+/// activation takes no bias) and 1 to 3 rows (the host's choice for them is covered by
+/// `dispatching_the_products_allocates_nothing`; this names the kernel, which the host does not choose for a norm
+/// or a gated activation with 2 or 3 rows). (Not in a debug build, where the Objective-C
 /// bindings allocate for every message they send: `cargo test --release -- --ignored dispatching_`.)
 #[test]
 #[cfg_attr(
@@ -620,7 +622,30 @@ fn dispatching_the_few_kernels_allocates_nothing() {
     let device = device();
     let kernels = Kernels::new();
     let mut rng = Rng(0xF8);
-    let all = fusions();
+    let mut all = Vec::new();
+    for norm in [false, true] {
+        for act in [
+            AffineAct::None,
+            AffineAct::GatedSilu,
+            AffineAct::GeluErf,
+            AffineAct::Silu,
+        ] {
+            for bias in [false, true] {
+                for residual in [false, true] {
+                    if act == AffineAct::GatedSilu && bias {
+                        continue;
+                    }
+                    all.push(AffineFusion {
+                        norm,
+                        bias,
+                        act,
+                        residual,
+                    });
+                }
+            }
+        }
+    }
+    assert_eq!(all.len(), 28);
     for (bits, group_size, dtype) in [(4usize, 64usize, DType::F16), (3, 32, DType::F32)] {
         let spec = AffineQuantSpec {
             bits,
