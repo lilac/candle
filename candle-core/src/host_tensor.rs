@@ -330,6 +330,8 @@ mod tests {
     }
 
     fn devices() -> Vec<Device> {
+        // (nothing is pushed without the metal feature)
+        #[cfg_attr(not(feature = "metal"), allow(unused_mut))]
         let mut v = vec![Device::Cpu];
         #[cfg(feature = "metal")]
         if let Ok(d) = Device::new_metal(0) {
