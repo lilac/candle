@@ -187,8 +187,19 @@ directory in one process:
   written after every 3: 73 to 89 of them left after 42 writes), so the cache replaces its archive
   after every write by one that it loads from the file that was written. A write of an archive that
   has nothing new in it is not an error (Metal then moves its last file, which is gone: "no such file").
-* A write that was interrupted leaves a temporary file and a `<uuid>.metallib` in the directory;
-  they are deleted when a cache is opened and they are 10 minutes old.
+* A write works in a directory of its own, `pipelines-<...>.writing-<pid>-<n>` next to the archive: the temporary
+  file that is renamed to the archive when it is complete, and the `<uuid>.metallib` that Metal makes next to the file
+  it serializes (and deletes when it is done). A write that was interrupted leaves that directory; a cache that is
+  opened deletes the ones that are 10 minutes old, and nothing else: the cache only deletes what it made (the
+  archives `pipelines-*.metalar` beyond the 4 most recently used, and these directories), so the directory can be
+  shared with other files, a `<uuid>.metallib` of another program included.
+* A write that fails loses nothing. A directory that cannot be written (read-only, full) fails the write before Metal
+  is asked for anything, which matters because Metal clears the archive object of a serialization that fails (the
+  next one finds "Nothing to serialize" and a later one has only what was added after it: a later run found 10 of 20
+  pipelines). A write that fails after that (inside Metal, or when the finished file is moved to its place) makes the
+  archive again from the file and the descriptors of the pipelines that were not written, and the next write (`flush`,
+  the end of the cache, the exit of the program; not a timer: a failure that goes on would be tried again and again)
+  writes them.
 
 ### What it buys
 
