@@ -316,9 +316,16 @@ same".
 ## The Metal validation layers and the neural-accelerator kernels
 
 **Do the kernels for the neural accelerators (`*_nax.metal`, the M5 and later) read or write outside of their
-buffers? No** (`NAX_BOUNDS.md` has the evidence and the commands to repeat it). What `MTL_SHADER_VALIDATION=1`
-reports about them is the layer's own build of the kernels, and it is not a reason to doubt them. But it means that
-**the accelerator kernels cannot be run under the layer**: with it on, their results differ from run to run.
+buffers? No access outside of a buffer was found** (`NAX_BOUNDS.md` has the evidence and the commands to repeat it):
+every access that the source of the kernels expresses is inside its buffer in 27,324 products of the formats, shapes
+and fusions that were tried, and the shipped kernels change no byte outside of their result in a 96 MB arena. What
+the tests cannot show stays with that answer: that the GPU code that the system compiles from the source has no
+load that the source does not have (a hoisted load would read zero or a neighbour here, and nothing reports it),
+that shapes and formats that were not tried are safe, and why the layer fails (the cause is not established). What
+`MTL_SHADER_VALIDATION=1` reports about the kernels is, as far as these tests can tell, the layer's own build of
+them: it is no more a proof that they are wrong than the tests are one that they are right. What follows does not
+depend on that: **the accelerator kernels cannot be run under the layer**, with it on their results differ from run
+to run.
 
 What the layer does:
 
@@ -329,13 +336,16 @@ What the layer does:
   regions of the result stay zero or are wrong. In every report that was examined bits 16 to 31 of the 48-bit address are
   wrong and the rest is right;
 * **the tile kernel** (`affine_qmm_t_nax`) **and the dense product `gemm_nax`** are affected as well, much more
-  rarely (the tile kernel: about 0.1 % of the values of a product, 8 bit, 513 or more rows; the dense product: one
-  product of 40 in one of 6 scans): the statement that only the matrix-vector kernel is affected was wrong. In the
-  random dependency chains (`candle-nn/tests/attention_dependency_chains.rs`) under the layer with the accelerators on
-  (20 iterations of the 10 tests, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_POISON=nan`: 15 pass, 5
-  fail) the test of programs made of nothing but dense products and attention failed with "two serialized runs
-  differ" (a program of four dense products, whose only matrix kernel is `gemm_nax`; run alone, with and without the
-  layer, it passed 40 of 40 times, like every program of the chains with the accelerators off). The kernels of every
+  rarely (the tile kernel: about 0.1 % of the values of a product, 8 bit, 513 or more rows; the dense product: 1 or
+  2 products of 40 in 1 or 2 of 6 scans, in two measurements, and **without any "Invalid" report of the layer**: it
+  gives different results without naming an address, which suggests that it mis-executes the cooperative tensor
+  code rather than shows a wrong address, and that is not proven either): the statement that only the
+  matrix-vector kernel is affected was wrong. In the random dependency chains
+  (`candle-nn/tests/attention_dependency_chains.rs`) under the layer with the accelerators on (20 iterations of
+  the 10 tests, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_POISON=nan`: 15 to 17 pass, 3 to 5 fail in
+  two measurements) the test of programs made of nothing but dense products and attention failed with "two
+  serialized runs differ" (a program of four dense products, whose only matrix kernel is `gemm_nax`; run alone, with
+  and without the layer, it passed 40 of 40 times, like every program of the chains with the accelerators off). The kernels of every
   GPU that use more than 16 KB of threadgroup memory (`affine_qmv_mma_wk8_tm5` / `tm6`, which have no accelerators
   in them) are misreported the same way (29 reports and 17 of 580 products that differed with the default checks), so
   the layer is not a trustworthy arbiter for them either; MLX's own accelerator kernels (99 shapes) were not
@@ -357,7 +367,7 @@ What the layer does:
 What was settled without the layer (`candle-metal-kernels/NAX_BOUNDS.md`, the module `nax_bounds` of the tests):
 a check of every device and threadgroup access of the kernels as they run (32 sites; each one reports when it is
 displaced outside of its buffer, and no other does), 27324 products of every format, shape, fusion and buffer offset
-of the vector, tile and dense kernels: no access outside of a buffer; a 96 MB arena in which the products of the
+of the vector, tile and dense kernels: no access outside of a buffer was found; a 96 MB arena in which the products of the
 configurations that fail under the layer change no byte outside of their result; and the layer on a build of the same
 kernels without the accelerators' multiplies, where it reports no access of device memory outside of a buffer and
 reports every displaced one. On these systems the GPU does not fault for an access outside of every buffer (the load

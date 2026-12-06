@@ -8,15 +8,21 @@ results are wrong. This document says what was found out and how to check it aga
 
 ## The answer
 
-**No kernel reads or writes outside of its buffers.** What the layer reports is the layer's own build of the kernel doing
-that: the same source, without the check of the layer, never does, in any shape, format or fusion that was tried, and
-the layer gives the same wrong results for kernels that do not use the accelerators at all.
+**No access outside of a buffer was found.** In 27,324 products of every format, shape and fusion that was tried, every
+access that the source of the kernels expresses (all 32 of them, instrumented in copies of the shipped kernels) is inside
+its buffer, and the shipped kernels change no byte outside of their result in a 96 MB arena. The reports of the layer are,
+as far as these tests can tell, the layer's own build of the kernel doing that (the same source never does, without the
+layer), and the layer gives wrong results for kernels that do not use the accelerators at all. What the tests cannot
+show stays with this answer: that the GPU code that the compiler makes from the source has no load that the source does
+not have (a hoisted load reads zero or a neighbour here, and nothing reports it), that shapes and formats that were not
+tried are safe, and why the layer fails (its cause is not established, and the report for Apple was not sent). So this is
+no proof that the kernels are right, as the reports of the layer are none that they are wrong.
 
 | kernel | what the layer reports | verdict |
 |---|---|---|
-| `affine_qmv_nax` (matrix-vector) | "Invalid device store" at the store of the result and "Invalid device load" at the read of the residual of the gated activation, at offsets of 37 MB to 5.3 GB in buffers of 300 KB to 2.6 MB; results that differ from run to run | the layer's instrumented build forms wrong addresses; **no access outside of a buffer in the kernel** |
-| `affine_qmm_t_nax` (tile) | wrong values (about 0.1 % of the result, 8 bit, 32 rows per tile, 513 or more rows and N = 1000: 12 different results in 12 runs), once "Invalid device store" at an offset of 6.6 MB in a buffer of 270 KB | same: **no access outside of a buffer in the kernel** |
-| `gemm_nax_nt` (dense) | no report in 6 scans of 40 products (up to 2048 rows and 16384 columns, 8 runs each, the default checks and `RESOURCE_USAGE=0`); in one of the scans one product (257 rows, N = 1000, K = 192) gave a different result in 1 run of 8 | same: **no access outside of a buffer** |
+| `affine_qmv_nax` (matrix-vector) | "Invalid device store" at the store of the result and "Invalid device load" at the read of the residual of the gated activation, at offsets of 37 MB to 5.3 GB in buffers of 300 KB to 2.6 MB; results that differ from run to run | the layer's instrumented build forms wrong addresses; **no access outside of a buffer was found in the kernel** |
+| `affine_qmm_t_nax` (tile) | wrong values (about 0.1 % of the result, 8 bit, 32 rows per tile, 513 or more rows and N = 1000: 12 different results in 12 runs), once "Invalid device store" at an offset of 6.6 MB in a buffer of 270 KB | same: **no access outside of a buffer was found in the kernel** |
+| `gemm_nax_nt` (dense) | no "Invalid" report in 6 scans of 40 products (up to 2048 rows and 16384 columns, 8 runs each, the default checks and `RESOURCE_USAGE=0`); yet 1 to 2 products of 40 gave a different result in some of the runs of 1 to 2 of the 6 scans (257 rows, N = 1000, K = 192 among them): results that differ **without any report** | not an address that the layer names; the layer seems to mis-execute the cooperative tensor code here, which is not proven either: **no access outside of a buffer was found** |
 
 (Apple M5 Max `applegpu_g17s`, macOS 26.7.1 (25G241), Xcode 27.2, Metal toolchain 27B47, Metal 4.0 sources compiled at
 run time as the crate does; the same with the sources compiled ahead of time with `xcrun metal -std=metal4.0
