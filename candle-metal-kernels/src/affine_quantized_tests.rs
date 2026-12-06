@@ -2682,6 +2682,13 @@ fn precompiled_nax_kernels_give_bit_identical_products() {
         eprintln!("[affine nax precompiled] skipped: no neural accelerators in use here");
         return;
     }
+    if !crate::utils::get_env_bool("CANDLE_METAL_ENABLE_FAST_MATH", true) {
+        eprintln!(
+            "[affine nax precompiled] skipped: CANDLE_METAL_ENABLE_FAST_MATH=0 compiles the libraries from \
+             source without the fast math that the precompiled ones have"
+        );
+        return;
+    }
     // A few of the formats of the table: 4 and 8 bits, f16, and f32 activations (TF32).
     let have = crate::aot::precompiled_nax_affine_specs();
     let mut specs: Vec<AffineQuantSpec> = Vec::new();

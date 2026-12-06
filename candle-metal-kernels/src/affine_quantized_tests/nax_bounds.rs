@@ -39,8 +39,11 @@ mod patches;
 
 use patches::{affine_source, gemm_source, Build, NaxBounds, CHECKED, NO_MUTANT, SHIPPED};
 
+/// Whether the accelerators are in use here and the tests of this module apply: they compare the shipped
+/// kernels with builds of their own, which are compiled with the fast math that the libraries of the host have
+/// by default (`CANDLE_METAL_ENABLE_FAST_MATH=0` makes the host compile without it and the results differ).
 fn nax_here(device: &Device) -> bool {
-    nax_supported(device)
+    nax_supported(device) && crate::utils::get_env_bool("CANDLE_METAL_ENABLE_FAST_MATH", true)
 }
 
 // ---------------------------------------------------------------------------------------------
