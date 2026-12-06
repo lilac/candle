@@ -1382,6 +1382,10 @@ fn run_fused(
                 bound.push(("residual", &resb));
             }
             untracked = untracked_buffers(raw_encoder, &bound);
+            // (the result is bound as an output, or the dispatch that reads it next gets no barrier)
+            if !raw_encoder.state.borrow().writes(outb.raw_ptr() as usize) {
+                untracked.push("result (not bound as an output)".to_string());
+            }
         }
         result
     });
