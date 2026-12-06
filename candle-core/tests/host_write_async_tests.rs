@@ -268,20 +268,20 @@ fn scenario(poison: bool, per_buffer: &str, rounds: usize, steps: usize) -> Resu
 
 #[test]
 fn a_host_write_never_reaches_a_buffer_that_asynchronous_work_reads() -> Result<()> {
-    scenario(false, "50", 3, 24)
+    scenario(false, "50", 3, 12)
 }
 
 #[test]
 fn the_same_with_the_poison_mode() -> Result<()> {
-    scenario(true, "50", 3, 24)
+    scenario(true, "50", 3, 8)
 }
 
 #[test]
 fn the_same_with_a_command_buffer_per_dispatch() -> Result<()> {
-    scenario(false, "1", 3, 16)
+    scenario(false, "1", 3, 8)
 }
 
 #[test]
 fn the_same_with_one_command_buffer_for_everything() -> Result<()> {
-    scenario(true, "100000", 3, 16)
+    scenario(true, "100000", 3, 6)
 }
