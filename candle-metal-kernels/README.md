@@ -460,3 +460,60 @@ forced: the planner sends those matrices to the tile kernel. Where `tm6` is plan
 kernels cover (4 rows and more, not `bf16` activations) go to them and never reach `tm6`. The other kernels, the
 products with the norm (`tm5` and `tm6`) and with the gated activation among them, ran at 0.94 to 1.04 of the time
 before the change (medians 0.98 to 1.02).
+
+### The few-vector kernel under the validation layers
+
+The matrix-vector kernel of a decode step (`affine_qmv_few_*`: one to three rows of activations with the norm, the
+bias, the activation, the gated activation and the residual fused around the product) uses no accelerators and no
+threadgroup memory, and under `MTL_SHADER_VALIDATION=1` it still gave results that differed from run to run in its
+first version, which unrolled the four steps of a chunk of 32 values for every product. What was measured on an M5 Max
+(macOS 26.7.1, Xcode 27.2), always with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_DISABLE_NAX=1
+CANDLE_METAL_POISON=nan`, products that differ meaning that two of their runs have a different bit:
+
+| | first version (four steps unrolled) | now |
+|---|---|---|
+| `few_kernels_give_the_same_bits_run_after_run`: 648 products (3 dtypes, 3 to 8 bits, 1 to 3 rows, 9 fusions, 131 and 1536 columns), 20 runs each | 15, 14 and 12 products differ (3 invocations) | none; none in 100 runs of each (64800 runs), none with the libraries compiled ahead of time (12960 runs) |
+| `precompiled_few_kernels_give_bit_identical_products` as it was (bit for bit), repeated | 1 of 40 invocations failed (the reviewer's repro: 1 of 13) | 0 of 40 |
+| 2 and 3 rows, 6144 columns, K = 1024, every dtype, bit width and fusion (216 products, 6 runs each, a sweep) | 118 product-sweeps of 1512 differ (`f32` 3 rows 23 of 108, `bf16` 11, `f16` 8; `f32` 2 rows 8, `f16` 1, `bf16` 0) | 0 of 1296 |
+| 1 row, 1536 to 24576 columns, K = 896 to 3072, every dtype, bit width and fusion (324 products, 8 runs each, a sweep), without the gated activation | 0 of 5400 | 0 of 5184 |
+| the same with the gated activation | 20 of 2700, all `f32` with 3 bits and the norm (20 of 75 sweeps of that product) | 0 of 6804 |
+
+The wrong values (a few to hundreds of the 4608 of a product, a different set in every run) are zeros, or numbers of
+the size of 1e-41 whose bits (`0x1100`, `0x6100`, `0xC100` in a probe whose result must be 1024, 2048 and 3072) look
+like the low half of an address, or other wrong numbers; for one product of the first version the layer also
+reports an invalid load of 4 bytes at offset 0 (the epsilon of the norm, a constant of 4 bytes that is read there). The
+same kernel without the layer is deterministic (64800 runs of the 648 products) and matches the f64 reference
+(`few_kernels_match_the_reference_everywhere`, 27216 products). What the layer's build does is not known beyond this,
+found with those products and with a probe (weights of 1, activations 1, 2 and 3):
+
+* not the registers: the kernel's pipelines allow 1024 threads per threadgroup with and without the layer
+  (`maxTotalThreadsPerThreadgroup`) and a Metal System Trace of the probe shows no spill;
+* `MTL_DEBUG_LAYER=1` alone is fine (0 of 40 runs of the probe). Of the shader validation's checks the one for resource
+  usage matters: `MTL_SHADER_VALIDATION_RESOURCE_USAGE=0` took the probe (`f32`, 3 bits, 3 rows, 6144 columns) from 19 to
+  26 of 40 runs with wrong values to 1, and halved the sweep above (28 of 648 products against 51); with
+  `..._GLOBAL_MEMORY=0` it was worse (40 of 40), and `..._THREADGROUP_MEMORY=0`, `..._STACK_OVERFLOW=0`,
+  `..._TEXTURE_USAGE=0` and `..._FAIL_MODE=allow` changed nothing;
+* what makes it go away is the shape of the loop: a body of one step (8 values of the chunk, the weights decoded by
+  constant shifts) that stays a loop gave none, two steps per pass a third of what four gave (23 of 864 against 67),
+  scalar loads of the activations nearly none (4 of 648 against 51); other widths of the loads (`vec4`, `uint4`,
+  packed vectors), `max_total_threads_per_threadgroup`, a barrier between the steps (twice as many with
+  `mem_device`), a rolled loop with a different order of the work, and other ways of reducing or storing the result
+  changed nothing or a little.
+
+The kernel therefore keeps the loop over the steps a loop where the layer's build did wrong: **one pass of one step,
+four times, for two and more rows, two passes of two steps for the gated activation**, and unrolled only for one row
+without the gated activation, the matrix-vector product of a decode step: the same code, the same bits and the same
+time as in the first version. The cost: the gated activation is faster (6144 x 1024, 4 bits 10.6 microseconds against
+9.2; 12288 x 2048, 3 bits 27.4 against 25.1), two rows keep a smaller lead over the simdgroup-matrix kernel
+(1024 x 2048 with a residual 5.6 against 6.2 microseconds for it; unrolled it was 4.5) and three rows have none (7.0
+against 6.4), so the host gives three rows to the kernel only where the simdgroup-matrix kernel cannot take the product
+(`FEW_MAX_ROWS`; the instance for three rows stays, and the tests run it by name). The numbers are those of
+`examples/affine_benchmarks.rs --op fused` (GPU time of a dependent product in a chain of 48, best of 3 rounds, under
+`with-bench-lock` at load 159: indicative).
+
+`few_kernels_give_the_same_bits_run_after_run` (and `few_kernels_give_the_same_bits_when_compiled_anew`, ignored: a
+pipeline compiled for every run) is the test for the matrix under the layers: `CANDLE_METAL_TEST_RUNS=100
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_DISABLE_NAX=1 CANDLE_METAL_POISON=nan cargo test --release --lib --
+few_kernels_give_the_same_bits_run_after_run` (a few minutes); the first version fails it. (Under the layer
+`precompiled_few_kernels_give_bit_identical_products` compares both builds with the f64 reference instead of bit for
+bit: two instrumented builds of one source are not promised to agree.)

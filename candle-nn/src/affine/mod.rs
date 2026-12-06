@@ -163,9 +163,9 @@
 //! the gated activation of a feed-forward block and the residual after the down projection run inside the
 //! matrix-vector kernel (`affine_qmv_few`: the norm costs the product next to nothing, the products of
 //! a decoder layer take 2 to 4 microseconds less each than the separate operations, measured on 1 to 3 MB
-//! matrices of 4 bits on an M5 Max). With two and three
-//! rows the bias, an activation or a residual take that kernel too, the norm and the gated activation the
-//! kernels of more rows.
+//! matrices of 4 bits on an M5 Max). With two rows
+//! (three where no other kernel takes the shape) the bias, an activation or a residual take that kernel too, the
+//! norm and the gated activation the kernels of more rows.
 //! [`AffineQTensor::quantize`] is the one exception, it runs on the CPU (it is meant for load
 //! time). The scales and biases may have a different float dtype than the activations. Row numbers
 //! (`gather_dequantize`, `matmul_t_rows`) are checked on the host by default, see

@@ -814,8 +814,9 @@ fn quantized_products_see_the_writes_of_the_dispatches_before_them() -> Result<(
 
 /// Chains of the rows of a decode step, one to three: the products take the few-vector kernel
 /// (`affine_qmv_few`: with one row for every fusion, the norm and the gated activation of a feed-forward
-/// block among them, with two and three for a residual or a bias), which reads the state of the chain, the
-/// weights of the norm and the bias through bindings of its own, in every dtype and bit width.
+/// block among them, with two for a residual or a bias, with three where no other kernel takes the shape),
+/// which reads the state of the chain, the weights of the norm and the bias through bindings of its own, in
+/// every dtype and bit width.
 #[test]
 fn the_products_of_a_decode_step_are_ordered_with_the_attention() -> Result<()> {
     chains_of("decode rows", Program::products, |p| p.rows <= 3)
