@@ -697,7 +697,12 @@ mod tests {
     }
 
     /// Inline, on the barrier pool and on rayon (with a range of columns that divides them evenly
-    /// or not) give the same bits, for every kernel.
+    /// or not) give the same bits, for every kernel and every kind of activations: f32, and half
+    /// precision values read by the FMLAL kernel where the CPU has it (the plan of a product with
+    /// those is computed with another time per multiply-accumulate, and no other test runs that
+    /// kernel under the wide plan on a machine whose rayon pool is not bigger than the barrier
+    /// pool); with all the weight rows and with a selection of them. The plans are forced, so
+    /// that the wide one, which a machine of this size would not choose, is tested everywhere.
     #[test]
     fn every_plan_gives_the_same_bits() {
         let mut rng = Rng(7);
@@ -716,31 +721,66 @@ mod tests {
             biases: FloatSlice::F32(&biases),
         };
         let x: Vec<f32> = (0..m * k).map(|_| rng.normal_f32()).collect();
-        let sumx = group_sums(&x, m, k, group);
-        let p = Problem {
-            q: &q,
-            x: &x,
-            x16: None,
-            sumx: &sumx,
-            m,
-            rows: None,
+        let selected: Vec<usize> = (0..n).rev().step_by(3).chain([5, 5, 0]).collect();
+        // (a pool of 3 threads: a wide product runs on the rayon pool the caller is in)
+        let small = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let check = |p: &Problem, label: &str| {
+            let r = p.rows.map_or(n, <[usize]>::len);
+            for kernel in test_kernels() {
+                let run = |plan: Plan| {
+                    let mut out = vec![0f32; m * r];
+                    // SAFETY: `out` has `m * r` elements.
+                    unsafe { qmm_planned(kernel, p, out.as_mut_ptr(), plan).unwrap() };
+                    out
+                };
+                let want = run(Plan::Inline);
+                for plan in [
+                    Plan::Pool,
+                    Plan::Wide(1),
+                    Plan::Wide(4),
+                    Plan::Wide(7),
+                    Plan::Wide(1000),
+                ] {
+                    assert_eq!(run(plan), want, "{label} {kernel:?} {plan:?}");
+                }
+                for plan in [Plan::Wide(3), Plan::Wide(16)] {
+                    let got = small.install(|| run(plan));
+                    assert_eq!(got, want, "{label} {kernel:?} {plan:?} on a pool of 3");
+                }
+            }
         };
-        for kernel in test_kernels() {
-            let run = |plan: Plan| {
-                let mut out = vec![0f32; m * n];
-                // SAFETY: `out` has `m * n` elements.
-                unsafe { qmm_planned(kernel, &p, out.as_mut_ptr(), plan).unwrap() };
-                out
+        let sumx = group_sums(&x, m, k, group);
+        for rows in [None, Some(&selected[..])] {
+            let p = Problem {
+                q: &q,
+                x: &x,
+                x16: None,
+                sumx: &sumx,
+                m,
+                rows,
             };
-            let want = run(Plan::Inline);
-            for plan in [
-                Plan::Pool,
-                Plan::Wide(1),
-                Plan::Wide(4),
-                Plan::Wide(7),
-                Plan::Wide(1000),
-            ] {
-                assert_eq!(run(plan), want, "{kernel:?} {plan:?}");
+            check(&p, &format!("f32 rows={}", rows.is_some()));
+        }
+        #[cfg(target_arch = "aarch64")]
+        if super::super::qmm_neon_f16::available() {
+            use half::f16;
+            let h: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+            let xh: Vec<f32> = h.iter().map(|v| v.to_f32()).collect();
+            let bits16: Vec<u16> = h.iter().map(|v| v.to_bits()).collect();
+            let sumh = group_sums(&xh, m, k, group);
+            for rows in [None, Some(&selected[..])] {
+                let p = Problem {
+                    q: &q,
+                    x: &xh,
+                    x16: Some(&bits16),
+                    sumx: &sumh,
+                    m,
+                    rows,
+                };
+                check(&p, &format!("f16 rows={}", rows.is_some()));
             }
         }
     }

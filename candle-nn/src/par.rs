@@ -117,6 +117,33 @@ mod tests {
         }
     }
 
+    /// The ranges of `rayon_ranges` tile `0..total` exactly: no gap, no overlap, none empty, none
+    /// longer than the chunk (a chunk of 0 counts as 1), `total.div_ceil(chunk)` of them.
+    #[test]
+    fn rayon_ranges_partition_the_items() {
+        use std::sync::Mutex;
+        for total in [0usize, 1, 2, 7, 64, 1000, 12345] {
+            for chunk in [0usize, 1, 3, 4, 7, 256, 1000, 100_000] {
+                let seen = Mutex::new(Vec::new());
+                rayon_ranges(total, chunk, |r| seen.lock().unwrap().push(r));
+                let mut ranges = seen.into_inner().unwrap();
+                ranges.sort_by_key(|r| r.start);
+                let chunk = chunk.max(1);
+                let mut next = 0;
+                for r in &ranges {
+                    assert_eq!(r.start, next, "total {total}, chunk {chunk}: {ranges:?}");
+                    assert!(
+                        r.end > r.start && r.end - r.start <= chunk,
+                        "total {total}, chunk {chunk}: {r:?}"
+                    );
+                    next = r.end;
+                }
+                assert_eq!(next, total, "total {total}, chunk {chunk}");
+                assert_eq!(ranges.len(), total.div_ceil(chunk));
+            }
+        }
+    }
+
     #[test]
     fn disjoint_writes_are_visible_to_the_caller() {
         let mut out = vec![0u64; 4096];
