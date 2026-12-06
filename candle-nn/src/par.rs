@@ -53,6 +53,36 @@ pub(crate) fn wide_threads() -> usize {
     }
 }
 
+/// Time of a job for one core, in nanoseconds (as the kernel that runs it takes it), from which it
+/// runs on every core (the rayon pool of the caller, see [`wide_threads`]) instead of the barrier
+/// pool, when there are more cores than the pool has threads (the performance cores of a CPU that
+/// has other cores too). The pool is for the jobs of a model step, a few hundred microseconds: its
+/// threads spin and answer within microseconds, but there are only a few of them. A job of
+/// milliseconds (a prefill, a long text, an audio encoder) is worth waking all the cores for: a
+/// fork/join of rayon with sleeping workers costs a few hundred microseconds (the workers wake one
+/// after the other), the work of the job spread over three times as many threads (of which two
+/// thirds are the slower cores) saves the more the longer it is, and the work stealing of rayon
+/// hands what a slower core or a core taken by the system leaves undone to the others. Measured
+/// on an Apple M5 Max (6 + 12 cores) for the quantized products: the 3 ms are about where a
+/// product of the f32 kernel starts to be faster on every core than on the pool in a model that
+/// runs many other operations in between, a product of 2 ms is not.
+/// `CANDLE_AFFINE_WIDE_NS` changes the limit (`0`: every job that is big enough for the barrier
+/// pool, a huge number: none).
+pub(crate) const WIDE_LIMIT_NS: f64 = 3_000_000.0;
+
+/// [`WIDE_LIMIT_NS`], or the value of `CANDLE_AFFINE_WIDE_NS`: the same limit for every CPU kernel
+/// of this crate that can go wide.
+pub(crate) fn wide_limit_ns() -> f64 {
+    static LIMIT: OnceLock<f64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("CANDLE_AFFINE_WIDE_NS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(WIDE_LIMIT_NS)
+    })
+}
+
 /// Calls `f(range)` for ranges that partition `0..total`, on all the threads of the pool (about
 /// eight ranges per thread, claimed from one counter), and returns when all the calls have
 /// returned. A job that is too small for that is better run with a plain loop by the caller.

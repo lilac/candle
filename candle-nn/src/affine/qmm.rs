@@ -15,7 +15,11 @@
 
 use super::cpu::CpuQ;
 use super::format::{dispatch_bits, unpack32, FloatElem, CHUNK};
-use crate::par::{parallel_for, parallel_ranges, rayon_ranges, threads, wide_threads, SharedMut};
+#[cfg(test)]
+use crate::par::WIDE_LIMIT_NS;
+use crate::par::{
+    parallel_for, parallel_ranges, rayon_ranges, threads, wide_limit_ns, wide_threads, SharedMut,
+};
 use candle::Result;
 use std::sync::OnceLock;
 
@@ -344,31 +348,8 @@ const NS_PER_BYTE: f64 = 0.1;
 /// The least time of work worth a thread: the start and the end of a job on the pool cost a few
 /// microseconds.
 const MIN_THREAD_NS: f64 = 6_000.0;
-/// Time of a product for one core, in nanoseconds (as the kernel that runs it takes it), from
-/// which it runs on every core (the global rayon pool) instead of the barrier pool, when there are
-/// more cores than the pool has threads (the performance cores of a CPU that has other cores
-/// too). The pool is for the products of a model step, a few hundred microseconds: its threads
-/// spin and answer within microseconds, but there are only a few of them. A product of
-/// milliseconds (a prefill, a long text, an audio encoder) is worth waking all the cores for: a
-/// fork/join of rayon with sleeping workers costs a few hundred microseconds (the workers wake
-/// one after the other), the work of the product spread over three times as many threads (of
-/// which two thirds are the slower cores) saves the more the longer it is, and the work stealing
-/// of rayon hands what a slower core or a core taken by the system leaves undone to the others.
-/// Measured on an Apple M5 Max (6 + 12 cores): the 3 ms are about where a product of the f32
-/// kernel starts to be faster on every core than on the pool in a model that runs many other
-/// operations in between, a product of 2 ms is not. `CANDLE_AFFINE_WIDE_NS` changes the limit
-/// (`0`: every product that is big enough for the pool, a huge number: none).
-const WIDE_NS: f64 = 3_000_000.0;
-
 fn wide_ns() -> f64 {
-    static LIMIT: OnceLock<f64> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("CANDLE_AFFINE_WIDE_NS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v >= 0.0)
-            .unwrap_or(WIDE_NS)
-    })
+    wide_limit_ns()
 }
 
 /// How a product is spread over the threads.
@@ -418,7 +399,7 @@ impl Pools<'static> {
 
 /// The plan for a product of `r` columns by `m` rows with `k` inputs of `bits` bits (`fast16`: on
 /// the half precision kernel): every thread of the pool must get at least [`MIN_THREAD_NS`] of
-/// work, and a product of [`WIDE_NS`] goes to rayon if that has more threads than the pool.
+/// work, and a product of [`WIDE_LIMIT_NS`] goes to rayon if that has more threads than the pool.
 ///
 /// The time of a product is the larger of its arithmetic and of the time to read its weights
 /// (0.1 ns per byte), so a product of one row can be wide: the head of a language model (`n` in
@@ -806,7 +787,7 @@ mod tests {
                 let pools = Pools {
                     pool,
                     wide: &wide,
-                    wide_ns: WIDE_NS,
+                    wide_ns: WIDE_LIMIT_NS,
                 };
                 let plan_of = |ns: f64| plan_in(pools, columns(ns), 1, 1024, 4, false);
                 let what = format!("pool of {pool}, rayon pool of {}", pool + extra);
@@ -814,7 +795,7 @@ mod tests {
                 assert_eq!(plan_in(pools, 1, 1, 64, 4, false), Plan::Inline, "{what}");
                 // the least work that every thread of the pool must get, and the one from which a
                 // product goes to rayon (when that has more threads)
-                let (floor, limit) = (MIN_THREAD_NS * pool as f64, WIDE_NS);
+                let (floor, limit) = (MIN_THREAD_NS * pool as f64, WIDE_LIMIT_NS);
                 // the plan only grows with the product, from 1 us to 1 s of one core
                 let (mut last, mut ns) = (0, 1e3);
                 while ns < 1e9 {
@@ -873,7 +854,7 @@ mod tests {
         let m5 = Pools {
             pool: 6,
             wide: &wide,
-            wide_ns: WIDE_NS,
+            wide_ns: WIDE_LIMIT_NS,
         };
         // rewrite (151936 x 2048, 4 bits), voice 1.7B (51648 x 2048, 6 bits), voice 0.6B (51648 x 1024, 8 bits)
         for (n, k, bits) in [
