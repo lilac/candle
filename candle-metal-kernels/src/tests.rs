@@ -4701,11 +4701,20 @@ fn argmax_row_tells_the_encoder_about_its_buffers() {
         )
         .unwrap();
         let state = raw.state.borrow();
-        [("logits", &input), ("index", &output)]
+        let mut untracked: Vec<&str> = [("logits", &input), ("index", &output)]
             .into_iter()
             .filter(|(_, b)| !state.knows(b.raw_ptr() as usize))
             .map(|(name, _)| name)
-            .collect::<Vec<_>>()
+            .collect();
+        // The index is written, the logits are only read: an index bound as an input would leave the
+        // embedding lookup of the next step without a barrier after this dispatch.
+        if !state.writes(output.raw_ptr() as usize) {
+            untracked.push("index (not bound as an output)");
+        }
+        if state.writes(input.raw_ptr() as usize) {
+            untracked.push("logits (bound as an output)");
+        }
+        untracked
     };
     commands.wait_until_completed().unwrap();
     assert!(
