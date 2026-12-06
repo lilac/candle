@@ -3686,6 +3686,93 @@ fn allocator_holds_back_blocks_that_queued_work_may_still_use() {
     assert_eq!((stats.pending_buffers, stats.pending_bytes), (0, 0));
 }
 
+/// A block that committed work that nobody waits for (`flush_async`) may still use is held back until that work
+/// has completed, whichever way it was given up (dropped, evicted from the cache), and a block for the host to
+/// write is never one of them: the memory of a block that is released can be made again for the host to fill.
+#[test]
+fn allocator_holds_back_blocks_while_asynchronous_work_runs() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 50, 4).unwrap();
+    let alloc = Allocator::with_clock(
+        &dev,
+        &residency_set,
+        AllocatorConfig::for_device(&dev),
+        commands.clock(),
+    );
+    // Two products of two 6144 x 6144 matrices (0.9 TFLOP, tens of milliseconds) keep the GPU busy.
+    let n = 6144;
+    let bytes = n * n * 4;
+    let lhs = alloc.alloc_for_host_write(bytes).unwrap();
+    unsafe { std::ptr::write_bytes(lhs.contents(), 0, bytes) };
+    let out = alloc.alloc(StorageKind::Private, bytes).unwrap();
+    let small = alloc.alloc(StorageKind::Shared, 4096).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        for _ in 0..2 {
+            call_mlx_gemm(
+                &dev,
+                &encoder,
+                &kernels,
+                GemmDType::F32,
+                (1, n, n, n),
+                &[n * n, n, 1],
+                0,
+                &lhs,
+                &[n * n, n, 1],
+                0,
+                &lhs,
+                &out,
+            )
+            .unwrap();
+        }
+        // a kernel that reads the small block too
+        call_unary_contiguous(
+            &dev,
+            &encoder,
+            &kernels,
+            unary::contiguous::sqr::FLOAT,
+            1024,
+            4,
+            BufferOffset::zero_offset(&small),
+            &small,
+        )
+        .unwrap();
+    }
+    let work = commands.flush_async().unwrap();
+    // The blocks are given up while the committed work runs: dropped (the host-written one is released, the
+    // recycled ones go to the cache) and evicted.
+    drop(lhs);
+    drop(out);
+    drop(small);
+    let released = alloc.trim(0);
+    assert!(released > 0, "the recycled blocks were in the cache");
+    let running_before = !work.is_complete();
+    alloc.reap();
+    let stats = alloc.stats();
+    let running_after = !work.is_complete();
+    if running_before && running_after {
+        assert_eq!(
+            stats.pending_buffers, 3,
+            "blocks that committed work may still use were released while it runs: {stats:?}"
+        );
+        assert!(stats.pending_bytes >= 2 * bytes);
+        // A block for the host to write is a new one, not one of these: the memory is not made again yet.
+        let fresh = alloc.alloc_for_host_write(bytes).unwrap();
+        assert_eq!(alloc.stats().pending_buffers, 3);
+        drop(fresh);
+    } else {
+        eprintln!("the work finished too early for the test to mean anything: {stats:?}");
+    }
+    work.wait().unwrap();
+    alloc.reap();
+    let stats = alloc.stats();
+    assert_eq!((stats.pending_buffers, stats.pending_bytes), (0, 0));
+    assert_eq!(stats.active_buffers, 0);
+}
+
 #[test]
 fn allocator_counts_pending_blocks_towards_the_gc_limit() {
     let dev = device();
