@@ -199,9 +199,15 @@ directory in one process:
   is asked for anything, which matters because Metal clears the archive object of a serialization that fails (the
   next one finds "Nothing to serialize" and a later one has only what was added after it: a later run found 10 of 20
   pipelines). A write that fails after that (inside Metal, or when the finished file is moved to its place) makes the
-  archive again from the file and the descriptors of the pipelines that were not written, and the next write (`flush`,
-  the end of the cache, the exit of the program; not a timer: a failure that goes on would be tried again and again)
-  writes them.
+  archive again from the file and the descriptors of the pipelines that were not written, and the next write that is
+  asked for writes them.
+* The retry rule: **a failed write sets no timer.** The pipelines stay unwritten and are written by the next write that
+  is asked for: `flush`, the end of the cache (when the `Kernels` is dropped), the exit of the program, or the writer
+  thread when another pipeline has been added after the failure and the additions pause (after 300 ms without one, or
+  3 s after the first of them). A program that goes on creating pipelines therefore tries again once per burst of
+  additions, and one that has everything it needs does not wake up, also when its directory stays read-only for as
+  long as it runs (a failed write used to be due again at once, so the writer thread spun on a directory that could
+  not be made: 0.9 of a core and 14,500 lines of messages a second).
 
 ### What it buys
 
