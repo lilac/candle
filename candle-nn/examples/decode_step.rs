@@ -392,10 +392,12 @@ impl OpLog {
 }
 
 fn acquired(device: &Device) -> u64 {
-    match device {
-        Device::Metal(d) => d.encoders_acquired(),
-        _ => 0,
+    #[cfg(feature = "metal")]
+    if let Device::Metal(d) = device {
+        return d.encoders_acquired();
     }
+    let _ = device;
+    0
 }
 
 impl Model {

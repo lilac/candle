@@ -2012,13 +2012,14 @@ impl Tensor {
             }
             .bt())?
         }
-        match &*self.storage() {
-            #[cfg(feature = "metal")]
-            Storage::Metal(_) => {}
-            _ => return Ok(crate::PendingVec::ready(self.to_vec1::<S>()?)),
-        }
+        // Without Metal there is nothing to wait for.
+        #[cfg(not(feature = "metal"))]
+        return Ok(crate::PendingVec::ready(self.to_vec1::<S>()?));
         #[cfg(feature = "metal")]
         {
+            if !matches!(&*self.storage(), Storage::Metal(_)) {
+                return Ok(crate::PendingVec::ready(self.to_vec1::<S>()?));
+            }
             if self.dtype() != S::DTYPE {
                 Err(Error::UnexpectedDType {
                     msg: "to_vec1_async",
@@ -2060,8 +2061,6 @@ impl Tensor {
             let work = device.flush_async()?;
             Ok(crate::PendingVec::metal(work, buffer, byte_offset, len))
         }
-        #[cfg(not(feature = "metal"))]
-        unreachable!("a Metal storage needs the metal feature")
     }
 
     /// Returns the data contained in a 2D tensor as a vector of vector of scalar values.

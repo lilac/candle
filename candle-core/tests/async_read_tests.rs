@@ -1,7 +1,7 @@
 //! `Tensor::to_vec1_async`, `PendingVec` and `MetalDevice::flush_async`: reading a result back
 //! without waiting for the device, so that a loop can encode the next step first.
 
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{Device, Result, Tensor};
 
 fn values(n: usize) -> Vec<f32> {
     (0..n).map(|i| (i as f32) * 0.25 - 3.0).collect()
@@ -23,6 +23,7 @@ fn a_cpu_tensor_is_read_at_once() -> Result<()> {
 #[cfg(feature = "metal")]
 mod metal {
     use super::*;
+    use candle_core::DType;
 
     fn metal() -> Result<(Device, candle_core::MetalDevice)> {
         let device = Device::new_metal(0)?;
