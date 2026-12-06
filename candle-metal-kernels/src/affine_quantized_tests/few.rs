@@ -606,3 +606,69 @@ fn precompiled_few_kernels_give_bit_identical_products() {
         compiled.stats().source_libraries
     );
 }
+
+/// Dispatching the kernel allocates nothing once its pipeline exists, for every fusion and 1 to 3 rows (the host's
+/// choice for them is covered by `dispatching_the_products_allocates_nothing`; this names the kernel, which the host
+/// does not choose for a norm or a gated activation with 2 or 3 rows). (Not in a debug build, where the Objective-C
+/// bindings allocate for every message they send: `cargo test --release -- --ignored dispatching_`.)
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the Objective-C bindings allocate in debug builds: run with --release"
+)]
+fn dispatching_the_few_kernels_allocates_nothing() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0xF8);
+    let all = fusions();
+    for (bits, group_size, dtype) in [(4usize, 64usize, DType::F16), (3, 32, DType::F32)] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        let (n_out, k) = (96usize, 256usize);
+        let plain = HostQ::random(&mut rng, spec, n_out, k);
+        let gated = HostQ::random(&mut rng, spec, 2 * n_out, k);
+        for m in 1..=3usize {
+            for fusion in &all {
+                let q = if fusion.act == AffineAct::GatedSilu {
+                    &gated
+                } else {
+                    &plain
+                };
+                let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+                let (w, s, b) = q.buffers(&device);
+                let xb = from_f64(dtype, &device, &p.x);
+                let nwb = from_f64(dtype, &device, &p.norm_weight);
+                let biasb = from_f64(dtype, &device, &p.bias);
+                let resb = from_f64(dtype, &device, &p.residual);
+                let outb = zero_buffer(&device, m * n_out * dtype_size(dtype));
+                let args = AffineFusionArgs {
+                    norm_weight: fusion.norm.then(|| bo(&nwb)),
+                    norm_eps: p.eps,
+                    bias: fusion.bias.then(|| bo(&biasb)),
+                    residual: fusion.residual.then(|| bo(&resb)),
+                };
+                let per_call = allocations_per_call(&device, 100, 8, |encoder| {
+                    dispatch_matmul(
+                        &device,
+                        &encoder,
+                        &kernels,
+                        spec,
+                        few(m),
+                        (m, q.n, k),
+                        bo(&xb),
+                        (bo(&w), bo(&s), bo(&b)),
+                        None,
+                        Some((fusion, &args)),
+                        bo(&outb),
+                        None,
+                    )
+                });
+                assert_eq!(per_call, 0.0, "{bits} bits m={m} {fusion:?}");
+            }
+        }
+    }
+}

@@ -1654,6 +1654,8 @@ AFFINE_UNROLL
 // threadgroup has `NSG` simdgroups. The 32 lanes of a simdgroup take consecutive chunks of 32 values of K
 // (a lane loads the BITS words of a chunk of a row with one or two wide loads, the same chunk of the
 // activations and of the norm weight with vector loads), so K can be any multiple of the group size.
+// (The sum over a group of `scale * sum(q * x) + bias * sum(x)` is the one of MLX's matrix-vector
+// kernels, see the notice at the top of this file; the work division and the fused work are not MLX's.)
 // Everything is accumulated in float: the norm is not applied to the activations, the sum of their squares is
 // accumulated on the way next to the products with `x * norm_weight` and the sum of every output is scaled by
 // `rsqrt(sum / K + eps)` at the end, so that no rounded intermediate depends on the size of the activations.
