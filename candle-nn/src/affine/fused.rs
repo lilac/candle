@@ -36,6 +36,17 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # The QKV projection of a decoder layer
+//!
+//! The query, key and value projections of a layer are one matrix (`AffineQTensor::concat_rows` of the three, or
+//! a model's fused `qkv` weight) whose rows are the `n_q * head_dim` rows of the queries, then the `n_kv * head_dim`
+//! rows of the keys, then those of the values, so that [`AffineQTensor::matmul_t_fused`] with
+//! [`Fusion::rms_norm`] (the input norm of the layer) produces ONE packed result row `[q | k | v]`: the heads
+//! `0 .. n_q` of `head_dim` values, `n_q .. n_q + n_kv`, `n_q + n_kv .. n_q + 2 n_kv`. The attention kernels read
+//! the three as strided views of that row, without a copy (`candle_nn::attention::qk_norm_rope_sdpa_ragged` takes
+//! `row.reshape((rows, 1, n_q + 2 n_kv, head_dim))` narrowed on dimension 2 at 0, `n_q` and `n_q + n_kv`, see
+//! the `decode_step` example). For one row (a decode step) the norm and the projection are one dispatch.
 
 use super::AffineQTensor;
 use candle::{bail, DType, Result, Tensor};
