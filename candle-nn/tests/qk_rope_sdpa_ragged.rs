@@ -4,8 +4,8 @@
 
 use candle::{DType, Device, Result, Tensor};
 use candle_nn::attention::{
-    decode::qk_norm_rope_sdpa_ragged_with_simdgroups, qk_norm_rope_kv_append,
-    qk_norm_rope_sdpa_ragged, sdpa_ragged, RaggedKeys,
+    decode::{qk_norm_rope_sdpa_ragged_with_launch, qk_norm_rope_sdpa_ragged_with_simdgroups},
+    qk_norm_rope_kv_append, qk_norm_rope_sdpa_ragged, sdpa_ragged, RaggedKeys,
 };
 use std::ops::Range;
 
@@ -79,6 +79,8 @@ struct Case {
     /// The extra positions of every row, its own slot included, are listed in a random order.
     shuffle: bool,
     simdgroups: Option<usize>,
+    /// Query heads per threadgroup (the planner's choice with `None`).
+    heads_per_group: Option<usize>,
     seed: u64,
 }
 
@@ -315,7 +317,7 @@ fn run(c: &Case, device: &Device, label: &str) -> Result<()> {
     let scale = (c.d as f32).sqrt().recip();
     let want = reference(c, &p, scale);
     let before = host(&p.arena);
-    let out = qk_norm_rope_sdpa_ragged_with_simdgroups(
+    let out = qk_norm_rope_sdpa_ragged_with_launch(
         &p.q,
         &p.k,
         &p.v,
@@ -328,6 +330,7 @@ fn run(c: &Case, device: &Device, label: &str) -> Result<()> {
         &p.keys,
         scale,
         c.simdgroups,
+        c.heads_per_group,
     )?;
     assert_eq!(out.dims(), &[c.rows, c.n_q, 1, c.d], "{label}");
     assert_eq!(out.dtype(), c.dtype);
@@ -423,6 +426,7 @@ fn the_fused_step_matches_the_f64_reference_and_the_composition() -> Result<()> 
                                 dependent: false,
                                 shuffle: false,
                                 simdgroups: None,
+                                heads_per_group: None,
                                 seed,
                             };
                             run(
@@ -467,6 +471,7 @@ fn production_shape_and_every_number_of_simdgroups() -> Result<()> {
                 dependent: false,
                 shuffle: false,
                 simdgroups,
+                heads_per_group: None,
                 seed: 4242,
             };
             run(
@@ -474,6 +479,83 @@ fn production_shape_and_every_number_of_simdgroups() -> Result<()> {
                 &device,
                 &format!("production nsg={simdgroups:?} on {device:?}"),
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// A threadgroup of the kernel attends 1, 2 or 4 query heads (as many as share a key / value head, or fewer, which
+/// spreads a step of few rows over more of the GPU: the heads of a key / value head then compute its new key and
+/// value alike and the first of them writes it to the cache). Every number of them that divides the heads per key /
+/// value head gives the attention of the reference, the shared cache rows included (the cache is compared too), and
+/// one that does not is an error.
+#[test]
+fn every_number_of_query_heads_per_threadgroup_gives_the_same_attention() -> Result<()> {
+    let mut seed = 7000u64;
+    for device in devices().into_iter().filter(|d| d.is_metal()) {
+        for (n_q, n_kv, d) in [
+            (16usize, 8usize, 128usize),
+            (8, 2, 128),
+            (8, 4, 64),
+            (8, 8, 64),
+            (4, 1, 64),
+        ] {
+            let gqa = n_q / n_kv;
+            for g in [1usize, 2, 4] {
+                if gqa % g != 0 {
+                    continue;
+                }
+                for &rows in &[1usize, 2, 5, 18] {
+                    for &dtype in &[DType::F16, DType::F32] {
+                        for &(norms, shuffle) in &[(true, false), (false, true)] {
+                            seed += 1;
+                            let c = Case {
+                                dtype,
+                                rows,
+                                n_q,
+                                n_kv,
+                                d,
+                                cap: 120,
+                                first_slot: 60,
+                                max_pos: 100,
+                                norms,
+                                dependent: false,
+                                shuffle,
+                                simdgroups: None,
+                                heads_per_group: Some(g),
+                                seed,
+                            };
+                            run(
+                                &c,
+                                &device,
+                                &format!(
+                                    "{dtype:?} {n_q}/{n_kv} d={d} {g} heads per threadgroup rows={rows} norms={norms}"
+                                ),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        // 3 heads per threadgroup, or none, divide nothing
+        for heads in [0usize, 3] {
+            let c = Case {
+                dtype: DType::F16,
+                rows: 1,
+                n_q: 8,
+                n_kv: 2,
+                d: 64,
+                cap: 64,
+                first_slot: 30,
+                max_pos: 64,
+                norms: true,
+                dependent: false,
+                shuffle: false,
+                simdgroups: None,
+                heads_per_group: Some(heads),
+                seed: 9,
+            };
+            assert!(run(&c, &device, "bad heads per group").is_err(), "{heads}");
         }
     }
     Ok(())
@@ -501,6 +583,7 @@ fn positions_in_any_order_give_the_same_attention() -> Result<()> {
                     dependent: false,
                     shuffle: true,
                     simdgroups: None,
+                    heads_per_group: None,
                     seed,
                 };
                 run(
@@ -530,6 +613,7 @@ fn rows_that_list_the_slot_of_another_row_run_the_composition() -> Result<()> {
             dependent: true,
             shuffle: false,
             simdgroups: None,
+            heads_per_group: None,
             seed: 77,
         };
         run(&c, &device, &format!("dependent rows on {device:?}"))?;
@@ -553,6 +637,7 @@ fn bad_arguments_are_errors() {
             dependent: false,
             shuffle: false,
             simdgroups: None,
+            heads_per_group: None,
             seed: 5,
         };
         let p = c.build(&device);
@@ -579,7 +664,8 @@ fn bad_arguments_are_errors() {
         assert!(call(&far, &p.q).is_err());
         let wide = Tensor::zeros((4, 2, 4, 64), DType::F16, &device).unwrap();
         assert!(call(&p.keys, &wide).is_err());
-        // zero simdgroups, or more than the threadgroup memory of the merge holds
+        // zero simdgroups, or more than the threads of a threadgroup (the memory of the merge is another
+        // limit, which depends on the number of query heads of a threadgroup: below)
         if device.is_metal() {
             let big = Case {
                 n_q: 8,
@@ -588,7 +674,7 @@ fn bad_arguments_are_errors() {
                 ..c
             };
             let pb = big.build(&device);
-            for nsg in [0, 20] {
+            for nsg in [0, 40] {
                 let r = qk_norm_rope_sdpa_ragged_with_simdgroups(
                     &pb.q,
                     &pb.k,
@@ -604,6 +690,25 @@ fn bad_arguments_are_errors() {
                     Some(nsg),
                 );
                 assert!(r.is_err(), "{nsg} simdgroups");
+            }
+            // 20 simdgroups of 4 query heads of 128 do not fit the 32 KB of threadgroup memory (2 heads do)
+            for (heads, fits) in [(4usize, false), (2, true)] {
+                let r = qk_norm_rope_sdpa_ragged_with_launch(
+                    &pb.q,
+                    &pb.k,
+                    &pb.v,
+                    pb.q_w.as_ref(),
+                    pb.k_w.as_ref(),
+                    EPS,
+                    (&pb.cos, &pb.sin, &pb.pos),
+                    (&pb.k_cache, &pb.v_cache, &pb.offset),
+                    big.first_slot,
+                    &pb.keys,
+                    0.1,
+                    Some(20),
+                    Some(heads),
+                );
+                assert_eq!(r.is_ok(), fits, "20 simdgroups of {heads} heads");
             }
         }
     }
@@ -625,6 +730,7 @@ fn the_kernel_is_deterministic() -> Result<()> {
             dependent: false,
             shuffle: false,
             simdgroups: None,
+            heads_per_group: None,
             seed: 31,
         };
         let go = || {

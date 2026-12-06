@@ -438,6 +438,89 @@ pub fn softmax_last_dim(xs: &Tensor) -> Result<Tensor> {
     xs.apply_op1_no_bwd(&SoftmaxLastDim)
 }
 
+/// The argmax over the last dimension, one threadgroup per row on Metal (see [`argmax_last_dim`]).
+#[cfg_attr(not(feature = "metal"), allow(dead_code))]
+struct ArgmaxLastDim;
+
+impl candle::CustomOp1 for ArgmaxLastDim {
+    fn name(&self) -> &'static str {
+        "argmax-last-dim"
+    }
+
+    fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
+        candle::bail!("argmax-last-dim has no cpu kernel, use argmax_last_dim")
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        storage: &candle::MetalStorage,
+        layout: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use candle::backend::BackendStorage;
+        let device = storage.device();
+        let dtype = match storage.dtype() {
+            DType::F32 => candle_metal_kernels::DType::F32,
+            DType::F16 => candle_metal_kernels::DType::F16,
+            DType::BF16 => candle_metal_kernels::DType::BF16,
+            dtype => candle::bail!("argmax-last-dim is not implemented for {dtype:?}"),
+        };
+        if !layout.is_contiguous() {
+            candle::bail!("argmax-last-dim needs a contiguous input");
+        }
+        let dims = layout.dims();
+        let Some((&n, lead)) = dims.split_last() else {
+            candle::bail!("argmax-last-dim needs at least one dimension");
+        };
+        let rows: usize = lead.iter().product();
+        if rows == 0 || n == 0 {
+            candle::bail!("argmax-last-dim of an empty tensor {:?}", layout.shape());
+        }
+        // The indices go to memory that the host shares: it reads them without a copy once the work
+        // has completed (`Tensor::to_vec1_async`), and the next step reads them where they are.
+        let output = device.allocate_buffer(rows * DType::U32.size_in_bytes())?;
+        let encoder = device.command_encoder()?;
+        encoder.set_label("argmax_last_dim");
+        candle_metal_kernels::call_argmax_row(
+            device.metal_device(),
+            &encoder,
+            device.kernels(),
+            dtype,
+            rows,
+            n,
+            candle_metal_kernels::BufferOffset {
+                buffer: storage.buffer(),
+                offset_in_bytes: layout.start_offset() * storage.dtype().size_in_bytes(),
+            },
+            &output,
+        )
+        .map_err(candle::Error::wrap)?;
+        let storage = candle::MetalStorage::new(output, device.clone(), rows, DType::U32);
+        Ok((storage, Shape::from_dims(lead)))
+    }
+}
+
+/// The index of the largest value along the last dimension, `U32` with that dimension removed (the lowest
+/// index among equal values, like `Tensor::argmax`). On Metal this is one threadgroup per row and no
+/// allocation of the host side, and the result lives in memory that the host shares: it can be read back
+/// without a copy once the work that made it has completed, see [`candle::Tensor::to_vec1_async`], and the
+/// embedding lookup of the next step of a loop can take it as its input without the host ever seeing it
+/// (`AffineQTensor::gather_dequantize_unchecked`, `Tensor::index_select`).
+///
+/// A NaN is never the largest value; a row that has no value above -inf (all NaN, all -inf) gives 0 (on
+/// Metal; the other devices follow `Tensor::argmax`). `F16`, `BF16` and `F32` inputs on Metal take the
+/// kernel, every other input `Tensor::argmax(D::Minus1)`.
+pub fn argmax_last_dim(xs: &Tensor) -> Result<Tensor> {
+    if xs.device().is_metal()
+        && matches!(xs.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        && xs.rank() >= 1
+        && xs.elem_count() > 0
+    {
+        return xs.contiguous()?.apply_op1_no_bwd(&ArgmaxLastDim);
+    }
+    xs.argmax(D::Minus1)
+}
+
 #[derive(Debug, Clone)]
 struct RmsNorm {
     eps: f32,

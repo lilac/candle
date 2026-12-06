@@ -26,6 +26,7 @@ struct QkRopeSdpaParams {
     cache_len: i32,
     plan_stride: i32,
     max_pos: i32,
+    gqa: i32,
     eps: f32,
     scale: f32,
     q_strides: [i64; 2],
@@ -76,6 +77,29 @@ fn norm_constants(q_norm: bool, k_norm: bool) -> &'static ConstantValues {
     })
 }
 
+/// Threadgroups that a dispatch of the fused kernel should have at least, if the query heads of a key / value
+/// head can be spread over them: the GPU has 40 cores and a threadgroup runs on one, so that a step of one row,
+/// whose 8 key / value heads are 8 threadgroups, leaves most of them idle while the keys of a row are a serial
+/// chain of iterations (an M5 Max: one threadgroup per query head instead of per key / value head takes 21 instead
+/// of 32 microseconds for 1000 keys, 14 instead of 18 for 500, 9.2 instead of 10.2 for 215).
+const MIN_THREADGROUPS: usize = 16;
+
+/// Number of query heads that a threadgroup of the fused kernel attends, for `rows` rows of `n_q_heads` query heads
+/// with `gqa_factor` of them per key / value head: the key and value of a head are read once per threadgroup, so
+/// the most heads (4, 2 or 1) that still leave 16 threadgroups, or one head if even that does not.
+/// The threadgroups of the heads that share a key / value head compute its new key and value alike; the first of
+/// them writes them to the cache.
+pub fn qk_rope_sdpa_ragged_heads_per_group(
+    rows: usize,
+    n_q_heads: usize,
+    gqa_factor: usize,
+) -> usize {
+    [4, 2]
+        .into_iter()
+        .find(|&g| gqa_factor.is_multiple_of(g) && rows * n_q_heads / g >= MIN_THREADGROUPS)
+        .unwrap_or(1)
+}
+
 /// Number of simdgroups of a threadgroup of the fused kernel: the one of the ragged attention
 /// (the heads of the new token are prepared by whichever simdgroups there are), bounded by the
 /// threadgroup memory, which also holds the new q / k / v rows.
@@ -120,6 +144,41 @@ pub fn call_qk_rope_sdpa_ragged(
     kernels: &Kernels,
     dtype: DType,
     rows: usize,
+    heads: (usize, usize, usize),
+    q: QkRopeInput,
+    k: QkRopeInput,
+    v: QkRopeInput,
+    q_norm: Option<(&Buffer, usize)>,
+    k_norm: Option<(&Buffer, usize)>,
+    eps: f32,
+    tables: ((&Buffer, usize), (&Buffer, usize), usize),
+    pos: (&Buffer, usize),
+    offset: (&Buffer, usize),
+    plan: ((&Buffer, usize), usize, usize, usize),
+    k_cache: QkRopeCache,
+    v_cache: QkRopeCache,
+    cache_len: usize,
+    output: &Buffer,
+    scale: f32,
+    simdgroups: Option<usize>,
+) -> Result<(), MetalKernelError> {
+    call_qk_rope_sdpa_ragged_with_heads(
+        device, ep, kernels, dtype, rows, heads, q, k, v, q_norm, k_norm, eps, tables, pos, offset,
+        plan, k_cache, v_cache, cache_len, output, scale, simdgroups, None,
+    )
+}
+
+/// [`call_qk_rope_sdpa_ragged`] with an explicit number of query heads per threadgroup (1, 2 or 4, a divisor of
+/// the heads per key / value head) instead of [`qk_rope_sdpa_ragged_heads_per_group`]'s choice. For tests and
+/// tuning.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn call_qk_rope_sdpa_ragged_with_heads(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: DType,
+    rows: usize,
     (n_q_heads, n_kv_heads, head_dim): (usize, usize, usize),
     q: QkRopeInput,
     k: QkRopeInput,
@@ -137,6 +196,7 @@ pub fn call_qk_rope_sdpa_ragged(
     output: &Buffer,
     scale: f32,
     simdgroups: Option<usize>,
+    heads_per_group: Option<usize>,
 ) -> Result<(), MetalKernelError> {
     let invalid =
         |msg: String| MetalKernelError::InvalidInput(format!("qk_rope_sdpa_ragged: {msg}"));
@@ -175,17 +235,27 @@ pub fn call_qk_rope_sdpa_ragged(
     if rows == 0 {
         return Ok(());
     }
+    // The query heads of a threadgroup (the heads of a key / value head, or fewer of them).
+    let group = match heads_per_group {
+        Some(g) if g != 0 && gqa % g == 0 => g,
+        Some(g) => {
+            return Err(invalid(format!(
+                "{g} query heads per threadgroup is not a divisor of the {gqa} heads per key / value head"
+            )))
+        }
+        None => qk_rope_sdpa_ragged_heads_per_group(rows, n_q_heads, gqa),
+    };
     let nsg = simdgroups.unwrap_or_else(|| {
-        qk_rope_sdpa_ragged_simdgroups(max_keys, gqa, head_dim, rows * n_kv_heads)
+        qk_rope_sdpa_ragged_simdgroups(max_keys, group, head_dim, rows * n_q_heads / group)
     });
-    if nsg == 0 || qk_rope_sdpa_memory_bytes(gqa, head_dim, nsg) > THREADGROUP_MEMORY_BYTES {
+    if nsg == 0 || qk_rope_sdpa_memory_bytes(group, head_dim, nsg) > THREADGROUP_MEMORY_BYTES {
         return Err(invalid(format!(
-            "{nsg} simdgroups do not fit the {THREADGROUP_MEMORY_BYTES} bytes of threadgroup memory with {gqa} heads of {head_dim}"
+            "{nsg} simdgroups do not fit the {THREADGROUP_MEMORY_BYTES} bytes of threadgroup memory with {group} heads of {head_dim}"
         )));
     }
-    let name = kernel_name(dtype, head_dim, gqa).ok_or_else(|| {
+    let name = kernel_name(dtype, head_dim, group).ok_or_else(|| {
         invalid(format!(
-            "no kernel for {head_dim} x {gqa} heads per kv head"
+            "no kernel for {head_dim} x {group} heads per threadgroup"
         ))
     })?;
     let pipeline = kernels.load_pipeline_with_defines_ref(
@@ -209,6 +279,7 @@ pub fn call_qk_rope_sdpa_ragged(
         cache_len: cache_len as i32,
         plan_stride: plan_stride as i32,
         max_pos: max_pos as i32,
+        gqa: gqa as i32,
         eps,
         scale,
         // the (batch, head) strides of the inputs: `seq` is 1
@@ -248,9 +319,9 @@ pub fn call_qk_rope_sdpa_ragged(
     if let Some(w) = k_norm {
         crate::utils::set_param(encoder, 13, w);
     }
-    encoder.set_threadgroup_memory_length(0, qk_rope_sdpa_memory_bytes(gqa, head_dim, nsg));
+    encoder.set_threadgroup_memory_length(0, qk_rope_sdpa_memory_bytes(group, head_dim, nsg));
     let grid_dims = MTLSize {
-        width: n_kv_heads,
+        width: n_q_heads / group,
         height: rows,
         depth: 1,
     };

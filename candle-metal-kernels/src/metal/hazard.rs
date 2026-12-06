@@ -282,6 +282,13 @@ impl EncoderState {
         self.logging = true;
     }
 
+    /// Whether a dispatch of the current segment wrote the buffer at `addr` (tests): a kernel that writes
+    /// a buffer but binds it as an input leaves the dispatches that read it after without a barrier.
+    #[cfg(test)]
+    pub(crate) fn writes(&self, addr: usize) -> bool {
+        self.outputs.contains(addr)
+    }
+
     /// Whether a dispatch reported the buffer at `addr` since `clear_seen` (tests): every buffer
     /// that a kernel binds has to be, or a read of what an earlier dispatch writes goes unordered.
     #[cfg(test)]

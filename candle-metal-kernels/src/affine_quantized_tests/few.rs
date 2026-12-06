@@ -1,0 +1,674 @@
+//! The few-vector kernel `affine_qmv_few_*` (`affine_quantized.metal`): one to three activation rows with the work
+//! of a decode step (the norm of the activations, a bias, an activation, the gated activation of a feed-forward
+//! block, a residual) fused around the product.
+//!
+//! * `few_kernels_match_the_reference`: against the f64 reference of the fused work over a matrix of formats
+//!   (bits 3, 4, 6, 8 by group sizes 32, 64, 128 by the three dtypes of the activations), the K of the models
+//!   (896, 1024, 2048, 3072), numbers of columns that are not a multiple of any tile, 1 to 4 rows (the host's
+//!   choice, and the kernel by name for 1 to 3) and every fusion; `few_kernels_match_the_reference_everywhere` is
+//!   the complete product of all of them (ignored: minutes);
+//! * `few_kernels_stay_in_bounds`: every operand and the result in exact windows of poisoned memory: the same bits
+//!   as with clean surroundings, nothing written outside of the result, and the negative control that cutting a
+//!   window short changes the result;
+//! * `few_kernels_planner_choices`: which products the host gives the kernel (and which it does not);
+//! * `precompiled_few_kernels_give_bit_identical_products`: the libraries compiled ahead of time against the ones
+//!   compiled from source.
+//!
+//! The activations beyond the range of the dtype are in `fused_norm_of_activations_beyond_the_range_of_the_dtype`,
+//! and the binding of every buffer to the encoder in `every_buffer_of_a_fused_product_is_known_to_the_encoder`
+//! (both name the kernel as one of their plans).
+
+use super::*;
+use crate::kernels::affine_quantized::{set_few_override, FewOverride};
+
+/// The plan of the kernel the host uses for `m` rows (1 to 3).
+fn few(m: usize) -> Plan {
+    Plan::Few {
+        mt: m,
+        r: 1,
+        nsg: 2,
+    }
+}
+
+fn is_few(
+    device: &Device,
+    spec: AffineQuantSpec,
+    mnk: (usize, usize, usize),
+    f: &AffineFusion,
+) -> bool {
+    affine_fused_matmul_kernel_name(device, spec, mnk, f).starts_with("affine_qmv_few_")
+}
+
+/// Runs the fusion `fusion` of `q` for `m` rows with the planner's choice and, for 1 to 3 rows, with the kernel
+/// by name, against the f64 reference. Returns the number of products and the worst ratio of error to allowed error.
+#[allow(clippy::too_many_arguments)]
+fn check_few(
+    rng: &mut Rng,
+    device: &Device,
+    kernels: &Kernels,
+    q: &HostQ,
+    m: usize,
+    fusion: &AffineFusion,
+) -> (usize, f64) {
+    let spec = q.spec;
+    let n_out = fusion.out_columns(q.n);
+    let p = FusedProblem::random(rng, spec, m, q.k, n_out);
+    let mut plans: Vec<Option<Plan>> = Vec::new();
+    // (when the host chooses the kernel anyway the second run would be the same one)
+    let by_planner_is_few = is_few(device, spec, (m, q.n, q.k), fusion);
+    if affine_fused_matmul_supported(device, spec, (m, q.n, q.k), fusion) && !by_planner_is_few {
+        plans.push(None);
+    }
+    if m <= 3 {
+        plans.push(Some(few(m)));
+    }
+    // The reference of the kernels that compute with the weights as they are, and (for the neural accelerators,
+    // which the host chooses for 4 rows) the one with the larger bound of the kernels that round them.
+    let mut references: [Option<(Vec<f64>, Vec<f64>)>; 2] = [None, None];
+    let (mut products, mut worst) = (0, 0f64);
+    for forced in plans {
+        let (got, rounds) = run_fused(device, kernels, q, m, fusion, false, forced, &p);
+        let (want, acc_err) = references[usize::from(rounds)].get_or_insert_with(|| {
+            let rounding = if rounds {
+                nax_rounding(spec.dtype)
+            } else {
+                0.0
+            };
+            reference_fused(q, &p, m, fusion, rounding)
+        });
+        let what = format!("{forced:?}");
+        worst = worst.max(compare_fused(q, &p, m, fusion, &got, want, acc_err, &what));
+        products += 1;
+    }
+    (products, worst)
+}
+
+/// Formats, shapes and rows against the f64 reference, rotating through the dimensions that the products of a
+/// decoder have (so that every K meets every dtype, every group size and every number of bits) instead of taking
+/// their complete product, which `few_kernels_match_the_reference_everywhere` does.
+#[test]
+fn few_kernels_match_the_reference() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0xF3);
+    let all = fusions();
+    let (mut products, mut worst) = (0, 0f64);
+    let mut kernel_names = std::collections::BTreeSet::new();
+    let mut case = 0usize;
+    for (bi, bits) in [3usize, 4, 6, 8].into_iter().enumerate() {
+        for (gi, group_size) in [32usize, 64, 128].into_iter().enumerate() {
+            for (di, dtype) in DTYPES.into_iter().enumerate() {
+                case += 1;
+                let spec = AffineQuantSpec {
+                    bits,
+                    group_size,
+                    dtype,
+                    scale_dtype: dtype,
+                };
+                let k = [896usize, 1024, 2048, 3072][(bi + gi + di) % 4];
+                // Odd numbers of columns for 1 to 3 rows, so that no tile of any kernel is complete: 37 and 257 (for
+                // the gated activation 74 and 514 rows of the matrix: the same numbers of columns of the result);
+                // the kernels that the host chooses for 4 rows take multiples of 8: 40 and 264.
+                let wide = (bi + 2 * gi + di) % 2;
+                let n_few = [37usize, 257][wide];
+                let n_four = [40usize, 264][wide];
+                let q_of = |n_out: usize, rng: &mut Rng| {
+                    (
+                        HostQ::random(rng, spec, n_out, k),
+                        HostQ::random(rng, spec, 2 * n_out, k),
+                    )
+                };
+                let (plain, gated) = q_of(n_few, &mut rng);
+                let (plain4, gated4) = q_of(n_four, &mut rng);
+                for m in 1..=4usize {
+                    for pick in 0..2usize {
+                        let fusion = all[(case * 5 + m * 3 + pick * 4 + 1) % all.len()];
+                        let (plain, gated) = if m == 4 {
+                            (&plain4, &gated4)
+                        } else {
+                            (&plain, &gated)
+                        };
+                        let q = if fusion.act == AffineAct::GatedSilu {
+                            gated
+                        } else {
+                            plain
+                        };
+                        kernel_names.insert(affine_fused_matmul_kernel_name(
+                            &device,
+                            spec,
+                            (m, q.n, k),
+                            &fusion,
+                        ));
+                        let (count, w) = check_few(&mut rng, &device, &kernels, q, m, &fusion);
+                        assert!(count > 0, "m={m} {fusion:?}: nothing ran");
+                        products += count;
+                        worst = worst.max(w);
+                    }
+                }
+            }
+        }
+    }
+    assert!(products > 250, "{products}");
+    eprintln!(
+        "[few kernels] {products} products, worst error / allowed {worst:.3}, the host chose: {kernel_names:?}"
+    );
+}
+
+/// The complete product of the formats (bits 2 to 8 but 7, the three group sizes, the three dtypes), the K of the
+/// models, narrow and wide matrices, 1 to 4 rows and every fusion. Minutes in a release build.
+#[test]
+#[ignore = "the complete matrix takes minutes: cargo test --release -- --ignored few_kernels_match_the_reference_everywhere"]
+fn few_kernels_match_the_reference_everywhere() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0xF4);
+    let all = fusions();
+    let (mut products, mut worst) = (0, 0f64);
+    for bits in [1usize, 2, 3, 4, 5, 6, 8] {
+        for group_size in [32usize, 64, 128] {
+            for dtype in DTYPES {
+                let spec = AffineQuantSpec {
+                    bits,
+                    group_size,
+                    dtype,
+                    scale_dtype: dtype,
+                };
+                for k in [896usize, 1024, 2048, 3072] {
+                    for n_out in [5usize, 37, 130, 1021] {
+                        let plain = HostQ::random(&mut rng, spec, n_out, k);
+                        let gated = HostQ::random(&mut rng, spec, 2 * n_out, k);
+                        for m in 1..=4usize {
+                            for fusion in &all {
+                                let q = if fusion.act == AffineAct::GatedSilu {
+                                    &gated
+                                } else {
+                                    &plain
+                                };
+                                let (count, w) =
+                                    check_few(&mut rng, &device, &kernels, q, m, fusion);
+                                products += count;
+                                worst = worst.max(w);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("[few kernels, everywhere] {products} products, worst error / allowed {worst:.3}");
+}
+
+/// Scales and biases of another dtype than the activations (the scales of a model are often `f16` while the
+/// activations are `bf16` or `f32`).
+#[test]
+fn few_kernels_with_scales_of_another_dtype() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0xF5);
+    let all = fusions();
+    let mut products = 0;
+    for (dtype, scale_dtype) in [
+        (DType::F32, DType::F16),
+        (DType::BF16, DType::F16),
+        (DType::F16, DType::F32),
+        (DType::F16, DType::BF16),
+    ] {
+        let spec = AffineQuantSpec {
+            bits: 4,
+            group_size: 64,
+            dtype,
+            scale_dtype,
+        };
+        let (n_out, k) = (101usize, 896usize);
+        let plain = HostQ::random(&mut rng, spec, n_out, k);
+        let gated = HostQ::random(&mut rng, spec, 2 * n_out, k);
+        for m in 1..=3usize {
+            for fusion in &all {
+                let q = if fusion.act == AffineAct::GatedSilu {
+                    &gated
+                } else {
+                    &plain
+                };
+                products += check_few(&mut rng, &device, &kernels, q, m, fusion).0;
+            }
+        }
+    }
+    assert!(products > 100, "{products}");
+}
+
+/// What the operands of a fused product are cut short by: `x` values off the end of the window of the activations,
+/// and so on (the negative controls of `few_kernels_stay_in_bounds`).
+#[derive(Clone, Copy, Default)]
+struct Cut {
+    x: usize,
+    norm_weight: usize,
+    bias: usize,
+    residual: usize,
+}
+
+/// Runs `fusion` of the operands `p` with every operand and the result in exact-size windows of larger buffers
+/// whose surroundings are poisoned (`poisoned`), or in plain buffers of their own size. Returns the bytes of the
+/// result and whether the poison around it is untouched.
+#[allow(clippy::too_many_arguments)]
+fn run_few_windowed(
+    device: &Device,
+    kernels: &Kernels,
+    q: &HostQ,
+    p: &FusedProblem,
+    m: usize,
+    fusion: &AffineFusion,
+    forced: Option<Plan>,
+    poisoned: bool,
+    cut: Cut,
+) -> (Vec<u8>, bool) {
+    let spec = q.spec;
+    let n_out = fusion.out_columns(q.n);
+    let operand = |bytes: &[u8]| -> (Buffer, usize) {
+        if poisoned {
+            windowed(device, bytes)
+        } else {
+            (new_buffer(device, bytes), 0)
+        }
+    };
+    let values =
+        |dtype: DType, v: &[f64], missing: usize| dtype_bytes(dtype, &v[..v.len() - missing]);
+    let (wb, wo) = operand(&as_bytes(&q.words));
+    let (sb, so) = operand(&dtype_bytes(spec.scale_dtype, &q.scales));
+    let (bb, bo_) = operand(&dtype_bytes(spec.scale_dtype, &q.biases));
+    let (xb, xo) = operand(&values(spec.dtype, &p.x, cut.x));
+    let (nb, no) = operand(&values(spec.dtype, &p.norm_weight, cut.norm_weight));
+    let (biasb, biaso) = operand(&values(spec.dtype, &p.bias, cut.bias));
+    let (rb, ro) = operand(&values(spec.dtype, &p.residual, cut.residual));
+    let out_bytes = m * n_out * dtype_size(spec.dtype);
+    let (ob, oo) = operand(&vec![0u8; out_bytes]);
+    let at = |buffer, offset_in_bytes| BufferOffset {
+        buffer,
+        offset_in_bytes,
+    };
+    let args = AffineFusionArgs {
+        norm_weight: fusion.norm.then(|| at(&nb, no)),
+        norm_eps: p.eps,
+        bias: fusion.bias.then(|| at(&biasb, biaso)),
+        residual: fusion.residual.then(|| at(&rb, ro)),
+    };
+    run(device, |encoder| match forced {
+        None => call_affine_matmul_t_fused(
+            device,
+            encoder,
+            kernels,
+            spec,
+            (m, q.n, q.k),
+            at(&xb, xo),
+            (at(&wb, wo), at(&sb, so), at(&bb, bo_)),
+            at(&ob, oo),
+            fusion,
+            &args,
+        ),
+        Some(plan) => dispatch_matmul(
+            device,
+            &encoder,
+            kernels,
+            spec,
+            plan,
+            (m, q.n, q.k),
+            at(&xb, xo),
+            (at(&wb, wo), at(&sb, so), at(&bb, bo_)),
+            None,
+            Some((fusion, &args)),
+            at(&ob, oo),
+            None,
+        ),
+    });
+    let all = if poisoned {
+        read::<u8>(&ob, PAD + out_bytes + PAD)
+    } else {
+        read::<u8>(&ob, out_bytes)
+    };
+    if !poisoned {
+        return (all, true);
+    }
+    let intact =
+        all[..PAD].iter().all(|&b| b == 0xFF) && all[PAD + out_bytes..].iter().all(|&b| b == 0xFF);
+    (all[PAD..PAD + out_bytes].to_vec(), intact)
+}
+
+/// The kernel neither reads nor writes outside of the buffers it is given: with the weights, the scales, the
+/// biases, the activations, the norm weight, the bias, the residual and the result in exact windows of poisoned
+/// buffers (NaN for every float dtype, all ones for packed values) the result is bit for bit the one with clean
+/// buffers, and the poison around the result is intact. K = 896 is not a multiple of any block of the other
+/// kernels and the number of columns is odd. The negative control: cutting a few values off the end of one
+/// operand's window makes the kernel read poison, which must reach the result.
+#[test]
+fn few_kernels_stay_in_bounds() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0xF6);
+    let all = fusions();
+    let mut products = 0;
+    for bits in [3usize, 4, 6, 8] {
+        for dtype in DTYPES {
+            let spec = AffineQuantSpec {
+                bits,
+                group_size: 64,
+                dtype,
+                scale_dtype: dtype,
+            };
+            let (n_out, k) = (37usize, 896usize);
+            let plain = HostQ::random(&mut rng, spec, n_out, k);
+            let gated = HostQ::random(&mut rng, spec, 2 * n_out, k);
+            for m in 1..=3usize {
+                for fusion in &all {
+                    let q = if fusion.act == AffineAct::GatedSilu {
+                        &gated
+                    } else {
+                        &plain
+                    };
+                    let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+                    // (the host's own choice when it has a kernel for this: not for the norm with 2 or 3 rows
+                    // and the odd number of columns, where the composition runs)
+                    let planned = affine_fused_matmul_supported(&device, spec, (m, q.n, k), fusion);
+                    for forced in [planned.then_some(None), Some(Some(few(m)))]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let what = format!("{bits} bits {dtype:?} m={m} {fusion:?} {forced:?}");
+                        let (clean, _) = run_few_windowed(
+                            &device,
+                            &kernels,
+                            q,
+                            &p,
+                            m,
+                            fusion,
+                            forced,
+                            false,
+                            Cut::default(),
+                        );
+                        let (got, intact) = run_few_windowed(
+                            &device,
+                            &kernels,
+                            q,
+                            &p,
+                            m,
+                            fusion,
+                            forced,
+                            true,
+                            Cut::default(),
+                        );
+                        assert!(intact, "{what}: the kernel wrote outside of its result");
+                        assert!(
+                            got == clean,
+                            "{what}: the result depends on the memory around the operands"
+                        );
+                        // Cutting an operand short: the poison must reach the result.
+                        let cuts = [
+                            (
+                                "activations",
+                                Cut {
+                                    x: 8,
+                                    ..Cut::default()
+                                },
+                                true,
+                            ),
+                            (
+                                "norm weight",
+                                Cut {
+                                    norm_weight: 8,
+                                    ..Cut::default()
+                                },
+                                fusion.norm,
+                            ),
+                            (
+                                "bias",
+                                Cut {
+                                    bias: 8,
+                                    ..Cut::default()
+                                },
+                                fusion.bias,
+                            ),
+                            (
+                                "residual",
+                                Cut {
+                                    residual: 8,
+                                    ..Cut::default()
+                                },
+                                fusion.residual,
+                            ),
+                        ];
+                        for (name, cut, used) in cuts {
+                            if !used {
+                                continue;
+                            }
+                            let (short, _) = run_few_windowed(
+                                &device, &kernels, q, &p, m, fusion, forced, true, cut,
+                            );
+                            assert!(
+                                short != clean,
+                                "{what}: the poison of the {name} does not reach the result"
+                            );
+                        }
+                        products += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(products > 400, "{products}");
+}
+
+/// Which products the host gives the kernel: one row with any fusion, two and three rows when the fused work
+/// is the bias, an activation or a residual (not the norm, not the gated activation, where the other kernels are
+/// faster), never four or more; a `k` that is a multiple of 32 and not of 128 only here; and the
+/// override that turns the kernel off, or gives it another shape.
+#[test]
+fn few_kernels_planner_choices() {
+    // (the override is process-wide: a guard puts it back whatever happens, and nothing else sets it)
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_few_override(FewOverride::Planner);
+        }
+    }
+    let _restore = Restore;
+    let device = device();
+    let spec = AffineQuantSpec {
+        bits: 4,
+        group_size: 64,
+        dtype: DType::F16,
+        scale_dtype: DType::F16,
+    };
+    let name = |mnk, f: &AffineFusion| affine_fused_matmul_kernel_name(&device, spec, mnk, f);
+    let none = AffineFusion::default();
+    let all = fusions();
+    for fusion in &all {
+        let norm_or_gated = fusion.norm || fusion.act == AffineAct::GatedSilu;
+        let n = if fusion.act == AffineAct::GatedSilu {
+            256
+        } else {
+            128
+        };
+        for (m, few_expected) in [
+            (1usize, true),
+            (2, !norm_or_gated),
+            (3, !norm_or_gated),
+            (4, false),
+            (8, false),
+            (48, false),
+        ] {
+            let got = name((m, n, 1024), fusion);
+            assert_eq!(
+                got.starts_with("affine_qmv_few_"),
+                few_expected,
+                "m={m} {fusion:?}: {got}"
+            );
+            if few_expected {
+                assert_eq!(got, format!("affine_qmv_few_m{m}_r1_s2"));
+            }
+        }
+    }
+    // A k that the simdgroup-matrix kernels cannot take (not a multiple of 128): only the kernel has one row of it.
+    let residual = AffineFusion {
+        residual: true,
+        ..none
+    };
+    assert!(name((1, 64, 192), &residual).starts_with("affine_qmv_few_"));
+    assert!(!name((8, 64, 192), &residual).starts_with("affine_qmv_few_"));
+    // k a multiple of the group size and of 32 only.
+    let spec32 = AffineQuantSpec {
+        group_size: 32,
+        ..spec
+    };
+    assert!(
+        affine_fused_matmul_kernel_name(&device, spec32, (1, 64, 96), &residual)
+            .starts_with("affine_qmv_few_")
+    );
+    assert_eq!(
+        affine_fused_matmul_kernel_name(&device, spec32, (1, 64, 80), &residual),
+        "none"
+    );
+    // k a multiple of 32 and not of the group size (64): not this kernel either
+    assert!(!name((1, 64, 96), &residual).starts_with("affine_qmv_few_"));
+    // The gated activation takes an even number of rows of the matrix and no bias.
+    let gated = AffineFusion {
+        act: AffineAct::GatedSilu,
+        ..none
+    };
+    assert!(name((1, 130, 256), &gated).starts_with("affine_qmv_few_"));
+    assert_eq!(name((1, 131, 256), &gated), "none");
+    assert_eq!(
+        name(
+            (1, 130, 256),
+            &AffineFusion {
+                bias: true,
+                ..gated
+            }
+        ),
+        "none"
+    );
+    // The override: off, and another shape (only the shapes of the build exist).
+    set_few_override(FewOverride::Off);
+    for m in 1..=3 {
+        assert!(!name((m, 128, 1024), &residual).starts_with("affine_qmv_few_"));
+    }
+    set_few_override(FewOverride::Shape { r: 1, nsg: 2 });
+    assert_eq!(name((2, 128, 1024), &residual), "affine_qmv_few_m2_r1_s2");
+    set_few_override(FewOverride::Planner);
+    assert_eq!(name((2, 128, 1024), &residual), "affine_qmv_few_m2_r1_s2");
+}
+
+/// The kernel that was compiled ahead of time gives bit for bit the results of the one compiled from source, for
+/// every fusion and for 1 to 3 rows, whether the host chooses it or not (without precompiled libraries in the build
+/// both sides are the same compile and there is nothing to check).
+#[test]
+fn precompiled_few_kernels_give_bit_identical_products() {
+    let device = device();
+    let precompiled = Kernels::with_aot(true);
+    let compiled = Kernels::with_aot(false);
+    let mut rng = Rng(0xF7);
+    let all = fusions();
+    let mut compared = 0;
+    for (bits, group_size, dtype) in [
+        (4usize, 64usize, DType::F16),
+        (8, 64, DType::F16),
+        (4, 32, DType::BF16),
+        (3, 128, DType::F32),
+    ] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        let (n_out, k) = (131usize, 1024usize);
+        let plain = HostQ::random(&mut rng, spec, n_out, k);
+        let gated = HostQ::random(&mut rng, spec, 2 * n_out, k);
+        for m in 1..=3usize {
+            for fusion in &all {
+                let q = if fusion.act == AffineAct::GatedSilu {
+                    &gated
+                } else {
+                    &plain
+                };
+                let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+                let (a, _) =
+                    run_fused(&device, &precompiled, q, m, fusion, false, Some(few(m)), &p);
+                let (b, _) = run_fused(&device, &compiled, q, m, fusion, false, Some(few(m)), &p);
+                assert!(
+                    a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{bits} bits g{group_size} {dtype:?} m={m} {fusion:?}"
+                );
+                compared += 1;
+            }
+        }
+    }
+    eprintln!(
+        "[few precompiled] {compared} products compared, {} libraries from precompiled data, {} compiled",
+        precompiled.stats().aot_libraries,
+        compiled.stats().source_libraries
+    );
+}
+
+/// Dispatching the kernel allocates nothing once its pipeline exists, for every fusion and 1 to 3 rows (the host's
+/// choice for them is covered by `dispatching_the_products_allocates_nothing`; this names the kernel, which the host
+/// does not choose for a norm or a gated activation with 2 or 3 rows). (Not in a debug build, where the Objective-C
+/// bindings allocate for every message they send: `cargo test --release -- --ignored dispatching_`.)
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the Objective-C bindings allocate in debug builds: run with --release"
+)]
+fn dispatching_the_few_kernels_allocates_nothing() {
+    let device = device();
+    let kernels = Kernels::new();
+    let mut rng = Rng(0xF8);
+    let all = fusions();
+    for (bits, group_size, dtype) in [(4usize, 64usize, DType::F16), (3, 32, DType::F32)] {
+        let spec = AffineQuantSpec {
+            bits,
+            group_size,
+            dtype,
+            scale_dtype: dtype,
+        };
+        let (n_out, k) = (96usize, 256usize);
+        let plain = HostQ::random(&mut rng, spec, n_out, k);
+        let gated = HostQ::random(&mut rng, spec, 2 * n_out, k);
+        for m in 1..=3usize {
+            for fusion in &all {
+                let q = if fusion.act == AffineAct::GatedSilu {
+                    &gated
+                } else {
+                    &plain
+                };
+                let p = FusedProblem::random(&mut rng, spec, m, k, n_out);
+                let (w, s, b) = q.buffers(&device);
+                let xb = from_f64(dtype, &device, &p.x);
+                let nwb = from_f64(dtype, &device, &p.norm_weight);
+                let biasb = from_f64(dtype, &device, &p.bias);
+                let resb = from_f64(dtype, &device, &p.residual);
+                let outb = zero_buffer(&device, m * n_out * dtype_size(dtype));
+                let args = AffineFusionArgs {
+                    norm_weight: fusion.norm.then(|| bo(&nwb)),
+                    norm_eps: p.eps,
+                    bias: fusion.bias.then(|| bo(&biasb)),
+                    residual: fusion.residual.then(|| bo(&resb)),
+                };
+                let per_call = allocations_per_call(&device, 100, 8, |encoder| {
+                    dispatch_matmul(
+                        &device,
+                        &encoder,
+                        &kernels,
+                        spec,
+                        few(m),
+                        (m, q.n, k),
+                        bo(&xb),
+                        (bo(&w), bo(&s), bo(&b)),
+                        None,
+                        Some((fusion, &args)),
+                        bo(&outb),
+                        None,
+                    )
+                });
+                assert_eq!(per_call, 0.0, "{bits} bits m={m} {fusion:?}");
+            }
+        }
+    }
+}

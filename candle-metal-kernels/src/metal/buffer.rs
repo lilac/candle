@@ -79,6 +79,14 @@ impl Buffer {
         self.as_ref().length()
     }
 
+    /// Whether the host and the GPU share the memory of the buffer (`StorageModeShared`): the host
+    /// reads what the GPU has written through [`Buffer::contents`] once the command buffer that wrote
+    /// it has completed, without a copy. False for a private buffer, which only the GPU sees.
+    pub fn is_shared(&self) -> bool {
+        use objc2_metal::{MTLResource as _, MTLStorageMode};
+        self.as_ref().storageMode() == MTLStorageMode::Shared
+    }
+
     pub fn did_modify_range(&self, range: NSRange) {
         self.as_ref().didModifyRange(range);
     }

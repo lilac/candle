@@ -4130,6 +4130,177 @@ fn a_command_buffer_started_while_the_gpu_is_busy_has_the_usual_size() {
     commands.wait_until_completed().unwrap();
 }
 
+/// `flush_async` commits without waiting; the handle waits for the work encoded before it and nothing
+/// else, and a loop that commits for ever without waiting does not collect the command buffers.
+#[test]
+fn flush_async_waits_for_its_own_work_only() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 50, 4).unwrap();
+    // Nothing encoded: nothing to wait for.
+    let nothing = commands.flush_async().unwrap();
+    assert!(nothing.is_complete());
+    nothing.wait().unwrap();
+    // A product of two 4096 x 4096 matrices (137 GFLOP, tens of milliseconds) keeps the GPU busy.
+    let n = 4096;
+    let lhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let rhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let out = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_gemm(
+            &dev,
+            &encoder,
+            &kernels,
+            GemmDType::F32,
+            (1, n, n, n),
+            &[n * n, n, 1],
+            0,
+            &lhs,
+            &[n * n, n, 1],
+            0,
+            &rhs,
+            &out,
+        )
+        .unwrap();
+    }
+    let big = commands.flush_async().unwrap();
+    // The product is on the GPU, not finished (the call did not wait for it).
+    assert!(!big.is_complete());
+    // A small operation after it: its handle completes after the product's, whichever is asked first.
+    let x = new_buffer(&dev, &[1.0f32, 2.0, 3.0, 4.0]);
+    let y = new_buffer(&dev, &[0.0f32; 4]);
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_unary_contiguous(
+            &dev,
+            &encoder,
+            &kernels,
+            unary::contiguous::sqr::FLOAT,
+            4,
+            4,
+            BufferOffset {
+                buffer: &x,
+                offset_in_bytes: 0,
+            },
+            &y,
+        )
+        .unwrap();
+    }
+    let small = commands.flush_async().unwrap();
+    small.wait().unwrap();
+    assert!(small.is_complete());
+    assert_eq!(read_to_vec::<f32>(&y, 4), vec![1.0, 4.0, 9.0, 16.0]);
+    // The queue is a FIFO: the product has finished too, and waiting for it now returns at once.
+    assert!(big.is_complete());
+    big.wait().unwrap();
+    // A clone is the same work.
+    let again = small.clone();
+    assert!(again.is_complete());
+}
+
+/// The handle of `flush_async` is that of the last commit even when another thread's wait has taken the
+/// list of the buffers in flight.
+#[test]
+fn flush_async_handle_survives_a_concurrent_wait() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Arc::new(Commands::with_limits(queue, &residency_set, 50, 4).unwrap());
+    // 8192^3 multiply-adds in f32: hundreds of milliseconds, far longer than the start of a thread.
+    let n = 8192;
+    let lhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let rhs = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    let out = dev.new_buffer(n * n * 4, RESOURCE_OPTIONS).unwrap();
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_mlx_gemm(
+            &dev,
+            &encoder,
+            &kernels,
+            GemmDType::F32,
+            (1, n, n, n),
+            &[n * n, n, 1],
+            0,
+            &lhs,
+            &[n * n, n, 1],
+            0,
+            &rhs,
+            &out,
+        )
+        .unwrap();
+    }
+    let first = commands.flush_async().unwrap();
+    assert!(!first.is_complete());
+    // Another thread waits for everything: it takes the list of the buffers in flight.
+    let waiter = {
+        let commands = Arc::clone(&commands);
+        std::thread::spawn(move || commands.wait_until_completed().unwrap())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    // Nothing was encoded since: the handle is still the one of the product, which is running.
+    let second = commands.flush_async().unwrap();
+    assert!(
+        !second.is_complete(),
+        "the handle forgot the work in flight"
+    );
+    second.wait().unwrap();
+    assert!(first.is_complete());
+    waiter.join().unwrap();
+}
+
+/// A loop that commits one command buffer per step and never waits keeps no record of the buffers that
+/// completed (the record is bounded by what is in flight, not by the number of steps).
+#[test]
+fn a_loop_that_never_waits_does_not_collect_command_buffers() {
+    let dev = device();
+    let kernels = Kernels::new();
+    let queue = dev.new_command_queue().unwrap();
+    let residency_set = ResidencySet::new(&dev);
+    let commands = Commands::with_limits(queue, &residency_set, 1, 1).unwrap();
+    let x = new_buffer(&dev, &[1.0f32; 64]);
+    let y = new_buffer(&dev, &[0.0f32; 64]);
+    let mut last = None;
+    for step in 0..3000 {
+        {
+            let encoder = commands.command_encoder().unwrap();
+            call_unary_contiguous(
+                &dev,
+                &encoder,
+                &kernels,
+                unary::contiguous::sqr::FLOAT,
+                4,
+                64,
+                BufferOffset {
+                    buffer: &x,
+                    offset_in_bytes: 0,
+                },
+                &y,
+            )
+            .unwrap();
+        }
+        let submission = commands.flush_async().unwrap();
+        // The host reads one step behind, like a pipelined decode loop.
+        if let Some(previous) = last.replace(submission) {
+            if step % 3 == 0 {
+                let previous: crate::metal::Submission = previous;
+                previous.wait().unwrap();
+            }
+        }
+    }
+    let in_flight = commands.in_flight_len();
+    assert!(
+        in_flight < 1000,
+        "{in_flight} of 3000 command buffers are remembered"
+    );
+    last.unwrap().wait().unwrap();
+    commands.wait_until_completed().unwrap();
+    assert_eq!(commands.in_flight_len(), 0);
+}
+
 /// The bytes of a slice of plain numbers.
 fn bytes_of<T>(v: &[T]) -> &[u8] {
     // SAFETY: the slice is valid for `size_of_val(v)` bytes and `u8` has no alignment or validity
@@ -4455,5 +4626,250 @@ fn precompiled_ragged_attention_kernels_give_bit_identical_results() {
         assert_same_bits(&format!("ragged attention f32 norms={norms}"), || {
             run_ragged_attention(&single, |v| v)
         });
+    }
+}
+
+/// What `argmax_row` returns for one row: the lowest index of the largest value, NaN is never the largest
+/// and a row without a value above -inf gives 0.
+fn argmax_row_reference(row: &[f32]) -> u32 {
+    let mut best = f32::NEG_INFINITY;
+    let mut index = 0;
+    for (i, &v) in row.iter().enumerate() {
+        if v > best {
+            best = v;
+            index = i as u32;
+        }
+    }
+    index
+}
+
+/// Runs `argmax_row` on `rows` rows of `n` values of `dtype` that start `skip` elements into their buffer.
+fn run_argmax_row(dtype: DType, values: &[f32], rows: usize, n: usize, skip: usize) -> Vec<u32> {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let mut padded = vec![0f32; skip];
+    padded.extend_from_slice(values);
+    assert_eq!(values.len(), rows * n);
+    let input = match dtype {
+        DType::F16 => new_buffer(
+            &device,
+            &padded.iter().map(|&v| f16::from_f32(v)).collect::<Vec<_>>(),
+        ),
+        DType::BF16 => new_buffer(
+            &device,
+            &padded
+                .iter()
+                .map(|&v| bf16::from_f32(v))
+                .collect::<Vec<_>>(),
+        ),
+        _ => new_buffer(&device, &padded),
+    };
+    // 0xFF bytes everywhere: a row that is not written shows.
+    let output = new_buffer(&device, &vec![u32::MAX; rows]);
+    {
+        let encoder = commands.command_encoder().unwrap();
+        call_argmax_row(
+            &device,
+            &encoder,
+            &kernels,
+            dtype,
+            rows,
+            n,
+            BufferOffset {
+                buffer: &input,
+                offset_in_bytes: skip * dtype.size_in_bytes(),
+            },
+            &output,
+        )
+        .unwrap();
+    }
+    commands.wait_until_completed().unwrap();
+    read_to_vec(&output, rows)
+}
+
+#[test]
+fn argmax_row_matches_the_reference() {
+    let mut rng = rng();
+    for dtype in [DType::F16, DType::BF16, DType::F32] {
+        // Values that are exact in every dtype (small integers over 8), so that ties are real ties.
+        let round = |v: f32| match dtype {
+            DType::F16 => f16::from_f32(v).to_f32(),
+            DType::BF16 => bf16::from_f32(v).to_f32(),
+            _ => v,
+        };
+        for (rows, n) in [
+            (1usize, 1usize),
+            (1, 2),
+            (1, 3),
+            (1, 31),
+            (1, 32),
+            (1, 33),
+            (3, 100),
+            (2, 1025),
+            (1, 4097),
+            (1, 51648),
+            (1, 51651),
+            (2, 151936),
+        ] {
+            for skip in [0usize, 1, 2, 4] {
+                for pattern in 0..6 {
+                    let mut values: Vec<f32> = (0..rows * n)
+                        .map(|_| round((rng.random_range(0..64) as f32 - 32.0) / 8.0))
+                        .collect();
+                    match pattern {
+                        // all equal: the first one
+                        1 => values.iter_mut().for_each(|v| *v = 0.5),
+                        // one maximum at the end of every row, and a smaller one before it
+                        2 => {
+                            for r in 0..rows {
+                                values[r * n + n - 1] = 100.0;
+                                values[r * n + n / 2] = 99.0;
+                            }
+                        }
+                        // the maximum twice: the first one wins, wherever the threads that see them are
+                        3 => {
+                            for r in 0..rows {
+                                values[r * n + n / 3] = 100.0;
+                                values[r * n + n - 1] = 100.0;
+                            }
+                        }
+                        // NaNs and -inf: never the largest
+                        4 => {
+                            for (i, v) in values.iter_mut().enumerate() {
+                                match i % 7 {
+                                    0 => *v = f32::NAN,
+                                    3 => *v = f32::NEG_INFINITY,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        // rows without anything above -inf
+                        5 => {
+                            for (i, v) in values.iter_mut().enumerate() {
+                                *v = if i % 3 == 0 {
+                                    f32::NAN
+                                } else {
+                                    f32::NEG_INFINITY
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                    let got = run_argmax_row(dtype, &values, rows, n, skip);
+                    for r in 0..rows {
+                        let want = argmax_row_reference(&values[r * n..(r + 1) * n]);
+                        assert_eq!(
+                            got[r], want,
+                            "{dtype:?} rows={rows} n={n} skip={skip} pattern={pattern} row {r}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Both buffers of `argmax_row` are known to the hazard tracking of the encoder: the logits are read after the dispatch
+/// that wrote them, and the index is read by the dispatch of the next step (the embedding lookup) and by the
+/// host after the copy. A binding through the raw encoder would go unordered, which no result shows unless
+/// the timing is unlucky: this checks it directly.
+#[test]
+fn argmax_row_tells_the_encoder_about_its_buffers() {
+    let device = device();
+    let kernels = Kernels::new();
+    let commands = commands(&device);
+    let input = new_buffer(&device, &vec![f16::from_f32(1.0); 4 * 1000]);
+    let output = new_buffer(&device, &[0u32; 4]);
+    let untracked = {
+        let encoder = commands.command_encoder().unwrap();
+        let raw: &crate::metal::ComputeCommandEncoder = encoder.as_ref();
+        raw.state.borrow_mut().clear_seen();
+        call_argmax_row(
+            &device,
+            &encoder,
+            &kernels,
+            DType::F16,
+            4,
+            1000,
+            BufferOffset {
+                buffer: &input,
+                offset_in_bytes: 0,
+            },
+            &output,
+        )
+        .unwrap();
+        let state = raw.state.borrow();
+        let mut untracked: Vec<&str> = [("logits", &input), ("index", &output)]
+            .into_iter()
+            .filter(|(_, b)| !state.knows(b.raw_ptr() as usize))
+            .map(|(name, _)| name)
+            .collect();
+        // The index is written, the logits are only read: an index bound as an input would leave the
+        // embedding lookup of the next step without a barrier after this dispatch.
+        if !state.writes(output.raw_ptr() as usize) {
+            untracked.push("index (not bound as an output)");
+        }
+        if state.writes(input.raw_ptr() as usize) {
+            untracked.push("logits (bound as an output)");
+        }
+        untracked
+    };
+    commands.wait_until_completed().unwrap();
+    assert!(
+        untracked.is_empty(),
+        "{untracked:?} bound without telling the encoder"
+    );
+}
+
+/// `argmax_row` allocates nothing once its pipeline exists (the pipeline is looked up by name for every dispatch).
+/// (Not in a debug build, where the Objective-C bindings allocate for every message they send:
+/// `cargo test --release -- --ignored dispatching_`.)
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "the Objective-C bindings allocate in debug builds: run with --release"
+)]
+fn dispatching_argmax_row_allocates_nothing() {
+    let device = device();
+    let kernels = Kernels::new();
+    for (dtype, rows, n) in [
+        (DType::F16, 1usize, 51648usize),
+        (DType::BF16, 2, 1001),
+        (DType::F32, 1, 151936),
+    ] {
+        let input = device
+            .new_buffer(rows * n * dtype.size_in_bytes(), RESOURCE_OPTIONS)
+            .unwrap();
+        let output = new_buffer(&device, &vec![0u32; rows]);
+        let commands = commands(&device);
+        let encoder = commands.command_encoder().unwrap();
+        let call = || {
+            call_argmax_row(
+                &device,
+                &encoder,
+                &kernels,
+                dtype,
+                rows,
+                n,
+                BufferOffset {
+                    buffer: &input,
+                    offset_in_bytes: 0,
+                },
+                &output,
+            )
+            .unwrap()
+        };
+        for _ in 0..8 {
+            call();
+        }
+        let ((), allocated) = crate::kernel::tests::counting::allocations(|| {
+            for _ in 0..100 {
+                call();
+            }
+        });
+        drop(encoder);
+        commands.wait_until_completed().unwrap();
+        assert_eq!(allocated, 0, "{dtype:?} rows={rows} n={n}");
     }
 }

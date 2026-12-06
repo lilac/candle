@@ -6,12 +6,15 @@
 // decode loop is the one of sdpa_ragged.metal, which follows the vector kernels of MLX v0.32.5
 // (sdpa_vector.h, MIT license, Copyright © 2024 Apple Inc.).
 //
-// A threadgroup per (kv head, row) first normalizes and rotates the G query heads and the key head
-// of its token (one simdgroup each) and copies the value head, writes the new key and value to the
-// cache slot `offset[0] + row`, keeps the rounded values in threadgroup memory, and then attends
-// the keys of its plan. The key at the token's own slot is taken from threadgroup memory instead
-// of the cache: the cache is only read at the positions of other, earlier tokens, which this
-// dispatch does not write, so the row needs no barrier between the write and the read.
+// A threadgroup per (G query heads, row) first normalizes and rotates its G query heads and the key
+// head of its token (one simdgroup each) and copies the value head, writes the new key and value to
+// the cache slot `offset[0] + row` (the first threadgroup of a key / value head: with G less than
+// the query heads that share a key / value head, which spreads a step of few rows over more of the
+// GPU, the others compute the same key and value and do not write them), keeps the rounded values
+// in threadgroup memory, and then attends the keys of its plan. The key at the token's own slot is
+// taken from threadgroup memory instead of the cache: the cache is only read at the positions of
+// other, earlier tokens, which this dispatch does not write, so the row needs no barrier between
+// the write and the read.
 //
 // The caller guarantees that no row of the dispatch lists the slot of another row of the same
 // dispatch (the rows extend existing sequences instead of each other); a row that does would read
@@ -30,6 +33,7 @@ struct QkRopeSdpaParams {
     int cache_len;         // slots of the cache (capacity)
     int plan_stride;
     int max_pos;
+    int gqa;               // query heads per key / value head
     float eps;
     float scale;
     int64_t q_strides[2];       // q input (row, head); seq is 1
@@ -41,7 +45,7 @@ struct QkRopeSdpaParams {
 
 #define QS_TK 4
 
-// Grid: (kv heads, rows) threadgroups of nsg simdgroups. Threadgroup memory:
+// Grid: (query heads / G, rows) threadgroups of nsg simdgroups. Threadgroup memory:
 // (G + 2) * D floats for the new q / k / v, then G * nsg * (D + 2) for the merge.
 template <typename T, int D, int G>
 [[kernel]] void qk_rope_sdpa_ragged(
@@ -70,9 +74,12 @@ template <typename T, int D, int G>
   typedef float U;
 
   const int nsg = int(nsg_u);
-  const int kv_head = int(tid.x);
   const int row = int(tid.y);
-  const int q_head0 = kv_head * G;
+  // A threadgroup attends G query heads of one key / value head (G may be less than the heads that share
+  // it): the first threadgroup of a key / value head writes its new key and value to the cache.
+  const int q_head0 = int(tid.x) * G;
+  const int kv_head = q_head0 / p.gqa;
+  const bool owner = (q_head0 % p.gqa) == 0;
   const int lane_off = int(simd_lid) * EPT;
   const int slot = offset[0] + row;
   // The tokens have a slot when all of them fit the cache (like kv_append_rows).
@@ -135,7 +142,7 @@ template <typename T, int D, int G>
     for (int j = 0; j < EPT; j++) {
       qkv_sh[g * D + lane_off + j] = static_cast<U>(res[j]);
     }
-    if (g >= G && fits) {
+    if (g >= G && fits && owner) {
       device T* dst = g == G
           ? k_cache + int64_t(kv_head) * p.k_cache_strides[0] + int64_t(slot) * p.k_cache_strides[1]
           : v_cache + int64_t(kv_head) * p.v_cache_strides[0] + int64_t(slot) * p.v_cache_strides[1];

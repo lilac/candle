@@ -158,9 +158,81 @@ struct InFlight {
     seq: u64,
 }
 
+/// Work that was committed to the queue by [`Commands::flush_async`]: what the host can wait for, or ask
+/// about, while it goes on encoding and committing more.
+///
+/// It stands for the last command buffer that held work encoded before the flush. The queue is a
+/// FIFO, so when that buffer has completed, all the work encoded before it has completed as well and
+/// everything it wrote is visible to the host. A `Submission` is cheap to clone and to send to another
+/// thread.
+#[derive(Clone)]
+pub struct Submission {
+    committed: Option<(CommandBuffer, u64, Arc<SubmissionClock>)>,
+}
+
+impl std::fmt::Debug for Submission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Submission")
+            .field("complete", &self.is_complete())
+            .finish()
+    }
+}
+
+impl Submission {
+    /// A submission of work that has already completed (there was nothing to wait for).
+    pub fn completed() -> Self {
+        Self { committed: None }
+    }
+
+    /// Whether the work has finished, successfully or not ([`Submission::wait`] tells which). Does not
+    /// block.
+    pub fn is_complete(&self) -> bool {
+        match &self.committed {
+            None => true,
+            Some((cb, _, _)) => matches!(
+                cb.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            ),
+        }
+    }
+
+    /// Blocks until the work has finished (returns at once if it has) and reports the error of the
+    /// command buffer if it failed. Only this submission is waited for, not the work that was
+    /// committed after it.
+    pub fn wait(&self) -> Result<(), MetalKernelError> {
+        let Some((cb, seq, clock)) = &self.committed else {
+            return Ok(());
+        };
+        if !matches!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) {
+            cb.wait_until_completed();
+        }
+        // Do not wait for the completion handler to run: the caller relies on the work being
+        // visible as soon as this returns.
+        clock.mark_completed(*seq);
+        if cb.status() == MTLCommandBufferStatus::Error {
+            return Err(cb_error(cb));
+        }
+        Ok(())
+    }
+}
+
+fn cb_error(cb: &CommandBuffer) -> MetalKernelError {
+    let msg = cb
+        .error()
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "unknown error".to_string());
+    MetalKernelError::CommandBufferError(msg)
+}
+
 struct EntryState {
     current: CommandBuffer,
     in_flight: Vec<InFlight>,
+    /// The most recent command buffer that was committed, which [`Commands::flush_async`] hands out as the
+    /// handle of everything that was committed so far (unlike `in_flight`, no wait takes it away).
+    last_commit: Option<InFlight>,
     current_encoder: Option<ComputeCommandEncoder>,
     /// The hazard tracking state of the last compute encoder that ended, reset: the next encoder
     /// reuses its tables instead of allocating new ones.
@@ -244,6 +316,7 @@ impl EntryState {
         EntryState {
             current: cb,
             in_flight: vec![],
+            last_commit: None,
             current_encoder: None,
             spare_state: None,
             in_buffer: 0,
@@ -396,6 +469,13 @@ impl Commands {
         (state.in_buffer, state.limit)
     }
 
+    /// Committed command buffers that are remembered because they may not have completed. Only
+    /// meant for tests.
+    #[cfg(test)]
+    pub(crate) fn in_flight_len(&self) -> usize {
+        self.state.lock().unwrap().in_flight.len()
+    }
+
     /// Replaces the fence that orders the encoders after `max_updates` updates instead of after
     /// 2^20. Only meant for tests.
     #[cfg(test)]
@@ -495,6 +575,24 @@ impl Commands {
         Ok(())
     }
 
+    /// Commits the work encoded so far (like [`Commands::flush`]) and returns a handle to wait for it
+    /// or to ask whether it has finished, without waiting: the host can go on encoding the next step
+    /// while the GPU runs this one. Work that was committed earlier and has not finished yet is part of
+    /// it (the queue is a FIFO). With nothing encoded since the last commit the handle is that of the
+    /// last commit, or an already completed one if nothing was ever committed.
+    pub fn flush_async(&self) -> Result<Submission, MetalKernelError> {
+        let mut state = self.state.lock()?;
+        if state.in_buffer > 0 {
+            self.commit_swap_locked(&mut state)?;
+        }
+        Ok(match &state.last_commit {
+            Some(last) => Submission {
+                committed: Some((last.cb.clone(), last.seq, Arc::clone(&self.clock))),
+            },
+            None => Submission::completed(),
+        })
+    }
+
     fn commit_swap_locked(&self, state: &mut EntryState) -> Result<(), MetalKernelError> {
         if let Some(enc) = state.current_encoder.take() {
             state.spare_state = Some(self.end_encoding(enc));
@@ -516,6 +614,26 @@ impl Commands {
         }
         let new_cb = create_command_buffer(&self.command_queue)?;
         let old_cb = std::mem::replace(&mut state.current, new_cb);
+        // A loop that commits without ever waiting (see `flush_async`) must not collect the buffers that
+        // have completed: forget those (their position was recorded by the completion handler, and is
+        // recorded again here in case it has not run yet; a buffer that failed stays for the next wait to
+        // report).
+        let clock = &self.clock;
+        state.in_flight.retain(|f| {
+            let done = f.cb.status() == MTLCommandBufferStatus::Completed;
+            if done {
+                clock.mark_completed(f.seq);
+            }
+            !done
+        });
+        // A buffer without an encoder has nothing to order after the earlier ones (nothing waits for their
+        // fence): it can complete before them and is no handle for them.
+        if state.in_buffer > 0 {
+            state.last_commit = Some(InFlight {
+                cb: old_cb.clone(),
+                seq,
+            });
+        }
         state.in_flight.push(InFlight { cb: old_cb, seq });
         state.in_buffer = 0;
 
@@ -545,11 +663,7 @@ impl Commands {
     }
 
     fn cb_error(cb: &CommandBuffer) -> MetalKernelError {
-        let msg = cb
-            .error()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "unknown error".to_string());
-        MetalKernelError::CommandBufferError(msg)
+        cb_error(cb)
     }
 
     /// Ends the encoder, updating the fence that the next one waits for, and returns its hazard

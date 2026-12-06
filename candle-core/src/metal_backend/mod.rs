@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 
 mod device;
 use device::Inner;
-pub use device::{DeviceId, MetalDevice};
+pub use device::{DeviceId, MetalDevice, PendingWork};
 mod pipeline_cache;
 mod residency;
 
@@ -1925,6 +1925,18 @@ impl MetalStorage {
 
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+
+    pub(crate) fn buffer_arc(&self) -> &Arc<Buffer> {
+        &self.buffer
+    }
+
+    /// Whether the memory of the storage is shared with the host: the host reads what the device has
+    /// written once the work that wrote it has completed (see [`MetalDevice::flush_async`]), without a copy.
+    /// The storages that kernels write to are private unless an operation allocates a shared one
+    /// ([`MetalDevice::allocate_buffer`]).
+    pub fn is_shared(&self) -> bool {
+        self.buffer.is_shared()
     }
 
     pub fn binary(

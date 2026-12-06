@@ -1594,6 +1594,91 @@ impl_arg_reduce(Max, fast_argmax_u8, uint8_t)
 impl_softmax(softmax_f32, float)
 impl_softmax(softmax_f16, half)
 
+// Index of the largest value of every row of `n` values (`argmax_row_*`): the lowest index among equal
+// values, and NaN is never the largest (a row without a value that is greater than -inf, all NaN or all
+// -inf, gives 0). One threadgroup per row; the threads scan the row in steps of 4 values with wide loads, the
+// simdgroups reduce their pairs (value, index) with `simd_max` / `simd_min` and the first simdgroup the
+// results of all of them. Meant for the logits of a sampling step: no allocation, one dispatch, the index is
+// written as a `uint` and is what the next step's embedding lookup reads.
+// grid = (rows, 1, 1), threadgroup = (a multiple of 32 up to 1024, 1, 1).
+constant constexpr uint ARGMAX_ROW_MAX_THREADS = 1024;
+
+template <typename T>
+METAL_FUNC void argmax_row_impl(
+    const device T* in,
+    device uint* out,
+    constant uint& n,
+    constant uint& wide,
+    uint row,
+    uint tid,
+    uint threads,
+    uint lane,
+    uint sg,
+    threadgroup float* sg_val,
+    threadgroup uint* sg_idx) {
+  const device T* x = in + (size_t)row * n;
+  float best = -INFINITY;
+  uint best_i = 0xFFFFFFFFu;
+  // Wide loads need rows that start at a multiple of 8 bytes (the host says so).
+  const uint n4 = wide != 0 ? n / 4 : 0;
+  for (uint i = tid; i < n4; i += threads) {
+    const vec<T, 4> v = *(const device vec<T, 4>*)(x + 4 * i);
+#pragma unroll
+    for (uint j = 0; j < 4; j++) {
+      const float f = float(v[j]);
+      if (f > best) {
+        best = f;
+        best_i = 4 * i + j;
+      }
+    }
+  }
+  for (uint i = 4 * n4 + tid; i < n; i += threads) {
+    const float f = float(x[i]);
+    if (f > best) {
+      best = f;
+      best_i = i;
+    }
+  }
+  // The best of the simdgroup: the largest value, and the lowest index among the lanes that hold it.
+  const float sg_best = simd_max(best);
+  const uint sg_best_i = simd_min(best == sg_best ? best_i : 0xFFFFFFFFu);
+  if (lane == 0) {
+    sg_val[sg] = sg_best;
+    sg_idx[sg] = sg_best_i;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    const bool valid = lane < (threads + 31) / 32;
+    const float v = valid ? sg_val[lane] : -INFINITY;
+    const uint i = valid ? sg_idx[lane] : 0xFFFFFFFFu;
+    const float all_best = simd_max(v);
+    const uint all_i = simd_min(v == all_best ? i : 0xFFFFFFFFu);
+    if (lane == 0) {
+      out[row] = all_i == 0xFFFFFFFFu ? 0u : all_i;
+    }
+  }
+}
+
+#define impl_argmax_row(NAME, T)                                    \
+  [[kernel]] void NAME(                                             \
+      const device T* in [[buffer(0)]],                             \
+      device uint* out [[buffer(1)]],                               \
+      constant uint& n [[buffer(2)]],                               \
+      constant uint& wide [[buffer(3)]],                            \
+      uint row [[threadgroup_position_in_grid]],                    \
+      uint tid [[thread_position_in_threadgroup]],                  \
+      uint threads [[threads_per_threadgroup]],                     \
+      uint lane [[thread_index_in_simdgroup]],                      \
+      uint sg [[simdgroup_index_in_threadgroup]]) {                 \
+    threadgroup float sg_val[ARGMAX_ROW_MAX_THREADS / 32];          \
+    threadgroup uint sg_idx[ARGMAX_ROW_MAX_THREADS / 32];           \
+    argmax_row_impl<T>(in, out, n, wide, row, tid, threads, lane, sg, sg_val, sg_idx); \
+  }
+
+impl_argmax_row(argmax_row_f32, float)
+impl_argmax_row(argmax_row_f16, half)
+
+
 #if __METAL_VERSION__ >= 220
 impl_reduce(Sum, fast_sum_i64, int64_t)
 impl_reduce(Mul, fast_mul_i64, int64_t)
@@ -1614,6 +1699,7 @@ impl_arg_reduce(Min, fast_argmin_bf16, bfloat)
 impl_arg_reduce(Max, fast_argmax_bf16, bfloat)
 
 impl_softmax(softmax_bf16, bfloat)
+impl_argmax_row(argmax_row_bf16, bfloat)
 
 impl_rms_norm(rmsnorm_bf16, bfloat)
 impl_layer_norm(layernorm_bf16, bfloat)

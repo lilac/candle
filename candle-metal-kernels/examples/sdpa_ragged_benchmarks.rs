@@ -14,7 +14,8 @@
 //!   automatic number of simdgroups or `N` of them;
 //! - `f2f3`: the whole attention of a layer as two dispatches (`call_qk_norm_rope_kv_append`,
 //!   which normalizes and rotates q and k and writes K / V to the cache, then `call_sdpa_ragged`);
-//! - `mega`: the same in one dispatch (`call_qk_rope_sdpa_ragged`).
+//! - `mega` / `mega<N>` / `mega<N>g<G>` / `megag<G>`: the same in one dispatch (`call_qk_rope_sdpa_ragged`), with the
+//!   automatic number of simdgroups and of query heads per threadgroup or `N` simdgroups and `G` heads.
 //!
 //! ```text
 //! cargo run --release --example sdpa_ragged_benchmarks -- \
@@ -32,10 +33,10 @@
 use anyhow::{bail, Result};
 use candle_metal_kernels::metal::{Buffer, CommandBuffer, Device};
 use candle_metal_kernels::{
-    call_qk_norm_rope_kv_append, call_qk_rope_sdpa_ragged, call_sdpa_ragged_with_simdgroups,
-    call_sdpa_vector, call_sdpa_vector_2pass, sdpa_vector_2pass_blocks,
-    sdpa_vector_2pass_scratch_bytes, DType, Kernels, QkRopeCache, QkRopeInput, SdpaDType,
-    SdpaOperand, RESOURCE_OPTIONS,
+    call_qk_norm_rope_kv_append, call_qk_rope_sdpa_ragged_with_heads,
+    call_sdpa_ragged_with_simdgroups, call_sdpa_vector, call_sdpa_vector_2pass,
+    sdpa_vector_2pass_blocks, sdpa_vector_2pass_scratch_bytes, DType, Kernels, QkRopeCache,
+    QkRopeInput, SdpaDType, SdpaOperand, RESOURCE_OPTIONS,
 };
 use clap::Parser;
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
@@ -305,11 +306,16 @@ fn main() -> Result<()> {
                                     };
                                     let norm = Some((&weights, 0));
                                     if variant.starts_with("mega") {
-                                        let nsg = match variant.trim_start_matches("mega") {
-                                            "" => None,
-                                            n => Some(n.parse::<usize>()?),
+                                        // `mega<N>g<G>`: N simdgroups and G query heads per threadgroup
+                                        // (either may be left out for the planner's choice)
+                                        let spec = variant.trim_start_matches("mega");
+                                        let (nsg, heads) =
+                                            spec.split_once('g').unwrap_or((spec, ""));
+                                        let parse = |s: &str| -> Result<Option<usize>> {
+                                            Ok(if s.is_empty() { None } else { Some(s.parse()?) })
                                         };
-                                        call_qk_rope_sdpa_ragged(
+                                        let (nsg, heads) = (parse(nsg)?, parse(heads)?);
+                                        call_qk_rope_sdpa_ragged_with_heads(
                                             &device,
                                             &encoder,
                                             &kernels,
@@ -337,6 +343,7 @@ fn main() -> Result<()> {
                                             ob,
                                             scale,
                                             nsg,
+                                            heads,
                                         )?;
                                     } else {
                                         call_qk_norm_rope_kv_append(
