@@ -477,8 +477,8 @@ bit:
 
 | | first version (four steps unrolled) | now |
 |---|---|---|
-| `few_kernels_give_the_same_bits_run_after_run`: the host's 324 of the 648 products (3 dtypes, 3, 4, 6 and 8 bits, 9 fusions, 131 and 1536 columns, 1 to 3 rows), 20 runs each | (all 648:) 15, 14 and 12 products differ (3 invocations) | none; none in 100 or 300 runs of each in 29 invocations (1,134,000 runs: on a quiet machine, beside three big GPU loops, beside memory churn, beside busy CPUs), 3 of them (291,600 runs) with the libraries compiled ahead of time |
-| `few_kernels_by_name_give_the_same_bits_run_after_run`: the other 324 (2 and 3 rows with a norm or the gated activation, 3 rows at 1536 columns), 20 runs each | (the same invocations) | one product, below; none other in 29 invocations of 100 or 300 runs; the first version's structure (every step unrolled, a mutant) fails it in 3 of 3 invocations (8 to 10 other products differ) and does not fail the host's test (0 of 3: the products that differ most are by name) |
+| `few_kernels_give_the_same_bits_run_after_run`: the host's 324 of the 648 products (3 dtypes, 3, 4, 6 and 8 bits, 9 fusions, 131 and 1536 columns, 1 to 3 rows), 20 runs each | (all 648:) 15, 14 and 12 products differ (3 invocations) | none; none in 100 or 300 runs of each in 31 invocations (1,198,800 runs: on a quiet machine, beside three big GPU loops, beside memory churn, beside busy CPUs), 3 of them (291,600 runs) with the libraries compiled ahead of time |
+| `few_kernels_by_name_give_the_same_bits_run_after_run`: the other 324 (2 and 3 rows with a norm or the gated activation, 3 rows at 1536 columns), 20 runs each | (the same invocations) | one product, below; none other in 31 invocations of 100 or 300 runs; the first version's structure (every step unrolled, a mutant) fails it in 3 of 3 invocations (8 to 10 other products differ) and does not fail the host's test (0 of 3: the products that differ most are by name) |
 | `precompiled_few_kernels_give_bit_identical_products` as it was (bit for bit), repeated | 1 of 40 invocations failed (and 1 of 13 in an earlier series) | 0 of 40 |
 | 2 and 3 rows, 6144 columns, K = 1024, every dtype, bit width and fusion (216 products, 6 runs each, a sweep) | 118 product-sweeps of 1512 differ (`f32` 3 rows 23 of 108, `bf16` 11, `f16` 8; `f32` 2 rows 8, `f16` 1, `bf16` 0) | 0 of 1296 |
 | 1 row, 1536 to 24576 columns, K = 896 to 3072, every dtype, bit width and fusion (324 products, 8 runs each, a sweep), without the gated activation | 0 of 5400 | 0 of 5184 |
@@ -487,7 +487,7 @@ bit:
 **One product that the host never gives the kernel still gives a wrong value in some runs, and only under the
 layers:** three rows with a norm and the gated activation, `f32` activations and 3 bits (with and without a residual;
 found at group size 64, 1536 columns, K = 1024). In such a run one value of the 4608 differs from what the other runs
-give, always a value of the third row (13 of 13 wrong runs whose element was looked at): two runs of the same product
+give, always a value of the third row (15 of 15 wrong runs whose element was looked at): two runs of the same product
 gave 0.087 and 0, 2.30 and 79626.9, -3.68 and -3391545, or -2.66 and -1.43 for it, and the layers report nothing. How
 often depends on what else the machine does. Targeted hunts of the four products of 3 rows, `f32`, 3 bits, 1536
 columns with the gated activation (with and without the norm and the residual; only the two with the norm ever gave a
@@ -499,6 +499,7 @@ wrong value):
 | beside three loops of 4096 x 4096 matmuls | 7 of 18,000 | 0 of 18,000 |
 | beside three loops of small matmuls | 0 of 18,000 | 0 of 18,000 |
 | beside two more copies of the hunt | 1 of 54,000 | 0 of 54,000 |
+| beside three loops of 4096 x 4096 matmuls, 30000 runs of each product | 34 of 60,000 | 0 of 60,000 |
 
 It was seen only with the layers, and in these hunts only while other processes ran big matmuls on the GPU; an earlier
 session of hunts (the state of the GPU was not recorded) found it in 35 and 29 of 2999 runs of the two products. The
@@ -507,8 +508,9 @@ instrumented build of it does. The 100-run matrix of the 648 products ran this p
 without a residual and failed accordingly in some invocations and not in others: in 3 of 3 invocations of one review,
 in 4 of 20 beside three busy processes (2 of 12 with the library compiled from source, 2 of 8 with the ones compiled
 ahead of time), in 0 of 13 on a quiet one, in 1 of 1 and 0 of 2 in others; the by-name test of this section, which
-runs the product with the same 100 or 300 runs, reported it in 2 of its 29 invocations (2 of the 3 with 300 runs of
-each product beside three big GPU loops and the libraries compiled ahead of time, none of the others). No other
+runs the product with the same 100 or 300 runs, reported it in 3 of its 31 invocations, all beside three loops of big
+matmuls: 2 of the 3 with 300 runs of each product and the libraries compiled ahead of time, 1 of the 10 with 100 runs;
+none of the 18 on a quiet machine, beside memory churn, beside busy CPUs or beside the crate's own tests. No other
 product differed in those hunts and invocations, nor in hunts of three rows with the gated activation at 2, 4, 6 and 8
 bits (`f32`) and at 3 bits (`f16`, `bf16`), of three rows with the norm alone, and of two rows with the gated
 activation (1000 to 3000 runs of each product). The host cannot give the kernel this product (a norm or the gated
@@ -549,16 +551,16 @@ time as in the first version. The cost: the gated activation is faster (6144 x 1
 too). What is not shown: that the unrolled kernel of one row cannot give a wrong value under the layer. It did not in
 10584 products (5400 + 5184, 6 to 8 runs of each), which makes its rate lower than 3 in 10000 products with 95 percent
 confidence, and the tests below are how to look again. Neither is it shown that no product of the host differs at a
-rate that these runs cannot see: they did not differ in 1,134,000 runs of the test, 550,800 of them beside three big
-GPU loops, which bounds their rate below 1 in about 183,600 runs (95 percent confidence); the known by-name product
-differs in about 1 run of 2,600 there. The times are those of `examples/affine_benchmarks.rs --op fused` (GPU time of
+rate that these runs cannot see: they did not differ in 1,198,800 runs of the test, 615,600 of them beside three big
+GPU loops, which bounds their rate below 1 in about 205,200 runs (95 percent confidence); the known by-name product
+differs in about 1 run of 1,900 there. The times are those of `examples/affine_benchmarks.rs --op fused` (GPU time of
 a dependent product in a chain of 48, best of 3 rounds, on a machine at load 159: indicative).
 
 `few_kernels_give_the_same_bits_run_after_run` is the test of the host's products under the layers, the contract of
 this section: `CANDLE_METAL_TEST_RUNS=100 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_DISABLE_NAX=1
 CANDLE_METAL_POISON=nan cargo test --release --lib -- --exact
-affine_quantized_tests::few::few_kernels_give_the_same_bits_run_after_run` (324 products, 32400 runs: 15 to 35 seconds
-on a quiet machine, one to two minutes beside three big GPU loops).
+affine_quantized_tests::few::few_kernels_give_the_same_bits_run_after_run` (324 products, 32400 runs: 13 to 35 seconds
+on a quiet machine, 60 to 100 seconds beside three big GPU loops).
 `few_kernels_by_name_give_the_same_bits_run_after_run` takes the other 324 products the same way: it prints how many
 differ, lets the known product above pass and fails for every other one, which is what a kernel that unrolls its steps
 again does; name both after `--exact` to keep an eye on the structure of the kernel. A CI that asks every one of the
