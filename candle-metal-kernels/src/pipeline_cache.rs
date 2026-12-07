@@ -953,14 +953,19 @@ mod tests {
     struct TempDir(PathBuf);
 
     impl TempDir {
+        /// The name has the process, the time and a number that counts up: the time alone is not enough, a
+        /// `SystemTime` of macOS is a whole number of microseconds, so tests that run at the same moment and
+        /// ask for the same label got the same directory, and one removed it while the other worked in it.
         fn new(label: &str) -> Self {
+            static MADE: AtomicU64 = AtomicU64::new(0);
             let nanos = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
             let dir = std::env::temp_dir().join(format!(
-                "candle-metal-{label}-{}-{nanos}",
-                std::process::id()
+                "candle-metal-{label}-{}-{nanos}-{}",
+                std::process::id(),
+                MADE.fetch_add(1, Ordering::Relaxed)
             ));
             Self(dir)
         }
@@ -970,6 +975,36 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// No two directories of the tests have the same name, whatever the label and the moment. The tests run at
+    /// the same time and some ask for the same label (the probe of the tests that make a directory read-only):
+    /// with the time alone in the name, which ticks in microseconds, a thread that asked a thousand times got a
+    /// few hundred different names, and two tests that asked in the same microsecond got one directory and
+    /// removed it from under each other (`set_permissions` failed with "No such file or directory", and
+    /// `create_dir_all` with "File exists", in some runs of the tests that use the probe).
+    #[test]
+    fn the_temporary_directories_of_the_tests_have_names_of_their_own() {
+        const THREADS: usize = 8;
+        const EACH: usize = 1000;
+        let made: Vec<TempDir> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..EACH)
+                            .map(|_| TempDir::new("same-label"))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        let names: std::collections::HashSet<&Path> =
+            made.iter().map(|dir| dir.0.as_path()).collect();
+        assert_eq!(names.len(), THREADS * EACH, "two directories have one name");
     }
 
     fn device() -> Device {
