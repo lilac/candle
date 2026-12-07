@@ -1508,8 +1508,15 @@ mod tests {
                 path
             );
         }
-        // the same cache: its counters go on instead of starting again
-        assert_eq!(kernels.pipeline_cache_stats().unwrap(), before);
+        // the same cache: its counters go on instead of starting again. (`writes` may have gone up, but not down:
+        // the writer thread writes the two pipelines once 300 ms pass without an addition, which 50 calls can take
+        // on a busy machine)
+        let after = kernels.pipeline_cache_stats().unwrap();
+        assert_eq!(
+            (after.hits, after.misses, after.added),
+            (before.hits, before.misses, before.added)
+        );
+        assert!(after.writes >= before.writes, "{after:?} {before:?}");
         assert_eq!(WRITER_THREADS.load(Ordering::Relaxed), 1);
         kernels
             .load_pipeline(&device, Source::Unary, "exp_f32")
