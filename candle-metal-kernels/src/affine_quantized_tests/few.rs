@@ -717,12 +717,13 @@ fn planner_gives_the_few_kernel(
     }
 }
 
-/// The one product of the matrix that is known to give different bits from run to run under the validation layers
-/// although nothing in the kernel differs between the runs: three rows with a norm and the gated activation, `f32`
-/// activations, 3 bits (the layers' instrumented build of the kernel gives a wrong value in one of the 4608 of the
-/// result, in about one run in a hundred, in some of the conditions that were tried, see the README: not in others, and
-/// not without the layers). The host never gives the kernel more than one row with a norm or the gated activation, so
-/// only a caller that names the kernel can run it.
+/// The one kind of product of the matrix that is known to give different bits from run to run under the validation
+/// layers although nothing in the kernel differs between the runs: three rows with a norm and the gated activation,
+/// `f32` activations, 3 bits (with and without a residual; seen at 1536 columns). In some runs the layers'
+/// instrumented build of the kernel gives a wrong value in one of the 4608 of the result: a few runs in ten thousand
+/// while other processes run big matmuls on the GPU, none without the layers (the README, "The few-vector kernel
+/// under the validation layers", has what was measured). The host never gives the kernel more than one row with a
+/// norm or the gated activation, so only a caller that names the kernel can run it.
 fn known_unstable_by_name(dtype: DType, bits: usize, m: usize, fusion: &AffineFusion) -> bool {
     dtype == DType::F32 && bits == 3 && m == 3 && fusion.norm && fusion.act == AffineAct::GatedSilu
 }
@@ -910,10 +911,11 @@ fn few_kernels_give_the_same_bits_run_after_run() {
 
 /// The same for the products that the host never gives the kernel and that only a caller that names it runs (two or
 /// three rows with a norm or the gated activation, three rows at a number of columns that the simdgroup-matrix kernel
-/// takes: the other 324 products of the matrix). One of them is known to give a wrong value in one run in about a
-/// hundred under the validation layers (`known_unstable_by_name`: three rows, a norm, the gated activation, `f32`, 3
-/// bits, with and without a residual; the README has what was measured): it is reported and does not fail the test;
-/// every other one must give the same bits in every run (a kernel that were unrolled again would not).
+/// takes: the other 324 products of the matrix). One kind of them is known to give a wrong value in a few runs of ten
+/// thousand under the validation layers while other processes run big matmuls on the GPU (`known_unstable_by_name`:
+/// three rows, a norm, the gated activation, `f32`, 3 bits, with and without a residual; the README has what was
+/// measured): it is reported and does not fail the test; every other one must give the same bits in every run (a
+/// kernel that were unrolled again would not: the mutant that unrolls every step fails this test and not the host's).
 #[test]
 fn few_kernels_by_name_give_the_same_bits_run_after_run() {
     let runs = runs_per_product(3);

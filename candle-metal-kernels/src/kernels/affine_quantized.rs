@@ -386,7 +386,9 @@ pub(crate) enum Plan {
 /// the simdgroup-matrix kernels are faster (M5 Max, 3 and 4 bits, matrices of 1 to 12 MB, GPU time of a dependent
 /// product in a chain of 48: a norm with 2 rows 11.0 against 9.9 for the separate norm and 11.5 for the
 /// simdgroup-matrix kernel, with 3 rows 14.9 against 10.5; a gated activation with a norm and 2 rows 24.1
-/// against 17.4 and 16.4, with 3 rows 40.5 against 18.6 and 15.4).
+/// against 17.4 and 16.4, with 3 rows 40.5 against 18.6 and 15.4). (Raising the limit to 3 would also hand the
+/// planner an instance that is known to give a wrong value in some runs under Metal's validation layers: three rows
+/// with a norm and the gated activation, `f32`, 3 bits; the README says what was measured.)
 const FEW_MAX_ROWS_NORM: usize = 1;
 
 /// Most activation rows of the few-vector kernel when it has no norm and no gated activation (a bias, an
