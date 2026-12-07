@@ -733,7 +733,7 @@ fn known_unstable_by_name(dtype: DType, bits: usize, m: usize, fusion: &AffineFu
 enum Scope {
     /// The products that the host gives the kernel (`planner_gives_the_few_kernel`): what a model runs.
     Planner,
-    /// The others: a caller that names the kernel (a test, a benchmark, a hand-written manifest line) runs them.
+    /// The others: only a caller that names the kernel runs them (the crate's own tests: a forced plan is crate-private).
     ByName,
     /// All of them.
     All,

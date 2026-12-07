@@ -468,30 +468,31 @@ bias, the activation, the gated activation and the residual fused around the pro
 threadgroup memory, and under `MTL_SHADER_VALIDATION=1` it still gave results that differed from run to run in its
 first version, which unrolled the four steps of a chunk of 32 values for every product. The host gives the kernel one
 row with any fusion, two rows without the norm and without the gated activation, and three rows only where no other
-kernel can take the product (`FEW_MAX_ROWS_NORM`, `FEW_MAX_ROWS`, `FEW_MAX_ROWS_ALONE`); the instances for two and three
-rows with a norm or the gated activation exist, and only a caller that names the kernel (a test, a benchmark, a line of
-a manifest) runs them: those products are called "by name" below, the others "the host's". What was measured on an M5
-Max (macOS 26.7.1, Xcode 27.2), always with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_DISABLE_NAX=1
-CANDLE_METAL_POISON=nan` unless it says otherwise, products that differ meaning that two of their runs have a different
-bit:
+kernel can take the product (`FEW_MAX_ROWS_NORM`, `FEW_MAX_ROWS`, `FEW_MAX_ROWS_ALONE`); the instances for two and
+three rows with a norm or the gated activation exist, and only a caller that names the kernel runs them (the crate's
+own tests: a forced plan is crate-private; a line of a manifest can name the pipeline, which prewarm only creates):
+those products are called "by name" below, the others "the host's". What was measured on an M5 Max (macOS 26.7.1,
+Xcode 27.2), always with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CANDLE_METAL_DISABLE_NAX=1
+CANDLE_METAL_POISON=nan` unless it says otherwise, products that differ meaning that two of their runs have a
+different bit:
 
 | | first version (four steps unrolled) | now |
 |---|---|---|
 | `few_kernels_give_the_same_bits_run_after_run`: the host's 324 of the 648 products (3 dtypes, 3, 4, 6 and 8 bits, 9 fusions, 131 and 1536 columns, 1 to 3 rows), 20 runs each | (all 648:) 15, 14 and 12 products differ (3 invocations) | none; none in 100 or 300 runs of each in 31 invocations (1,198,800 runs: on a quiet machine, beside three big GPU loops, beside memory churn, beside busy CPUs), 3 of them (291,600 runs) with the libraries compiled ahead of time |
-| `few_kernels_by_name_give_the_same_bits_run_after_run`: the other 324 (2 and 3 rows with a norm or the gated activation, 3 rows at 1536 columns), 20 runs each | (the same invocations) | one product, below; none other in 31 invocations of 100 or 300 runs; the first version's structure (every step unrolled, a mutant) fails it in 3 of 3 invocations (8 to 10 other products differ) and does not fail the host's test (0 of 3: the products that differ most are by name) |
+| `few_kernels_by_name_give_the_same_bits_run_after_run`: the other 324 (2 and 3 rows with a norm or the gated activation, 3 rows at 1536 columns), 20 runs each | (the same invocations) | one product, below; none other in 31 invocations of 100 or 300 runs; the first version's structure (every step unrolled, a mutant) fails it in 3 of 3 invocations (8 to 10 other products differ) and does not fail the host's test (0 of 3; hunts of 1120 of the host's products under that mutant, 50 to 100 runs each, up to 24576 columns and K = 3072, found one that differs: the products that differ most are by name) |
 | `precompiled_few_kernels_give_bit_identical_products` as it was (bit for bit), repeated | 1 of 40 invocations failed (and 1 of 13 in an earlier series) | 0 of 40 |
 | 2 and 3 rows, 6144 columns, K = 1024, every dtype, bit width and fusion (216 products, 6 runs each, a sweep) | 118 product-sweeps of 1512 differ (`f32` 3 rows 23 of 108, `bf16` 11, `f16` 8; `f32` 2 rows 8, `f16` 1, `bf16` 0) | 0 of 1296 |
 | 1 row, 1536 to 24576 columns, K = 896 to 3072, every dtype, bit width and fusion (324 products, 8 runs each, a sweep), without the gated activation | 0 of 5400 | 0 of 5184 |
 | the same with the gated activation | 20 of 2700, all `f32` with 3 bits and the norm (20 of 75 sweeps of that product) | 0 of 6804 |
 
-**One product that the host never gives the kernel still gives a wrong value in some runs, and only under the
-layers:** three rows with a norm and the gated activation, `f32` activations and 3 bits (with and without a residual;
-found at group size 64, 1536 columns, K = 1024). In such a run one value of the 4608 differs from what the other runs
-give, always a value of the third row (15 of 15 wrong runs whose element was looked at): two runs of the same product
-gave 0.087 and 0, 2.30 and 79626.9, -3.68 and -3391545, or -2.66 and -1.43 for it, and the layers report nothing. How
-often depends on what else the machine does. Targeted hunts of the four products of 3 rows, `f32`, 3 bits, 1536
-columns with the gated activation (with and without the norm and the residual; only the two with the norm ever gave a
-wrong value):
+**One product that the host never gives the kernel still gives a wrong value in some runs, and only under the shader
+validation:** three rows with a norm and the gated activation, `f32` activations and 3 bits (with and without a
+residual; found at group size 64, 1536 columns, K = 1024). In such a run one value of the 4608 differs from what the
+other runs give, always a value of the third row (15 of 15 wrong runs whose element was looked at): two runs of the
+same product gave 0.087 and 0, 2.30 and 79626.9, -3.68 and -3391545, or -2.66 and -1.43 for it, and the layers report
+nothing. How often depends on what else the machine does. Targeted hunts of the four products of 3 rows, `f32`, 3
+bits, 1536 columns with the gated activation (with and without the norm and the residual; only the two with the norm
+ever gave a wrong value):
 
 | the hunt, 3000 runs of each of the 4 products (runs of the two with the norm that gave a wrong value) | the layers on | no layers |
 |---|---|---|
@@ -500,22 +501,25 @@ wrong value):
 | beside three loops of small matmuls | 0 of 18,000 | 0 of 18,000 |
 | beside two more copies of the hunt | 1 of 54,000 | 0 of 54,000 |
 | beside three loops of 4096 x 4096 matmuls, 30000 runs of each product | 34 of 60,000 | 0 of 60,000 |
+| beside three loops of 4096 x 4096 matmuls, with only `MTL_DEBUG_LAYER=1` | 0 of 18,000 | |
+| beside three loops of 4096 x 4096 matmuls, with only `MTL_SHADER_VALIDATION=1` | 15 of 18,000 | |
 
-It was seen only with the layers, and in these hunts only while other processes ran big matmuls on the GPU; an earlier
-session of hunts (the state of the GPU was not recorded) found it in 35 and 29 of 2999 runs of the two products. The
-kernel has no atomics, no threadgroup memory and no race, so what differs between two runs is what the layer's
-instrumented build of it does. The 100-run matrix of the 648 products ran this product 99 times with and 99 times
-without a residual and failed accordingly in some invocations and not in others: in 3 of 3 invocations of one review,
-in 4 of 20 beside three busy processes (2 of 12 with the library compiled from source, 2 of 8 with the ones compiled
-ahead of time), in 0 of 13 on a quiet one, in 1 of 1 and 0 of 2 in others; the by-name test of this section, which
-runs the product with the same 100 or 300 runs, reported it in 3 of its 31 invocations, all beside three loops of big
-matmuls: 2 of the 3 with 300 runs of each product and the libraries compiled ahead of time, 1 of the 10 with 100 runs;
-none of the 18 on a quiet machine, beside memory churn, beside busy CPUs or beside the crate's own tests. No other
-product differed in those hunts and invocations, nor in hunts of three rows with the gated activation at 2, 4, 6 and 8
-bits (`f32`) and at 3 bits (`f16`, `bf16`), of three rows with the norm alone, and of two rows with the gated
-activation (1000 to 3000 runs of each product). The host cannot give the kernel this product (a norm or the gated
-activation only with one row, `FEW_MAX_ROWS_NORM`), and only the planner makes the plan of a product outside the
-crate's tests, so no product of a model runs it; the tests name it.
+It was seen only with the shader validation (`MTL_SHADER_VALIDATION=1`: the debug layer alone gave none), and in these
+hunts only while other processes ran big matmuls on the GPU; an earlier session of hunts (the state of the GPU was not
+recorded) found it in 35 and 29 of 2999 runs of the two products. The kernel has no atomics, no threadgroup memory and
+no race, so what differs between two runs is what the layer's instrumented build of it does. The 100-run matrix of the
+648 products ran this product 99 times with and 99 times without a residual and failed accordingly in some invocations
+and not in others: in 3 of 3 invocations of one review, in 4 of 20 beside three busy processes (2 of 12 with the
+library compiled from source, 2 of 8 with the ones compiled ahead of time), in 0 of 13 on a quiet one, in 1 of 1 and 0
+of 2 in others; the by-name test of this section, which runs the product with the same 100 or 300 runs, reported it in
+3 of its 31 invocations, all beside three loops of big matmuls: 2 of the 3 with 300 runs of each product and the
+libraries compiled ahead of time, 1 of the 10 with 100 runs; none of the 18 on a quiet machine, beside memory churn,
+beside busy CPUs or beside the crate's own tests. No other product differed in those hunts and invocations, nor in
+hunts of three rows with the gated activation at 2, 4, 6 and 8 bits (`f32`) and at 3 bits (`f16`, `bf16`), of three
+rows with the norm alone, and of two rows with the gated activation (1000 to 3000 runs of each product). The host
+cannot give the kernel this product (a norm or the gated activation only with one row, `FEW_MAX_ROWS_NORM`), and only
+the planner makes the plan of a product outside the crate's tests, so no product of a model runs it; the tests name
+it.
 
 The wrong values of the first version (a few to hundreds of the 4608 of a product, a different set in every run) are
 zeros, or numbers of the size of 1e-41 whose bits (`0x1100`, `0x6100`, `0xC100` in a probe whose result must be 1024,
