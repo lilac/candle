@@ -1,5 +1,7 @@
 # Offering this fork's work to candle: the plan (nothing has been sent)
 
+> **Status of 2026-12-10.** The branches of this fork are published at https://github.com/lilac/candle (23 branches: the `chime/*` branches and three `archive/*` branches; its `main` is upstream's). On 2026-12-10 the maintainer of the fork asked for what is suitable to be offered to `huggingface/candle`; the small, independent fixes of the topics U0 and U1 are being prepared as pull requests (their list will be added here when they are open). The larger topics (U2 to U13) stay issue-first as in section 6, and nothing about them has been sent. The text below was written on 2026-12-08, when nothing was published: where it says "nothing has been sent", "not pushed" or "not now (decision j)", that is the state of that day. The hashes named in this file are those of the published copies, whose commits all carry the identity `lilac <cnjamesdeng@gmail.com>`.
+
 This file is the plan to offer the work of the Chime port to `huggingface/candle` **if the maintainer of the fork approves**. On 2026-12-08 he decided that nothing is contributed
 for now (decision j of the port), so it stays a plan for the day he decides otherwise. It is documentation: no
 branch of the fork was pushed, no pull request, issue or comment exists, and none may be made without that approval (the rule of the port). It was written
@@ -20,7 +22,7 @@ was not checked: before any text is written, each topic has to be compared with 
 
 The fork is 291 commits on the base: **254 non-merge commits** (237 distinct patches: 16 groups are the same patch twice or three times, section 5), 37 merges,
 **132 files, +56,853 / -1,451 lines**, of which about 23,100 added lines are tests and test modules and about 900 are README text. All 254 commits carry one author identity
-(the git identity of the machine of the port) and no attribution trailer. Reviewers would not read this as one change.
+(`lilac <cnjamesdeng@gmail.com>` in the published copy) and no attribution trailer. Reviewers would not read this as one change.
 
 **Generic and valuable** (useful to any candle user, without Chime):
 
@@ -186,7 +188,7 @@ To repeat a replay: `git checkout --detach f8d46450`, then `git cherry-pick <has
 
 The commits of a series are `git rev-list --reverse --no-merges <since>..<branch>`; the table lists them for every branch.
 
-| series (local branch of the fork repository, tip) | carries | commits | since | needs, by dry run |
+| series (branch of the fork repository, tip) | carries | commits | since | needs, by dry run |
 |---|---|---:|---|---|
 | `chime/affine` `5a303de9` | U6 | 10 | `f8d46450` | nothing |
 | `chime/perf-alloc` `3a46a697` | U2; 7 of the 8 commits of U0 | 16 | `f8d46450` | nothing |
@@ -203,13 +205,13 @@ The commits of a series are `git rev-list --reverse --no-merges <since>..<branch
 | `chime/fix6` `4c286a2c` | fix rounds: pipeline cache, validation layers, fused norm | 21 | `f6d679e2` | no stack of the series above; applies on `chime/integ4` |
 | `chime/fix7` `9c3c03fd` | fix round of U10 (tiled CPU attention) | 9 | `f6d679e2` | `chime/o6-cpu` and what that needs |
 
-The series are local branches of the fork repository (the clone of `huggingface/candle` that holds the `chime/*` branches; not pushed anywhere: back them up first, see the top of `design/OPEN-DECISIONS.md`); each applies as a series on the base it was cut from (column "since"), and the messages still have to be rewritten (below).
-"Needs" lists the smallest sets of the other series after which the whole series applies; all subsets of the first ten series were tried, replayed in history order. `chime/main` is `df6b4f4d`, the integration of the first four series; `chime/integ4` is `f6d679e2`.
+The series are branches of the fork repository (published at https://github.com/lilac/candle, with the other `chime/*` branches); each applies as a series on the base it was cut from (column "since"), and the messages still have to be rewritten (below).
+"Needs" lists the smallest sets of the other series after which the whole series applies; all subsets of the first ten series were tried, replayed in history order. `chime/main` is now `c6e3406b` (== `chime/integ7`); `df6b4f4d` is the integration of the first four series, an ancestor of it; `chime/integ4` is `f6d679e2`.
 Where "needs" names a series, most of it is needed, not a few lines: the shortest prefix of `chime/perf-alloc` that lets the first ten commits of `chime/o1-encoder` apply is 13 of its 16 commits, the shortest prefix of `chime/affine-metal` for `chime/o5-aot` and for `chime/o2-qmm` is 17 of its 18 (for `chime/o4-attn`: 2).
 
 **What the table shows.**
 
-1. The first four series are the integration up to `chime/main`: replayed in the order `chime/affine`, `chime/perf-alloc`, `chime/perf-attn`, `chime/affine-metal` (57 commits) they give **exactly the tree of `chime/main`** (`df6b4f4d`), and with `chime/o4-attn` and then `chime/o1-encoder` on top (74 commits) exactly the tree of the merge `c565a576`.
+1. The first four series are the integration up to `chime/main`: replayed in the order `chime/affine`, `chime/perf-alloc`, `chime/perf-attn`, `chime/affine-metal` (57 commits) they give **exactly the tree of `df6b4f4d`** (the integration of the first four series, an ancestor of `chime/main`), and with `chime/o4-attn` and then `chime/o1-encoder` on top (74 commits) exactly the tree of the merge `c565a576`.
 2. That is where plain replay ends. Of the 1,023 non-empty subsets of the first ten series, 41 replay. In history order `chime/o5-aot` after `chime/o1-encoder` conflicts in `kernel.rs`, and `chime/o2-qmm` conflicts after `chime/o4-attn` in `kernel.rs`, after `chime/o1-encoder` in `kernels/affine_quantized.rs` and after `chime/o5-aot` in `affine_quantized_tests.rs`; the reverse orders conflict too, so at most one of `chime/o1-encoder`, `chime/o5-aot` and `chime/o2-qmm` is on any stack that replays.
    The largest stacks that replay are the first four series with `chime/o4-attn` and `chime/o1-encoder`, with `chime/o4-attn` and `chime/o5-aot`, or with `chime/o2-qmm` and `chime/naxv`, and `chime/o6-cpu` replays on top of each of them. The integration resolved the conflicts by hand in its merge commits (files that differ from every parent,
    `git diff-tree --cc`: `a290c1db` o5-aot 8 files, `452659db` o2-qmm 8, `80b76008` o7a 7, `6137dea6` o8-load 4).
