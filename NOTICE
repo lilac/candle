@@ -1,0 +1,47 @@
+Notices for code of this fork that is derived from other projects
+==================================================================
+
+This is a fork of huggingface/candle (MIT License OR Apache License 2.0: LICENSE-MIT and LICENSE-APACHE).
+The fork adds Metal and CPU code. Part of it is derived from MLX, as set out below. The notices that candle
+itself carries for what it ports from other projects (llama.cpp / ggml, YaRN, ...) stay in the files concerned.
+
+ml-explore/mlx Metal kernels and quantization code, as ported into this fork (MIT License)
+https://github.com/ml-explore/mlx
+Copyright © 2023-2026 Apple Inc.
+
+The following files follow MLX, or contain code derived from it, and keep Apple's notice in their header (the
+years in those headers are 2023-2024, 2023-2025, 2024 or 2023-2026):
+
+  candle-metal-kernels/src/kernels/affine_quantized.rs
+  candle-metal-kernels/src/metal_src/affine_quantized.metal
+  candle-metal-kernels/src/metal_src/affine_quantized_nax.metal
+  candle-metal-kernels/src/metal_src/gemm_nax.metal
+  candle-metal-kernels/src/metal_src/gemv.metal
+  candle-metal-kernels/src/metal_src/mlx_gemm.metal
+  candle-metal-kernels/src/metal_src/mlx_sort.metal
+  candle-metal-kernels/src/metal_src/qk_rope_sdpa_ragged.metal
+  candle-metal-kernels/src/metal_src/scaled_dot_product_attention.metal
+  candle-metal-kernels/src/metal_src/sdpa_ragged.metal
+  candle-nn/src/affine/dequant.rs
+  candle-nn/src/affine/format.rs
+  candle-nn/src/affine/mod.rs
+  candle-nn/src/affine/qmm.rs
+  candle-nn/src/affine/quantize.rs
+
+They are the kernels for MLX-affine quantized matrices, the dense products of the neural accelerators of Apple
+GPUs, the attention kernels, the matrix-vector, matrix-matrix and sort kernels, and the Rust code for the same
+quantization format and its dispatch rules. MLX is distributed under the MIT license:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+  the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
+  and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions
+  of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+  TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+  THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
